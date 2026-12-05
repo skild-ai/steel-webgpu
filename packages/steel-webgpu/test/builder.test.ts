@@ -1,0 +1,19 @@
+import { expect, test } from 'vite-plus/test';
+import { SceneBuilder } from '../src';
+import { buildGeometry } from '../src/three/sceneLoader';
+
+test('a built scene reads its visual meshes back, so the scene graph can draw them', () => {
+  const b = new SceneBuilder();
+  const body = b.addBody({ xform: [0, 0, 1, 0, 0, 0, 1] });
+  b.addShapeBox(body, { hx: 0.1, hy: 0.1, hz: 0.1 });
+  b.addVisualMesh(body, { vertices: [0, 0, 0, 1, 0, 0, 0, 1, 0], indices: [0, 1, 2] });
+  const scene = b.finalize();
+
+  const { pos, idx, uv } = scene.mesh(scene.json.visuals[0].mesh!);
+  expect([...pos]).toEqual([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  expect([...idx]).toEqual([0, 1, 2]);
+  expect(uv).toBeNull();
+  // SteelWorld.load builds a LoadedScene's geometry this way when no SceneLoader prebuilt it.
+  const normals = [...buildGeometry(scene).values()].map((g) => [...g.normal]);
+  expect(normals).toContainEqual([0, 0, 1, 0, 0, 1, 0, 0, 1]);
+});
