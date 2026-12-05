@@ -317,6 +317,94 @@ export class SceneBuilder {
   // Newton dof index of a joint's first dof, valid after finalize().
   jointDof(joint) { return this.dofOf[joint]; }
 
+  // A dof's dampratio becomes its drive damping as MuJoCo's compiler resolves it, which Newton's SolverMuJoCo
+  // writes into joint_target_kd: kd = dampratio * 2 sqrt(kp / w), with w the dof's inverse weight, the diagonal of
+  // the inverse joint-space mass matrix (armature included) at the initial pose. A dof given a kd keeps it.
+  resolveDampratio(order, art, jointAt, parentJoint, J, pose, bodies) {
+    const pending = new Set();
+    order.forEach((k, idx) => { if (art[idx] >= 0 && jointAt(k).dofs.some((d) => d.dampratio > 0 && d.targetKd === 0)) pending.add(art[idx]); });
+    const unit = (v) => scale(v, 1 / norm(v));
+    for (const A of pending) {
+      // The articulation's dofs as motion of a world point c: linear velocity lin(c) and angular velocity ang.
+      const cols = [], colsOf = new Map();
+      order.forEach((k, idx) => {
+        if (art[idx] !== A) return;
+        const j = jointAt(k), d0 = J.qd_start[idx], qs = J.q_start[idx];
+        const F = j.type === JT.FREE ? pose[j.child] : tmul(j.parent >= 0 ? pose[j.parent] : IDENTITY, j.Xp);
+        const R = F.slice(3), p = F.slice(0, 3);
+        const own = [];
+        const turn = (a, at, dof) => own.push({ dof, ang: a, lin: (c) => cross(a, sub(c, at)) });
+        const slide = (a, dof) => own.push({ dof, ang: [0, 0, 0], lin: () => a });
+        if (j.type === JT.REVOLUTE) turn(unit(qrot(R, j.axes[0])), p, d0);
+        else if (j.type === JT.PRISMATIC) slide(unit(qrot(R, j.axes[0])), d0);
+        else if (j.type === JT.BALL) [[1, 0, 0], [0, 1, 0], [0, 0, 1]].forEach((e, a) => turn(qrot(R, e), p, d0 + a));
+        else if (j.type === JT.FREE) [[1, 0, 0], [0, 1, 0], [0, 0, 1]].forEach((e, a) => { slide(e, d0 + a); turn(e, p, d0 + 3 + a); });
+        else if (j.type === JT.D6) {
+          // As in the forward kinematics: the translations, then each rotation about its axis carried through the ones before.
+          let at = [0, 0, 0], r = [0, 0, 0, 1];
+          for (let a = 0; a < j.linear; a++) { slide(unit(qrot(R, j.axes[a])), d0 + a); at = add(at, scale(j.axes[a], J.q[qs + a])); }
+          at = add(p, qrot(R, at));
+          for (let a = j.linear; a < j.axes.length; a++) {
+            const ax = qrot(r, unit(j.axes[a]));
+            turn(qrot(R, ax), at, d0 + a);
+            r = qmul(qaxis(ax, J.q[qs + a]), r);
+          }
+        }
+        for (const c of own) { c.label = j.label ?? `joint_${idx}`; c.armature = J.armature[c.dof]; c.i = cols.length; cols.push(c); }
+        colsOf.set(j.child, own);
+      });
+      // M = sum over bodies of m Jv^T Jv + Jw^T I Jw, with each body moved by the dofs of the joints above it.
+      const n = cols.length;
+      const M = Array.from({ length: n }, (_, i) => Array.from({ length: n }, (_, k) => (i === k ? cols[i].armature : 0)));
+      for (let b = 0; b < bodies.count; b++) {
+        const chain = [];
+        for (let x = b, guard = 0; x >= 0 && guard++ <= bodies.count;) {
+          chain.push(...(colsOf.get(x) ?? []));
+          x = parentJoint[x] >= 0 ? this.joints[parentJoint[x]].parent : -1;
+        }
+        if (!chain.length) continue;
+        const m = bodies.mass[b], q = pose[b].slice(3);
+        const c = add(pose[b].slice(0, 3), qrot(q, bodies.com[b]));
+        const Rb = qmat(q), Ib = bodies.inertia[b];
+        // World inertia R I R^T applied to w.
+        const Iw = (w) => {
+          const l = [0, 1, 2].map((r) => Rb[r] * w[0] + Rb[3 + r] * w[1] + Rb[6 + r] * w[2]);
+          const t = [0, 1, 2].map((r) => Ib[r * 3] * l[0] + Ib[r * 3 + 1] * l[1] + Ib[r * 3 + 2] * l[2]);
+          return [0, 1, 2].map((r) => Rb[r * 3] * t[0] + Rb[r * 3 + 1] * t[1] + Rb[r * 3 + 2] * t[2]);
+        };
+        const lin = chain.map((col) => col.lin(c)), Iang = chain.map((col) => Iw(col.ang));
+        chain.forEach((ci, s) => chain.forEach((ck, t) => { M[ci.i][ck.i] += m * dot(lin[s], lin[t]) + dot(ci.ang, Iang[t]); }));
+      }
+      // Cholesky M = L L^T; then w_i = |L^-1 e_i|^2.
+      const L = Array.from({ length: n }, () => new Array(n).fill(0));
+      for (let i = 0; i < n; i++) {
+        for (let k = 0; k <= i; k++) {
+          let s = M[i][k];
+          for (let t = 0; t < k; t++) s -= L[i][t] * L[k][t];
+          if (i === k) {
+            if (!(s > 1e-12 * Math.max(1, M[i][i]))) throw new Error(`dampratio: ${cols[i].label} moves no mass or armature, so its damping is undefined`);
+            L[i][i] = Math.sqrt(s);
+          } else L[i][k] = s / L[k][k];
+        }
+      }
+      order.forEach((k, idx) => {
+        if (art[idx] !== A) return;
+        jointAt(k).dofs.forEach((d, a) => {
+          if (!(d.dampratio > 0 && d.targetKd === 0)) return;
+          const col = cols.find((c) => c.dof === J.qd_start[idx] + a);
+          const y = new Array(n).fill(0);
+          for (let r = col.i; r < n; r++) {
+            let s = r === col.i ? 1 : 0;
+            for (let t = col.i; t < r; t++) s -= L[r][t] * y[t];
+            y[r] = s / L[r][r];
+          }
+          const w = y.reduce((s, v) => s + v * v, 0);
+          J.kd[col.dof] = d.dampratio * 2 * Math.sqrt(d.targetKe / w);
+        });
+      });
+    }
+  }
+
   finalize({ solver = {} } = {}) {
     const NB = this.bodies.length;
     const parentJoint = new Array(NB).fill(-1);
@@ -442,6 +530,7 @@ export class SceneBuilder {
       bodies.twist.push(b.twist); bodies.label.push(b.label);
       bodies.kinematic.push(b.kinematic); bodies.no_gravity.push(!b.gravity);
     });
+    this.resolveDampratio(order, art, jointAt, parentJoint, J, pose, bodies);
 
     // Binary blob: hull geometry and visual meshes.
     const chunks = [];
