@@ -50,6 +50,14 @@ describe('MJCF <equality><joint>', () => {
     expect(warn).toHaveBeenCalledTimes(2);
   });
 
+  test('two joints of one body (one D6 joint) are not a joint coupled to itself', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { mimic } = await load('<joint joint1="pitch" joint2="roll"/>');
+    expect(mimic('pitch_roll')).toBeNull();
+    expect(warn).toHaveBeenCalledOnce();
+    await expect(load('<joint joint1="pitch" joint2="pitch"/>')).rejects.toThrow('pitch is both joints');
+  });
+
   test('higher polycoef terms are dropped with a warning', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     expect((await load('<joint joint1="right" joint2="left" polycoef="0 1 3"/>')).mimic('right')?.coeffs).toEqual([0, 1]);

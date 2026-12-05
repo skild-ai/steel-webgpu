@@ -458,7 +458,7 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
     const n1 = eq.getAttribute('joint1'), n2 = eq.getAttribute('joint2');
     const f = dofOf.get(n1), r = n2 && dofOf.get(n2);
     if (!f || (n2 && !r)) throw new Error(`MJCF joint equality: unknown joint ${f ? n2 : n1}`);
-    if (r && f[0] === r[0]) throw new Error(`MJCF joint equality: ${n1} is both joints`);
+    if (r && f[0] === r[0] && f[1] === r[1]) throw new Error(`MJCF joint equality: ${n1} is both joints`);
     if (eq.getAttribute('active') === 'false') continue;
     if (!r || builder.joints[f[0]].axes.length !== 1 || builder.joints[r[0]].axes.length !== 1) {
       console.warn(`MJCF joint equality ${n1}${n2 ? ` = f(${n2})` : ''} skipped: a mimic couples two one-dof joints`);
