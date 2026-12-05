@@ -194,6 +194,52 @@ def export_model(
     shapes = []
     visuals = []
     textures = []
+
+    sdf_index = getattr(model, "_shape_sdf_index", None)
+    sdf_index = sdf_index.numpy() if sdf_index is not None else None
+    sdf_data = getattr(model, "_texture_sdf_data", None)
+    sdf_data = sdf_data.numpy() if sdf_data is not None else None
+    # Both are private Newton fields. Without them a mesh collider's SDF cannot be read back, and the
+    # shape would go out as its convex hull without a word, so refuse instead.
+    mesh_colliders = sum(1 for s in range(model.shape_count) if int(stype[s]) == G.MESH and flags[s] & int(newton.ShapeFlags.COLLIDE_SHAPES))
+    if mesh_colliders and (sdf_index is None or sdf_data is None):
+        raise RuntimeError(
+            f"{mesh_colliders} mesh colliders, but this Newton model has no _shape_sdf_index / _texture_sdf_data to read "
+            "their SDFs from; update newton_export.py for this Newton version"
+        )
+    sdf_mesh_cache = {}
+
+    def sdf_mesh(s, t, scale):
+        """Triangle data and SDF settings of a mesh collider that has an SDF; empty for every other shape.
+
+        A mesh collider exported without its triangles can only be read back as its convex hull, which
+        fills holes and cavities. The settings are read back from the SDF the model built (the model
+        keeps no copy of the requested resolution): the padding is the gap between the mesh bounds and
+        the grid's lower corner, and ``sdf_resolution`` counts that grid's cells across the longest
+        side of the padded box (the reference ``sdf_max_resolution``), so the cell size matches.
+        """
+        src = model.shape_source[s]
+        if t != G.MESH or src is None or sdf_index is None or sdf_data is None or sdf_index[s] < 0:
+            return {}
+        sdf = sdf_data[sdf_index[s]]
+        verts = np.asarray(src.vertices, dtype=np.float64) * np.asarray(scale, dtype=np.float64)
+        unit = np.ones(3) if bool(sdf["scale_baked"]) else np.abs(np.asarray(scale, dtype=np.float64))
+        lower = np.asarray(sdf["sdf_box_lower"], dtype=np.float64) * unit
+        cell = unit / np.asarray(sdf["inv_sdf_dx"], dtype=np.float64)
+        extents = np.ptp(verts, axis=0)
+        axis = int(np.argmax(extents))
+        pad = max(0.0, float(verts[:, axis].min() - lower[axis]))
+        padded = extents + 2.0 * pad
+        longest = int(np.argmax(padded))
+        resolution = int(min(256, max(8, round(float(padded[longest]) / float(cell[longest])))))
+        key = (id(src), tuple(np.round(scale, 9)))
+        if key not in sdf_mesh_cache:
+            sdf_mesh_cache[key] = {
+                "v": put(verts, np.float32),
+                "i": put(np.asarray(src.indices).reshape(-1), np.uint32),
+            }
+        return {"mesh": sdf_mesh_cache[key], "sdf_resolution": resolution, "sdf_padding": pad}
+
     for s in range(model.shape_count):
         collide = bool(flags[s] & int(newton.ShapeFlags.COLLIDE_SHAPES))
         t = int(stype[s])
@@ -238,6 +284,7 @@ def export_model(
                 entry["prim"] = {"kind": 1, "r": float(scale[0]), "h": 0.0}
             elif t == G.CAPSULE:
                 entry["prim"] = {"kind": 2, "r": float(scale[0]), "h": float(scale[1])}
+            entry.update(sdf_mesh(s, t, scale))
             shapes.append(entry)
         elif flags[s] & int(newton.ShapeFlags.VISIBLE):
             src = model.shape_source[s]
