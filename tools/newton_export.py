@@ -199,6 +199,14 @@ def export_model(
     sdf_index = sdf_index.numpy() if sdf_index is not None else None
     sdf_data = getattr(model, "_texture_sdf_data", None)
     sdf_data = sdf_data.numpy() if sdf_data is not None else None
+    # Both are private Newton fields. Without them a mesh collider's SDF cannot be read back, and the
+    # shape would go out as its convex hull without a word, so refuse instead.
+    mesh_colliders = sum(1 for s in range(model.shape_count) if int(stype[s]) == G.MESH and flags[s] & int(newton.ShapeFlags.COLLIDE_SHAPES))
+    if mesh_colliders and (sdf_index is None or sdf_data is None):
+        raise RuntimeError(
+            f"{mesh_colliders} mesh colliders, but this Newton model has no _shape_sdf_index / _texture_sdf_data to read "
+            "their SDFs from; update newton_export.py for this Newton version"
+        )
     sdf_mesh_cache = {}
 
     def sdf_mesh(s, t, scale):
