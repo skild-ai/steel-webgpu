@@ -218,7 +218,7 @@ function makePart(body, sleeve, color) {
 }
 makePart(insert, false, [0.94, 0.28, 0.1]);
 makePart(-1, true, [0.06, 0.47, 0.66]);
-const { json, bin } = scene.finalize({ solver: { substeps: 1, iterations: 20, nesterov_momentum: false, contact_regularization: 0.15 } });
+const { json, bin } = scene.finalize({ solver: { substeps: 2, iterations: 12, nesterov_momentum: false, contact_regularization: 0.15 } });
 json.demo = 'impossible_passthrough';
 json.mouse_drag = true;
 json.info = {
