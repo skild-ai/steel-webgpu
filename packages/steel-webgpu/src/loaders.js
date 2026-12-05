@@ -185,6 +185,47 @@ function rotateInertia(I, q) {
   return out;
 }
 
+// Mass properties of an MJCF geom at unit density, in its frame: { m, c, I about c }, or null for no volume. Meshes
+// follow MuJoCo's <mesh inertia>, as Newton's importer does: tetrahedra from the area-weighted face centroid locate the
+// COM, then tetrahedra from the COM give volume and inertia. legacy (the default) sums their absolute volumes, so a
+// concave mesh weighs more than its volume; exact keeps their signs; shell puts the mass on the surface.
+function geomInertia(type, s, half, mesh, mode = 'legacy') {
+  const diag = (m, a, b, c) => ({ m, c: [0, 0, 0], I: [a, 0, 0, 0, b, 0, 0, 0, c] });
+  if (type === 'sphere') { const m = (4 / 3) * Math.PI * s[0] ** 3, i = 0.4 * m * s[0] ** 2; return diag(m, i, i, i); }
+  if (type === 'ellipsoid') { const m = (4 / 3) * Math.PI * s[0] * s[1] * s[2]; return diag(m, (m / 5) * (s[1] ** 2 + s[2] ** 2), (m / 5) * (s[0] ** 2 + s[2] ** 2), (m / 5) * (s[0] ** 2 + s[1] ** 2)); }
+  if (type === 'box') { const m = 8 * s[0] * s[1] * s[2]; return diag(m, (m / 3) * (s[1] ** 2 + s[2] ** 2), (m / 3) * (s[0] ** 2 + s[2] ** 2), (m / 3) * (s[0] ** 2 + s[1] ** 2)); }
+  if (type === 'cylinder') { const r = s[0], m = 2 * Math.PI * r * r * half, t = (m * (3 * r * r + 4 * half * half)) / 12; return diag(m, t, t, 0.5 * m * r * r); }
+  if (type === 'capsule') {
+    const r = s[0], L = 2 * half, mc = Math.PI * r * r * L, ms = (4 / 3) * Math.PI * r ** 3;
+    const t = mc * ((L * L) / 12 + (r * r) / 4) + ms * (0.4 * r * r + (L * L) / 4 + (3 * L * r) / 8);
+    return diag(mc + ms, t, t, 0.5 * mc * r * r + 0.4 * ms * r * r);
+  }
+  if (type !== 'mesh') return null;
+  const v = mesh.vertices, ix = mesh.indices, P = (k) => [v[3 * k], v[3 * k + 1], v[3 * k + 2]];
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const T = Array.from({ length: ix.length / 3 }, (_, t) => [P(ix[3 * t]), P(ix[3 * t + 1]), P(ix[3 * t + 2])]);
+  const area = T.map(([a, b, c]) => Math.hypot(...cross(sub(b, a), sub(c, a))) / 2), A = area.reduce((x, y) => x + y, 0);
+  if (!(A > 1e-15)) return null;
+  const fc = [0, 1, 2].map((i) => T.reduce((x, t, k) => x + (area[k] * (t[0][i] + t[1][i] + t[2][i])) / 3, 0) / A);
+  const vol = (o) => T.map(([a, b, c]) => { const p = sub(a, o), q = sub(b, o), r = sub(c, o); const w = (p[0] * (q[1] * r[2] - q[2] * r[1]) - p[1] * (q[0] * r[2] - q[2] * r[0]) + p[2] * (q[0] * r[1] - q[1] * r[0])) / 6; return mode === 'legacy' ? Math.abs(w) : w; });
+  let c = fc;
+  if (mode !== 'shell') {
+    const w = vol(fc), W = w.reduce((x, y) => x + y, 0);
+    if (!(W > 1e-15)) return null;
+    c = [0, 1, 2].map((i) => T.reduce((x, t, k) => x + w[k] * ((t[0][i] + t[1][i] + t[2][i] + fc[i]) / 4), 0) / W);
+  }
+  const w = mode === 'shell' ? area : vol(c), m = w.reduce((x, y) => x + y, 0);
+  if (!(m > 1e-15)) return null;
+  const S = new Array(9).fill(0);
+  T.forEach((t, k) => {
+    const r = t.map((p) => sub(p, c)), u = [0, 1, 2].map((i) => r[0][i] + r[1][i] + r[2][i]);
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) S[i * 3 + j] += (w[k] * (u[i] * u[j] + r[0][i] * r[0][j] + r[1][i] * r[1][j] + r[2][i] * r[2][j])) / (mode === 'shell' ? 12 : 20);
+  });
+  const tr = S[0] + S[4] + S[8];
+  return { m, c, I: S.map((x, k) => (k % 4 === 0 ? tr : 0) - x) };
+}
+
 function addURDFJoint(builder, j, parent, child, parentXform) {
   const type = j.getAttribute('type');
   const axis = nums(kids(j, 'axis')[0]?.getAttribute('xyz'), [1, 0, 0]);
@@ -313,7 +354,7 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
   for (const m of kids(doc, 'asset').flatMap((a) => kids(a, 'mesh'))) {
     const a = attrs(m);
     const file = a.file;
-    meshes.set(a.name ?? file.split('/').pop().replace(/\.[^.]+$/, ''), { url: new URL(file, meshBase).href, scale: nums(a.scale, [1, 1, 1]) });
+    meshes.set(a.name ?? file.split('/').pop().replace(/\.[^.]+$/, ''), { url: new URL(file, meshBase).href, scale: nums(a.scale, [1, 1, 1]), inertia: a.inertia ?? 'legacy' });
   }
   const meshCache = new Map();
   const getMesh = async (name) => {
@@ -325,8 +366,10 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
     return meshCache.get(name);
   };
 
-  // Geoms of a body (body -1 for worldbody); visual-class or non-colliding geoms render only.
-  const addGeoms = async (el, body, frame, cls) => {
+  // Geoms of a body (body -1 for worldbody); visual-class or non-colliding geoms render only. With parts, each geom
+  // with mass or density in compiler inertiagrouprange, colliding or not, adds its mass properties there, as in MuJoCo.
+  const groups = nums(compiler.inertiagrouprange, [0, 5]), meshMass = new Map();
+  const addGeoms = async (el, body, frame, cls, parts = null) => {
     for (const g of kids(el, 'geom')) {
       const a = attrs(g, cls);
       const type = a.type ?? 'sphere';
@@ -346,6 +389,25 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
         const axis = [-dz[1], dz[0], 0];
         const q = dz[2] < -0.999999 ? [1, 0, 0, 0] : Math.hypot(...axis) < 1e-9 ? [0, 0, 0, 1] : qaxis(axis, Math.acos(Math.max(-1, Math.min(1, dz[2]))));
         xf = [(s0[0] + s1[0]) / 2, (s0[1] + s1[1]) / 2, (s0[2] + s1[2]) / 2, ...q];
+      }
+      const rho = a.mass !== undefined ? 0 : +(a.density ?? 1000), group = +(a.group ?? 0);
+      if (parts && (+a.mass > 0 || rho > 0) && group >= groups[0] && group <= groups[1]) {
+        // A mesh's unit-density properties are computed once per mesh; a mesh that fails to load is reported below.
+        let p = null, failed = false;
+        if (type === 'mesh') {
+          const mode = meshes.get(a.mesh)?.inertia ?? 'legacy', key = `${a.mesh}\n${mode}`;
+          if (!meshMass.has(key)) {
+            try {
+              if (mode === 'convex') console.warn(`MJCF mesh ${a.mesh}: inertia="convex" is computed as "exact"`);
+              meshMass.set(key, geomInertia('mesh', size, half, await getMesh(a.mesh), mode));
+            } catch { failed = true; }
+          }
+          p = meshMass.get(key) ?? null;
+        } else p = geomInertia(type, size, half, null);
+        if (p) {
+          const k = rho || +a.mass / p.m;
+          parts.push({ m: p.m * k, c: tmul(xf, [...p.c, 0, 0, 0, 1]).slice(0, 3), I: rotateInertia(p.I.map((x) => x * k), xf.slice(3)) });
+        } else if (!failed && type !== 'plane' && type !== 'hfield') console.warn(`MJCF geom ${a.name ?? type} adds no mass`);
       }
       if (visual) {
         if (type === 'mesh' && body >= 0) {
@@ -414,16 +476,25 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
       }
       if (!free && js.length === 1 && js[0][1].name) dofOf.set(js[0][1].name, [j, 0]);
       joints.set(label, j);
-      await addGeoms(c, body, IDENTITY, ccls);
-      const inertial = kids(c, 'inertial')[0];
-      if (inertial && (compiler.inertiafromgeom ?? 'auto') !== 'true') {
+      const inertial = kids(c, 'inertial')[0], fromGeoms = compiler.inertiafromgeom ?? 'auto';
+      const parts = fromGeoms === 'true' || (!inertial && fromGeoms !== 'false') ? [] : null;
+      await addGeoms(c, body, IDENTITY, ccls, parts);
+      if (parts) {
+        const m = parts.reduce((s, p) => s + p.m, 0), com = [0, 1, 2].map((i) => (m > 0 ? parts.reduce((s, p) => s + p.m * p.c[i], 0) / m : 0));
+        const I = new Array(9).fill(0);
+        for (const p of parts) {
+          const d = [0, 1, 2].map((i) => p.c[i] - com[i]), dd = d[0] ** 2 + d[1] ** 2 + d[2] ** 2;
+          for (let k = 0; k < 9; k++) I[k] += p.I[k] + p.m * ((k % 4 === 0 ? dd : 0) - d[Math.floor(k / 3)] * d[k % 3]);
+        }
+        builder.setBodyInertia(body, { mass: m, com, inertia: I });
+      } else if (inertial) {
         const ia = attrs(inertial, ccls);
         const f = pose(ia);
         let I;
         if (ia.diaginertia) { const d = nums(ia.diaginertia); I = [d[0], 0, 0, 0, d[1], 0, 0, 0, d[2]]; }
         else { const v = nums(ia.fullinertia, [0, 0, 0, 0, 0, 0]); I = [v[0], v[3], v[4], v[3], v[1], v[5], v[4], v[5], v[2]]; }
         builder.setBodyInertia(body, { mass: +(ia.mass ?? 0), com: f.slice(0, 3), inertia: rotateInertia(I, f.slice(3)) });
-      }
+      } else builder.setBodyInertia(body, { mass: 0, com: [0, 0, 0], inertia: new Array(9).fill(0) });  // inertiafromgeom="false"
       await walk(c, body, worldXf, IDENTITY, ccls);
     }
   };
