@@ -21,6 +21,15 @@ interface RobotProps {
   ref?: Ref<RobotHandle>;
 }
 
+/** First Newton dof per joint name, once the robot's scene is finalized. */
+export function robotDofs(robot: LoadedRobot, builder: Pick<SceneBuilder, 'jointDof'>) {
+  const dofs = new Map<string, number>();
+  for (const [name, joint] of robot.joints) dofs.set(name, builder.jointDof(joint));
+  // MJCF also names each hinge and slide that a body combines into one D6 joint.
+  for (const [name, [joint, axis]] of robot.dofs ?? []) dofs.set(name, builder.jointDof(joint) + axis);
+  return dofs;
+}
+
 type Loader = (builder: SceneBuilder, text: string, baseUrl: string) => Promise<LoadedRobot>;
 
 const folderOf = (url: string) => url.slice(0, url.lastIndexOf('/') + 1);
@@ -44,7 +53,7 @@ function useRobot(component: string, load: Loader, { src, baseUrl, ref }: RobotP
         built.bodies.clear();
         built.dofs.clear();
         for (const [name, body] of robot.bodies) built.bodies.set(name, body);
-        for (const [name, joint] of robot.joints) built.dofs.set(name, robot.dofs?.get(name) ?? builder.jointDof(joint));
+        for (const [name, dof] of robotDofs(robot, builder)) built.dofs.set(name, dof);
       },
     });
   }, [registry, src, baseUrl, key, built]);
