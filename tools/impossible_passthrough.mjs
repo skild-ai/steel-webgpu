@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// Rebuild with node tools/impossible_passthrough.mjs. Profile dimensions are in millimetres.
+// Rebuild with node tools/impossible_passthrough.mjs. The offline collider baker uses
+// Python 3 with NumPy and Shapely 2 (set PYTHON to select its interpreter).
+// Profile dimensions are in millimetres.
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { SceneBuilder } from '../packages/steel-webgpu/src/builder.js';
 
@@ -185,53 +189,36 @@ function makePart(body, sleeve, color) {
   }
   scene.addVisualMesh(body, { vertices, indices, xform: pose(base), color });
 
-  // Short convex sweeps follow the undercut neck and bulb independently. Recess the
-  // sliding flanks slightly to allow for chord error on the helices at a 60 Hz timestep.
-  function hull(points) {
-    // Leave radial clearance for the faceted bulb tips as the insert turns under load.
-    if (!sleeve) points = points.map(([x, y, z]) => [x * 0.95, y * 0.95, z]);
-    const center = [0, 1, 2].map((axis) => points.reduce((s, p) => s + p[axis], 0) / points.length);
-    scene.addShapeConvexHull(body, {
-      vertices: points.map((p) => p.map((v, i) => v - center[i])),
-      xform: [center[0], center[1], center[2] + base / 1000, 0, 0, 0, 1],
-      color,
-      ...material,
-    });
-  }
-  const bands = sleeve ? [first, 13, 20, outerPetal, last] : [root * 0.92, 13, 19.5, last];
-  for (let k = 0; k < petals; k++) {
-    for (let i = 1; i < bands.length; i++) {
-      const a = bands[i - 1],
-        b = bands[i];
-      const top = Math.min(height, (rim - a) / taper);
-      const layers = Math.ceil(top / 4.4);
-      for (let j = 0; j < layers; j++) {
-        const pts = [];
-        for (const z of [(top * j) / layers, (top * (j + 1)) / layers]) {
-          const end = Math.max(a, Math.min(radiusAt(z), b));
-          for (const r of [a, (a + end) / 2, end]) {
-            const flankInset = 1.6; // millimetres, measured along the arc
-            const w = Math.max(0, width(r, z) - flankInset / r);
-            for (const angle of [-w, 0, w]) pts.push(point(k, r, z, angle));
-          }
-        }
-        hull(pts);
-      }
+  const baker = fileURLToPath(new URL('./passthrough_colliders.py', import.meta.url));
+  const { cells, inertia } = JSON.parse(
+    execFileSync(process.env.PYTHON ?? 'python3', [baker], {
+      input: JSON.stringify({ vertices, indices, sleeve, petals, lead, root }),
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024,
+    }),
+  );
+  if (inertia) scene.setBodyInertia(body, inertia);
+  for (const [points, copies] of cells) {
+    for (let k = 0; k < copies; k++) {
+      const angle = (2 * Math.PI * k) / copies;
+      const cell = points.map(([x, y, z]) => [
+        (x * Math.cos(angle) - y * Math.sin(angle)) / 1000,
+        (x * Math.sin(angle) + y * Math.cos(angle)) / 1000,
+        z / 1000,
+      ]);
+      const center = [0, 1, 2].map((axis) => cell.reduce((sum, p) => sum + p[axis], 0) / cell.length);
+      scene.addShapeConvexHull(body, {
+        vertices: cell.map((p) => p.map((v, i) => v - center[i])),
+        xform: [center[0], center[1], center[2] + base / 1000, 0, 0, 0, 1],
+        color,
+        ...material,
+      });
     }
-  }
-  if (!sleeve) {
-    const rings = [0, (rim - root) / taper, height - noseHeight, height - 0.3, height].flatMap((z) =>
-      Array.from({ length: 24 }, (_, i) => {
-        const r = Math.min(root, radiusAt(z));
-        return point(0, r, z, (i * 2 * Math.PI) / 24 - twist(z));
-      }),
-    );
-    hull(rings);
   }
 }
 makePart(insert, false, [0.94, 0.28, 0.1]);
 makePart(-1, true, [0.06, 0.47, 0.66]);
-const { json, bin } = scene.finalize({ solver: { substeps: 1, iterations: 20, nesterov_momentum: false } });
+const { json, bin } = scene.finalize({ solver: { substeps: 1, iterations: 20, nesterov_momentum: false, contact_regularization: 0.15 } });
 json.demo = 'impossible_passthrough';
 json.mouse_drag = true;
 json.info = {
