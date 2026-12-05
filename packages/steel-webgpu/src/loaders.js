@@ -432,12 +432,17 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
     await walk(world, -1, xform, IDENTITY, 'main');
   }
 
-  // Actuators: position (kp, kv) and velocity (kv) set the joint's drive gains.
+  // Actuators: position (kp, kv or dampratio) and velocity (kv) set the joint's drive gains. A dampratio is resolved
+  // to damping by finalize(), from the dof's inertia, as MuJoCo's compiler does.
   for (const act of kids(doc, 'actuator').flatMap((a) => [...a.children])) {
     const a = attrs(act);
     const target = dofOf.get(a.joint);
     if (!target) continue;
-    if (act.tagName === 'position') builder.setJointDofConfig(target[0], target[1], { targetKe: +(a.kp ?? 1), targetKd: +(a.kv ?? 0) });
+    if (act.tagName === 'position') {
+      const kv = +(a.kv ?? 0), dampratio = +(a.dampratio ?? 0);
+      if (kv > 0 && dampratio > 0) console.warn(`MJCF position actuator on ${a.joint} sets both kv and dampratio; kv is used`);
+      builder.setJointDofConfig(target[0], target[1], { targetKe: +(a.kp ?? 1), targetKd: kv, dampratio: kv > 0 ? 0 : dampratio });
+    }
     else if (act.tagName === 'velocity') builder.setJointDofConfig(target[0], target[1], { targetKd: +(a.kv ?? 1) });
     else if (act.tagName === 'general' && a.biastype === 'affine') {
       // A PD servo (gain kp, bias -kp, -kv) becomes the joint drive; Newton leaves it to MuJoCo's actuators.
