@@ -128,9 +128,9 @@
  {
   "name": "impossible_passthrough",
   "title": "Impossible passthrough",
-  "about": "Gravity turns a three-lobed insert through a matching helical sleeve and drops it onto the floor.",
+  "about": "Gravity turns a flower-shaped helical insert through a matching tapered sleeve.",
   "category": "Mechanisms",
-  "short": "Drop a twisted insert through a matching sleeve."
+  "short": "Drop a fluted cone through an interlocking spiral sleeve."
  },
  {
   "name": "bolt_sweep",
