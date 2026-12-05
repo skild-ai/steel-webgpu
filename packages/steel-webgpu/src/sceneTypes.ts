@@ -57,6 +57,8 @@ export interface VisualJson {
 }
 
 export interface ShapeJson {
+  type?: number;
+  group?: number;
   body: number;
   xf: Transform;
   color: Vec3;
@@ -78,6 +80,7 @@ export interface SceneInfoJson {
 }
 
 export interface SceneJson {
+  geo_type_names?: { MESH: number; CONVEX_MESH: number };
   demo: string;
   fps: number;
   bodies: { count: number; com: Vec3[]; q: Transform[] };

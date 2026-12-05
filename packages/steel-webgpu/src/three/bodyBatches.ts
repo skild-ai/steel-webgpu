@@ -71,28 +71,49 @@ export function layoutScene(scene: SceneJson): SceneLayout {
   return { ...batchPieces(scene, placed), planes };
 }
 
-// Static geometry grey; bodies spread around the hue circle by the golden ratio.
-const STATIC_TINT: Vec3 = [0.62, 0.64, 0.68];
-function bodyTint(body: number): Vec3 {
-  const h = (body * 0.618034) % 1;
-  const s = 0.55;
-  const l = 0.58;
-  const a = s * Math.min(l, 1 - l);
+// Steel Metal uses the authored sRGB hue as the center of a small range. The
+// golden-ratio sequence and three brightness levels distinguish neighboring convex cells.
+function convexPieceTint(base: Vec3, ordinal: number): Vec3 {
+  const [r, g, b] = base;
+  const max = Math.max(r, g, b),
+    min = Math.min(r, g, b),
+    chroma = max - min;
+  let hue = 0;
+  if (chroma > 0) {
+    if (max === r) hue = (g - b) / chroma;
+    else if (max === g) hue = (b - r) / chroma + 2;
+    else hue = (r - g) / chroma + 4;
+  }
+  const phase = (ordinal * 0.61803398875) % 1;
+  const h = (hue / 6 + 0.21 * (phase - 0.5) + 1) % 1;
+  const saturation = Math.max(0.48, max > 0 ? chroma / max : 0);
+  const value = 0.65 + 0.17 * (ordinal % 3);
   const channel = (n: number) => {
-    const k = (n + h * 12) % 12;
-    return l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+    const k = (n + h * 6) % 6;
+    return value * (1 - saturation * Math.max(0, Math.min(k, 4 - k, 1)));
   };
-  return [channel(0), channel(8), channel(4)];
+  return [channel(5), channel(3), channel(1)];
 }
 
-/** The collision view: every convex hull the solver collides, one flat tint per body, planes left to the scene. */
+/** Draws active solver shapes at their authored transforms, including hidden convex cells. */
 export function collisionLayout(scene: SceneJson): SceneLayout {
-  const placed = scene.shapes.flatMap((shape): Placed[] =>
-    shape.hull
-      ? [{ source: { kind: 'hull', hull: shape.hull }, color: shape.body < 0 ? STATIC_TINT : bodyTint(shape.body), body: shape.body, xf: shape.xf }]
-      : [],
-  );
-  return { ...batchPieces(scene, placed), planes: [] };
+  const placed: Placed[] = [],
+    planes: Transform[] = [];
+  const count = new Map<number, number>();
+  const types = scene.geo_type_names;
+  for (const shape of scene.shapes) {
+    if (shape.group === 0) continue;
+    if (shape.plane) planes.push(shape.xf);
+    if (!shape.hull) continue;
+    let color = shape.color;
+    if (shape.type === undefined || !types || shape.type === types.MESH || shape.type === types.CONVEX_MESH) {
+      const ordinal = count.get(shape.body) ?? 0;
+      count.set(shape.body, ordinal + 1);
+      color = convexPieceTint(color, ordinal);
+    }
+    placed.push({ source: { kind: 'hull', hull: shape.hull }, body: shape.body, xf: shape.xf, color });
+  }
+  return { ...batchPieces(scene, placed), planes };
 }
 
 function batchPieces(scene: SceneJson, placed: Placed[]): Omit<SceneLayout, 'planes'> {

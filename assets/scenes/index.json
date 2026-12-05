@@ -126,6 +126,13 @@
   "short": "A counterweight trebuchet hurls a boulder at a brick wall."
  },
  {
+  "name": "impossible_passthrough",
+  "title": "Impossible passthrough",
+  "about": "Gravity turns a flower-shaped helical insert through a matching tapered sleeve.",
+  "category": "Mechanisms",
+  "short": "Drop a fluted cone through an interlocking spiral sleeve."
+ },
+ {
   "name": "bolt_sweep",
   "title": "Bolt sweep",
   "about": "A robot drags a scraper across the table and sweeps 96 loose nuts, bolts and washers into a bin.",

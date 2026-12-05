@@ -35,7 +35,7 @@ export interface SceneProps {
   paused?: boolean;
   /** Holds the simulation without pausing it, e.g. while an overlay covers the canvas. */
   suspended?: boolean;
-  /** Draws the convex hulls the solver collides, one flat tint per body, instead of the scene's visuals. */
+  /** Draws the convex hulls the solver collides, a distinct tint for each convex piece, instead of the scene's visuals. */
   collision?: boolean;
   /** Orbit controls around the scene's camera target. */
   controls?: boolean;

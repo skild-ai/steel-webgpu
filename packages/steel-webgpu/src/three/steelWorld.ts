@@ -202,7 +202,7 @@ export class SteelWorld implements PullTarget {
     this.posesDirty = true;
   }
 
-  /** Shows the convex hulls the solver collides, one flat tint per body, instead of the scene's visuals. */
+  /** Shows the convex hulls the solver collides, a distinct tint for each convex piece, instead of the scene's visuals. */
   setCollisionView(on: boolean) {
     if (!this.disposed) this.graph.setCollisionView(on);
   }
