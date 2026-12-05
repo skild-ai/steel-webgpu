@@ -486,6 +486,8 @@ export class SceneBuilder {
       mimics: [], targets, target_frames: 0, driven: 0, integral_count: 0, demo: 'built', control: null, solver: s, info: {},
       joint_type_names: { ...JT }, geo_type_names: { ...GT },
     };
-    return { json, bin, f32: (r) => new Float32Array(bin, r.off, r.n), u32: (r) => new Uint32Array(bin, r.off, r.n) };
+    const f32 = (r) => new Float32Array(bin, r.off, r.n), u32 = (r) => new Uint32Array(bin, r.off, r.n);
+    // Visual meshes live in the blob; mesh() reads them as loadScene's does, for the three.js scene graph.
+    return { json, bin, f32, u32, mesh: (m) => ({ pos: f32(m.v), idx: u32(m.i), uv: m.uv ? f32(m.uv) : null }) };
   }
 }
