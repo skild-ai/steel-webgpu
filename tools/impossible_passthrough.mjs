@@ -16,11 +16,11 @@ const rim = 28,
   sleeveHeight = 86;
 const gap = 12,
   sleeveFloor = 123;
-const material = { mu: 0.025, gap: 0.00012, restitution: 0 };
+const material = { mu: 0.035, gap: 0.00012, restitution: 0 };
 const scene = new SceneBuilder({ fps: 60 });
 const twist = (z) => (2 * Math.PI * z) / lead;
 const pose = (z, yaw = 0) => [0, 0, z / 1000, 0, 0, Math.sin(yaw / 2), Math.cos(yaw / 2)];
-scene.addGroundPlane(material);
+scene.addGroundPlane({ ...material, mu: 0.65 });
 const insert = scene.addBody({ label: 'Insert', xform: pose(sleeveFloor + sleeveHeight + gap, twist(sleeveHeight)) });
 
 // Draw half of one flower petal in the base plane. The round bulb overhangs its narrow
@@ -188,6 +188,8 @@ function makePart(body, sleeve, color) {
   // Short convex sweeps follow the undercut neck and bulb independently. Recess the
   // sliding flanks slightly to allow for chord error on the helices at a 60 Hz timestep.
   function hull(points) {
+    // Leave radial clearance for the faceted bulb tips as the insert turns under load.
+    if (!sleeve) points = points.map(([x, y, z]) => [x * 0.95, y * 0.95, z]);
     const center = [0, 1, 2].map((axis) => points.reduce((s, p) => s + p[axis], 0) / points.length);
     scene.addShapeConvexHull(body, {
       vertices: points.map((p) => p.map((v, i) => v - center[i])),
@@ -208,7 +210,7 @@ function makePart(body, sleeve, color) {
         for (const z of [(top * j) / layers, (top * (j + 1)) / layers]) {
           const end = Math.max(a, Math.min(radiusAt(z), b));
           for (const r of [a, (a + end) / 2, end]) {
-            const flankInset = 1.55; // millimetres, measured along the arc
+            const flankInset = 1.6; // millimetres, measured along the arc
             const w = Math.max(0, width(r, z) - flankInset / r);
             for (const angle of [-w, 0, w]) pts.push(point(k, r, z, angle));
           }
@@ -229,7 +231,7 @@ function makePart(body, sleeve, color) {
 }
 makePart(insert, false, [0.94, 0.28, 0.1]);
 makePart(-1, true, [0.06, 0.47, 0.66]);
-const { json, bin } = scene.finalize({ solver: { substeps: 1, iterations: 12, nesterov_momentum: true } });
+const { json, bin } = scene.finalize({ solver: { substeps: 1, iterations: 20, nesterov_momentum: false } });
 json.demo = 'impossible_passthrough';
 json.mouse_drag = true;
 json.info = {
