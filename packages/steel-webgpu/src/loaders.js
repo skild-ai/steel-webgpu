@@ -216,15 +216,47 @@ function addURDFJoint(builder, j, parent, child, parentXform) {
 }
 
 // --- MJCF --------------------------------------------------------------------------------------
-// Add an MJCF model (worldbody, nested defaults, mesh assets, joints, position/velocity/PD-general actuators,
+async function fetchText(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+  return r.text();
+}
+
+// <include file>: as in MuJoCo, the children of the file's <mujoco> root replace the element, at any depth and
+// recursively. The path resolves against the main file, else against the including file; a file is included once.
+async function expandIncludes(doc, base, loadText) {
+  const from = new Map(), seen = new Set();
+  for (let inc; (inc = doc.querySelector('include'));) {
+    const file = inc.getAttribute('file');
+    if (!file) throw new Error('MJCF <include> has no file');
+    const urls = [...new Set([new URL(file, base).href, new URL(file, from.get(inc) ?? base).href])];
+    let url, text, err;
+    for (const u of urls) { try { text = await loadText(u); url = u; break; } catch (e) { err ??= e; } }
+    if (url === undefined) throw err;
+    if (seen.has(url)) throw new Error(`MJCF include ${file}: already included`);
+    seen.add(url);
+    const root = xml(text);
+    if (root.tagName !== 'mujoco') throw new Error(`MJCF include ${file}: root is <${root.tagName}>, not <mujoco>`);
+    for (const c of [...root.children]) {
+      const n = doc.ownerDocument.importNode(c, true);
+      for (const i of [n, ...n.querySelectorAll('include')]) if (i.tagName === 'include') from.set(i, url);
+      inc.parentNode.insertBefore(n, inc);
+    }
+    inc.remove();
+  }
+}
+
+// Add an MJCF model (includes, worldbody, nested defaults, mesh assets, joints, position/velocity/PD-general actuators,
 // contact excludes). Several hinge/slide joints in one body become one D6 joint (slides first), as
-// in Newton. baseUrl resolves mesh files against the compiler meshdir.
-export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadMesh = fetchMesh, material = {} } = {}) {
+// in Newton. baseUrl resolves includes, and mesh files against the compiler meshdir.
+export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadMesh = fetchMesh, loadText = fetchText, material = {} } = {}) {
   const doc = xml(text);
-  const compiler = kids(doc, 'compiler')[0];
-  const degrees = (compiler?.getAttribute('angle') ?? 'degree') === 'degree';
-  const eulerseq = compiler?.getAttribute('eulerseq') ?? 'xyz';
-  const meshBase = new URL((compiler?.getAttribute('meshdir') ?? '').replace(/\/?$/, '/'), baseUrl ?? location.href).href;
+  await expandIncludes(doc, baseUrl ?? location.href, loadText);
+  // Repeated <compiler>, top-level <default> and <worldbody> sections (one per included file) add up, later ones winning.
+  const compiler = Object.assign({}, ...kids(doc, 'compiler').map((c) => Object.fromEntries([...c.attributes].map((a) => [a.name, a.value]))));
+  const degrees = (compiler.angle ?? 'degree') === 'degree';
+  const eulerseq = compiler.eulerseq ?? 'xyz';
+  const meshBase = new URL((compiler.meshdir ?? '').replace(/\/?$/, '/'), baseUrl ?? location.href).href;
   const ang = (v) => (degrees ? (v * Math.PI) / 180 : v);
 
   // Default classes: name -> { tag: attributes }, each inheriting its parent's.
@@ -240,7 +272,7 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
     classes.set(name, own);
     for (const c of kids(el, 'default')) readDefaults(c, own);
   };
-  for (const d of kids(doc, 'default')) readDefaults(d, null);
+  for (const d of kids(doc, 'default')) readDefaults(d, classes.get('main'));
   const attrs = (el, cls) => {
     const tag = el.tagName === 'freejoint' ? 'joint' : el.tagName;
     const base = classes.get(el.getAttribute('class') ?? cls ?? 'main')?.[tag] ?? {};
@@ -335,7 +367,6 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
   };
 
   const bodies = new Map(), joints = new Map(), dofOf = new Map();
-  const world = kids(doc, 'worldbody')[0];
   const walk = async (el, parent, parentWorld, frame, cls) => {
     for (const c of el.children) {
       if (c.tagName === 'frame') { await walk(c, parent, parentWorld, tmul(frame, pose(attrs(c, cls))), c.getAttribute('childclass') ?? cls); continue; }
@@ -385,7 +416,7 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
       joints.set(label, j);
       await addGeoms(c, body, IDENTITY, ccls);
       const inertial = kids(c, 'inertial')[0];
-      if (inertial && (compiler?.getAttribute('inertiafromgeom') ?? 'auto') !== 'true') {
+      if (inertial && (compiler.inertiafromgeom ?? 'auto') !== 'true') {
         const ia = attrs(inertial, ccls);
         const f = pose(ia);
         let I;
@@ -396,8 +427,10 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
       await walk(c, body, worldXf, IDENTITY, ccls);
     }
   };
-  await addGeoms(world, -1, xform, 'main');
-  await walk(world, -1, xform, IDENTITY, 'main');
+  for (const world of kids(doc, 'worldbody')) {
+    await addGeoms(world, -1, xform, 'main');
+    await walk(world, -1, xform, IDENTITY, 'main');
+  }
 
   // Actuators: position (kp, kv) and velocity (kv) set the joint's drive gains.
   for (const act of kids(doc, 'actuator').flatMap((a) => [...a.children])) {
@@ -418,6 +451,22 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
     builder.shapes.forEach((s1, i) => builder.shapes.forEach((s2, k) => {
       if (i < k && ((s1.body === b1 && s2.body === b2) || (s1.body === b2 && s2.body === b1))) builder.addCollisionFilter(i, k);
     }));
+  }
+  // <equality><joint>: joint1 = c0 + c1 * joint2 makes joint1 mimic joint2, as in Newton's importer. Both count from
+  // their ref, as in MuJoCo's polynomial. Only one-dof pairs and the c0, c1 terms carry over.
+  for (const eq of kids(doc, 'equality').flatMap((e) => kids(e, 'joint'))) {
+    const n1 = eq.getAttribute('joint1'), n2 = eq.getAttribute('joint2');
+    const f = dofOf.get(n1), r = n2 && dofOf.get(n2);
+    if (!f || (n2 && !r)) throw new Error(`MJCF joint equality: unknown joint ${f ? n2 : n1}`);
+    if (r && f[0] === r[0]) throw new Error(`MJCF joint equality: ${n1} is both joints`);
+    if (eq.getAttribute('active') === 'false') continue;
+    if (!r || builder.joints[f[0]].axes.length !== 1 || builder.joints[r[0]].axes.length !== 1) {
+      console.warn(`MJCF joint equality ${n1}${n2 ? ` = f(${n2})` : ''} skipped: a mimic couples two one-dof joints`);
+      continue;
+    }
+    const v = nums(eq.getAttribute('polycoef'), []), c = [0, 1, 0, 0, 0].map((d, k) => v[k] ?? d);
+    if (c.slice(2).some((x) => x !== 0)) console.warn(`MJCF joint equality ${n1} = f(${n2}): polycoef terms past the linear one are dropped`);
+    builder.setJointMimic(f[0], r[0], [c[0], c[1]]);
   }
   return { bodies, joints, dofs: dofOf };
 }
