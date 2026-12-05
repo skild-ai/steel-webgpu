@@ -2044,9 +2044,10 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     atomicStore(&sched[S_CORDER + atomicLoad(&sched[S_USTART + wcol[u0]]) + atomicLoad(&sched[S_CLOCAL + c])], c);
   }
   storageBarrier(); workgroupBarrier();
-  // Each listed contact's group key, then its group's leader via an O(nl) open-addressed hash table.
+  // Each listed contact's group key, then its group's leader via a dynamically sized O(nl) hash table.
   let nl = min(atomicLoad(&sched[S_USTART + nu]), MAXC);
-  for (var i = tid; i < RH; i += WG) { atomicStore(&sched[S_RHT + i], 0u); }
+  let rh = select(0u, min(RH, 1u << (32u - countLeadingZeros(max(nl * 2u, 255u)))), nl > 0u);
+  for (var i = tid; i < rh; i += WG) { atomicStore(&sched[S_RHT + i], 0u); }
   for (var p = tid; p < nl; p += WG) {
     let g = bp_contact(atomicLoad(&sched[S_CORDER + p]));
     atomicStore(&sched[S_RK0 + p], g.k.x); atomicStore(&sched[S_RK1 + p], g.k.y); atomicStore(&sched[S_RK2 + p], g.k.z);
@@ -2057,7 +2058,7 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     let u = unit_of(p, nu);
     let st = atomicLoad(&sched[S_USTART + u]);
     let k0 = atomicLoad(&sched[S_RK0 + p]); let k1 = atomicLoad(&sched[S_RK1 + p]); let k2 = atomicLoad(&sched[S_RK2 + p]);
-    var h = ((u * 2654435761u) ^ (k0 * 2246822519u) ^ (k1 * 3266489917u) ^ (k2 * 668265263u)) & (RH - 1u);
+    var h = ((u * 2654435761u) ^ (k0 * 2246822519u) ^ (k1 * 3266489917u) ^ (k2 * 668265263u)) & (rh - 1u);
     var lead = p;
     var found = false;
     for (var probe = 0u; probe < 64u; probe++) {
@@ -2067,7 +2068,7 @@ fn main(@builtin(local_invocation_index) tid: u32) {
       if (unit_of(m, nu) == u && atomicLoad(&sched[S_RK2 + m]) == k2 && atomicLoad(&sched[S_RK0 + m]) == k0 && atomicLoad(&sched[S_RK1 + m]) == k1) {
         lead = m; found = true; break;
       }
-      h = (h + 1u) & (RH - 1u);
+      h = (h + 1u) & (rh - 1u);
     }
     if (!found) {
       for (var m = st; m < p; m++) {
@@ -2130,7 +2131,6 @@ fn main(@builtin(local_invocation_index) tid: u32) {
   // Phase 5b: schedule contact colors before row construction (LONGEST_FIRST == 0) so rows in
   // parallel mass-splitting batches can scale their effective mass by each shared body's batch share.
   let total = min(atomicLoad(&sched[S_USTART + nu]), MAXC);
-  for (var i = tid; i < NBP * NBATCH; i += WG) { atomicStore(&sched[S_SHCNT + i], 0u); }
   for (var i = tid; i < NBP; i += WG) { atomicStore(&sched[S_SHLIST + i], 0u); }
   if (tid == 0u) { wexact = NCOL; wsh = 0u; atomicStore(&sched[S_META + 4u], NCOL); atomicStore(&sched[S_META + 5u], 0u); }
   if (LONGEST_FIRST == 0u) {
@@ -2203,6 +2203,8 @@ fn main(@builtin(local_invocation_index) tid: u32) {
       atomicStore(&sched[S_UTP + sp], select(0xffffffffu, atomicLoad(&sched[S_ROWOF + (packed & 0xffffu)]), packed != 0u));
     }
     if (exact_c < NCOL) {
+      for (var i = tid; i < NBP * NBATCH; i += WG) { atomicStore(&sched[S_SHCNT + i], 0u); }
+      storageBarrier(); workgroupBarrier();
       for (var row = tid; row < total; row += WG) {
         let col = atomicLoad(&sched[S_PCOL + row]);
         if (col >= exact_c && col < NCOL) {
