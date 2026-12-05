@@ -126,6 +126,13 @@
   "short": "A counterweight trebuchet hurls a boulder at a brick wall."
  },
  {
+  "name": "impossible_passthrough",
+  "title": "Impossible passthrough",
+  "about": "Gravity turns a three-lobed insert through a matching helical sleeve and drops it onto the floor.",
+  "category": "Mechanisms",
+  "short": "Drop a twisted insert through a matching sleeve."
+ },
+ {
   "name": "bolt_sweep",
   "title": "Bolt sweep",
   "about": "A robot drags a scraper across the table and sweeps 96 loose nuts, bolts and washers into a bin.",
