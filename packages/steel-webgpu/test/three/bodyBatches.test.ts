@@ -1,5 +1,5 @@
 import { expect, test } from 'vite-plus/test';
-import { layoutScene } from '../../src/three/bodyBatches';
+import { collisionLayout, layoutScene } from '../../src/three/bodyBatches';
 import type { SceneJson } from '../../src';
 
 const range = (off: number) => ({ off, n: 3 });
@@ -92,4 +92,29 @@ test('keeps textured pieces instanced so their UVs survive', () => {
     shapes: [],
   };
   expect(layoutScene(textured).batches.map((b) => b.texture)).toEqual(['wood.png']);
+});
+
+test('collision view colors each convex instance and preserves its placement, including fixed compounds', () => {
+  const source = { hull: hull(1000), color: [0.9, 0.25, 0.1] as [number, number, number], visible: false };
+  const shapes = [0, -1].flatMap((body) =>
+    [0, 1].map((x) => ({ ...source, body, xf: [x, 0, 0, 0, 0, 0, 1] as (typeof scene.shapes)[number]['xf'], type: 10 })),
+  );
+  const fixture: SceneJson = {
+    ...scene,
+    geo_type_names: { MESH: 8, CONVEX_MESH: 10 },
+    shapes: [...shapes, { ...shapes[0], group: 0 }, { ...shapes[0], type: 7 }, { ...scene.shapes[4], group: 0 }, scene.shapes[4]],
+  };
+  const { batches, statics, planes } = collisionLayout(fixture);
+  const pieces = batches[0].pieces;
+  expect(pieces.map((p) => p.offset)).toEqual([
+    [0, 0, -0.1],
+    [1, 0, -0.1],
+    [0, 0, -0.1],
+  ]);
+  expect(pieces[0].color).not.toEqual(pieces[1].color);
+  expect(pieces[2].color).toEqual(source.color);
+  expect(statics.map((p) => p.color)).toEqual(pieces.slice(0, 2).map((p) => p.color));
+  expect(statics.map((p) => p.xf)).toEqual(shapes.slice(2).map((s) => s.xf));
+  expect(planes).toEqual([scene.shapes[4].xf]);
+  expect(collisionLayout(fixture)).toEqual({ batches, statics, unique: [], planes });
 });
