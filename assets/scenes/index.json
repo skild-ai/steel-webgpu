@@ -35,6 +35,13 @@
   "short": "A robot hand plays Ode to Joy on a toy piano."
  },
  {
+  "name": "hand_stairs",
+  "title": "Hand on the stairs",
+  "about": "A 20-joint Wuji hand with no arm behind it walks up a spiral staircase on its fingertips. One finger steps at a time while the palm leans over the four left standing.",
+  "category": "Robot manipulation",
+  "short": "A robot hand climbs a spiral staircase on its fingertips."
+ },
+ {
   "name": "jenga",
   "title": "Jenga",
   "about": "The arm picks up a loose block and places it across the top of the tower, continuing the alternating pattern.",
@@ -124,6 +131,13 @@
   "about": "A falling counterweight swings the throwing arm; the boulder leaves the cup and smashes into a dry-stacked brick wall.",
   "category": "Mechanisms",
   "short": "A counterweight trebuchet hurls a boulder at a brick wall."
+ },
+ {
+  "name": "impossible_passthrough",
+  "title": "Impossible passthrough",
+  "about": "Gravity turns a flower-shaped helical insert through a matching tapered sleeve.",
+  "category": "Mechanisms",
+  "short": "Drop a fluted cone through an interlocking spiral sleeve."
  },
  {
   "name": "bolt_sweep",

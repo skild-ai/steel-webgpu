@@ -122,20 +122,31 @@ function batchable(base: BufferGeometry) {
   return g;
 }
 
-/** Unique pieces as one BatchedMesh with a color per instance, each placed on the GPU from its entry in `placements`. */
-function batchedPieces(parts: { base: BufferGeometry; piece: BodyPiece }[], material: Material, placements: Float32Array) {
-  const geometries = parts.map(({ base }) => batchable(base));
+/** Allocate geometry once per distinct hull/mesh and one draw instance per placement. */
+function pieceBatch(bases: BufferGeometry[], material: Material) {
+  const shared = [...new Set(bases)];
+  const geometries = shared.map(batchable);
   const vertexCount = geometries.reduce((n, g) => n + g.attributes.position.count, 0);
   const indexCount = geometries.reduce((n, g) => n + g.index!.count, 0);
-  const mesh = new BatchedMesh(parts.length, vertexCount, indexCount, material);
+  const mesh = new BatchedMesh(bases.length, vertexCount, indexCount, material);
   mesh.sortObjects = false;
   mesh.perObjectFrustumCulled = false;
   mesh.frustumCulled = false;
+  const ids = new Map(shared.map((base, i) => [base, mesh.addGeometry(geometries[i])]));
+  const instances = bases.map((base) => mesh.addInstance(ids.get(base)!));
+  return { mesh, instances };
+}
+
+/** Unique body pieces placed on the GPU from their entries in `placements`. */
+function batchedPieces(parts: { base: BufferGeometry; piece: BodyPiece }[], material: Material, placements: Float32Array) {
+  const { mesh, instances } = pieceBatch(
+    parts.map(({ base }) => base),
+    material,
+  );
   const color = new Color();
   parts.forEach(({ piece }, i) => {
-    const instance = mesh.addInstance(mesh.addGeometry(geometries[i]));
-    mesh.setColorAt(instance, srgb(piece.color, color));
-    placements.set(placementOf(piece), instance * 4 * VEC4_PER_PLACEMENT);
+    mesh.setColorAt(instances[i], srgb(piece.color, color));
+    placements.set(placementOf(piece), instances[i] * 4 * VEC4_PER_PLACEMENT);
   });
   mesh.geometry.boundingSphere = PLACED_ON_GPU;
   return mesh;
@@ -171,6 +182,8 @@ export class SceneGraph {
   private readonly baseGeometries = new Map<string, BufferGeometry>();
   private readonly instancedMaterials = new Map<string, MeshStandardNodeMaterial>();
   private readonly staticMaterials = new Map<string, MeshStandardNodeMaterial>();
+  private groundGeometry?: BufferGeometry;
+  private groundMaterial?: MeshStandardNodeMaterial;
   private pickMaterial?: MeshBasicNodeMaterial;
 
   /** `geometry` is the scene's prebuilt render geometry, e.g. from a SceneLoader; without it, it is built here. */
@@ -189,14 +202,6 @@ export class SceneGraph {
     this.root.add(this.looks);
     for (let b = 0; b < S.bodies.count; b++) this.pickBodies.push(new Group());
     this.addPieces(layout, this.looks, true);
-    let floorMaterial: MeshStandardNodeMaterial | null = null;
-    const floor = () => (floorMaterial ??= this.own(new MeshStandardNodeMaterial({ map: this.ownTexture(checkerDataTexture()), roughness: 1, metalness: 0 })));
-    for (const xf of layout.planes) {
-      const ground = new Mesh(this.ownGeometry(floorGeometry()), floor());
-      place(ground, xf);
-      ground.receiveShadow = true;
-      this.root.add(ground);
-    }
     if (S.info.pile_bin_bounds) {
       const [lo, hi] = S.info.pile_bin_bounds;
       const bin = new Box3Helper(new Box3(new Vector3(...lo), new Vector3(...hi)), 0x4fc3f7);
@@ -212,7 +217,7 @@ export class SceneGraph {
     this.root.add(this.dragDot);
   }
 
-  /** Draws the convex hulls the solver collides, one flat tint per body, in place of the scene's visuals. */
+  /** Draws the convex hulls the solver collides, a stable tint per convex piece, in place of the scene's visuals. */
   setCollisionView(on: boolean) {
     if (on && !this.collision) {
       this.collision = new Group();
@@ -259,6 +264,35 @@ export class SceneGraph {
       this.batched.push(batched);
       addPosed(batched);
       for (const { base, piece } of parts) addPickable(base, piece);
+    }
+    for (const xf of layout.planes) {
+      this.groundGeometry ??= this.ownGeometry(floorGeometry());
+      this.groundMaterial ??= this.own(new MeshStandardNodeMaterial({ map: this.ownTexture(checkerDataTexture()), roughness: 1, metalness: 0 }));
+      const ground = new Mesh(this.groundGeometry, this.groundMaterial);
+      place(ground, xf);
+      ground.receiveShadow = true;
+      parent.add(ground);
+    }
+    // Fixed decomposition cells have independent world transforms and colors. Keep
+    // the whole assembly in one batch, including repeated instances of a shared hull.
+    if (!pickable && layout.statics.length > 1) {
+      const material = this.own(bodyMaterial(WHITE, null));
+      const { mesh, instances } = pieceBatch(
+        layout.statics.map((piece) => this.geometryOf(piece.source)),
+        material,
+      );
+      const transform = new Group(),
+        color = new Color();
+      layout.statics.forEach((piece, i) => {
+        place(transform, piece.xf);
+        transform.updateMatrix();
+        mesh.setMatrixAt(instances[i], transform.matrix);
+        mesh.setColorAt(instances[i], srgb(piece.color, color));
+      });
+      mesh.castShadow = mesh.receiveShadow = true;
+      this.batched.push(mesh);
+      parent.add(mesh);
+      return;
     }
     for (const piece of layout.statics) {
       const material = this.cached(this.staticMaterials, materialKey(piece.color, piece.texture), () => bodyMaterial(piece.color, this.texture(piece.texture)));
