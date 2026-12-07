@@ -222,8 +222,21 @@ def export_model(
         if t != G.MESH or src is None or sdf_index is None or sdf_data is None or sdf_index[s] < 0:
             return {}
         sdf = sdf_data[sdf_index[s]]
+        # The builder points a mesh without texture data at an empty record: it has no SDF to export.
+        if not np.all(np.asarray(sdf["inv_sdf_dx"], dtype=np.float64) > 0):
+            return {}
+        size = np.abs(np.asarray(scale, dtype=np.float64))
+        if not bool(sdf["scale_baked"]) and not np.allclose(size, size[0], rtol=1e-6, atol=0.0):
+            # Newton pads an unbaked SDF by its margin in mesh space and scales it at query time, so the
+            # padding differs per axis and the cells are not cubes. The scene format holds one padding
+            # and one cell size, so the shape goes out as its convex hull.
+            print(
+                f"warning: mesh collider {model.shape_label[s]!r} has non-uniform scale {tuple(scale.tolist())} "
+                "and an SDF built without the scale baked in; exporting its convex hull"
+            )
+            return {}
         verts = np.asarray(src.vertices, dtype=np.float64) * np.asarray(scale, dtype=np.float64)
-        unit = np.ones(3) if bool(sdf["scale_baked"]) else np.abs(np.asarray(scale, dtype=np.float64))
+        unit = np.ones(3) if bool(sdf["scale_baked"]) else size
         lower = np.asarray(sdf["sdf_box_lower"], dtype=np.float64) * unit
         cell = unit / np.asarray(sdf["inv_sdf_dx"], dtype=np.float64)
         extents = np.ptp(verts, axis=0)
