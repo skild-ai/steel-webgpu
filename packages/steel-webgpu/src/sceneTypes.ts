@@ -57,6 +57,8 @@ export interface VisualJson {
 }
 
 export interface ShapeJson {
+  type?: number;
+  group?: number;
   body: number;
   xf: Transform;
   color: Vec3;
@@ -78,14 +80,15 @@ export interface SceneInfoJson {
 }
 
 export interface SceneJson {
+  geo_type_names?: { MESH: number; CONVEX_MESH: number };
   demo: string;
   fps: number;
   bodies: { count: number; com: Vec3[]; q: Transform[] };
   visuals: VisualJson[];
   shapes: ShapeJson[];
   info: SceneInfoJson;
-  /** False when the mouse spring may pull nothing in this scene. */
-  mouse_drag?: boolean;
+  /** False when the mouse spring may pull nothing in this scene; `'all'` when it may also pull the links of driven articulations. */
+  mouse_drag?: boolean | 'all';
 }
 
 export interface LoadedScene {

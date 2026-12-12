@@ -95,7 +95,7 @@ renderer.setAnimationLoop(() => {
 `SteelWorld.load(renderer, src, { camera: { position, target, fov } })` replaces the scene's own viewpoint, which
 `world.view` returns resolved; `applyCameraView(camera, world.view)` places a camera there and
 `readCameraView(camera, target)` reads one back. `world.beforeStep` and `world.afterStep` take callbacks run around every physics step; `world.setCollisionView(true)`
-draws the convex hulls the solver collides, one flat tint per body, instead of the visuals; `world.dispose()` releases
+draws the convex hulls the solver collides, a distinct tint for each convex piece, instead of the visuals; `world.dispose()` releases
 the Sim and its GPU resources. A complete page with orbit controls and the unsupported message is in
 [examples/vanilla-three](https://github.com/skild-ai/steel-webgpu/tree/main/examples/vanilla-three).
 

@@ -31,6 +31,11 @@ export interface DofOptions {
   effortLimit?: number;
   velocityLimit?: number;
   friction?: number;
+  /**
+   * MuJoCo's position-servo damping ratio: when `targetKd` is 0, `finalize()` sets the drive damping to
+   * `dampratio * 2 * sqrt(targetKe / w)`, with `w` the dof's inverse weight at the initial pose (armature included).
+   */
+  dampratio?: number;
 }
 
 export interface JointOptions extends DofOptions {

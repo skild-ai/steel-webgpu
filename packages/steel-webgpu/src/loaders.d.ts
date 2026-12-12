@@ -21,8 +21,8 @@ export interface LoadedRobot {
   joints: Map<string, number>;
   /** URDF: the root link's body. */
   root?: number;
-  /** MJCF: first Newton dof per joint name, valid after `finalize()`. */
-  dofs?: Map<string, number>;
+  /** MJCF: per hinge, slide or ball joint name, its joint and axis; the Newton dof is `builder.jointDof(joint) + axis` after `finalize()`. */
+  dofs?: Map<string, [joint: number, axis: number]>;
 }
 
 export declare const quatRpy: (roll: number, pitch: number, yaw: number) => [number, number, number, number];
@@ -34,6 +34,11 @@ export declare function loadURDF(
   text: string,
   options?: RobotOptions & { packages?: Record<string, string>; floating?: boolean; density?: number },
 ): Promise<LoadedRobot>;
-export declare function loadMJCF(builder: SceneBuilder, text: string, options?: RobotOptions): Promise<LoadedRobot>;
+/** `loadText` reads each `<include>` file; it defaults to `fetch`. */
+export declare function loadMJCF(
+  builder: SceneBuilder,
+  text: string,
+  options?: RobotOptions & { loadText?: (url: string) => Promise<string> },
+): Promise<LoadedRobot>;
 export declare function parseUSDA(text: string): unknown;
 export declare function loadUSDA(builder: SceneBuilder, text: string, options?: { xform?: Transform }): LoadedRobot;
