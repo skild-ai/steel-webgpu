@@ -94,6 +94,9 @@ const xml = (text) => {
   return doc.documentElement;
 };
 const kids = (el, tag) => [...el.children].filter((c) => c.tagName === tag);
+// MJCF actuator elements loadMJCF reads, and the actuator every class starts from: MuJoCo's general defaults.
+const ACTUATORS = new Set(['general', 'position', 'velocity', 'motor']);
+const MAIN_ACTUATOR = { type: 'general', gaintype: 'fixed', biastype: 'none', gainprm: [1], biasprm: [0, 0, 0] };
 
 // --- URDF --------------------------------------------------------------------------------------
 // Add a URDF robot. baseUrl resolves mesh files (package:// prefixes are stripped). The root is
@@ -304,18 +307,50 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
 
   // Default classes: name -> { tag: attributes }, each inheriting its parent's.
   const classes = new Map();
-  const readDefaults = (el, parent) => {
+  // MuJoCo keeps one actuator per class, whichever element wrote it, so actuator defaults are kept apart, in
+  // actSlots, in the general form (gainprm, biasprm) that every actuator element reads and writes.
+  const actSlots = new Map(), classParent = new Map();
+  const readDefaults = (el, parent, parentName) => {
     const name = el.getAttribute('class') ?? 'main';
     const own = {};
     for (const [tag, attrs] of Object.entries(parent ?? {})) own[tag] = { ...attrs };
+    if (parentName) classParent.set(name, parentName);
+    let slot = actSlots.get(name) ?? (parentName ? actSlots.get(parentName) : null) ?? MAIN_ACTUATOR;
     for (const c of el.children) {
       if (c.tagName === 'default') continue;
-      own[c.tagName] = { ...(own[c.tagName] ?? {}), ...Object.fromEntries([...c.attributes].map((a) => [a.name, a.value])) };
+      const ca = Object.fromEntries([...c.attributes].map((a) => [a.name, a.value]));
+      if (ACTUATORS.has(c.tagName)) slot = writeActuator(slot, c.tagName, ca, name);
+      else own[c.tagName] = { ...(own[c.tagName] ?? {}), ...ca };
     }
     classes.set(name, own);
-    for (const c of kids(el, 'default')) readDefaults(c, own);
+    actSlots.set(name, slot);
+    for (const c of kids(el, 'default')) readDefaults(c, own, name);
   };
-  for (const d of kids(doc, 'default')) readDefaults(d, classes.get('main'));
+  // An actuator element starts from its class's actuator. A shortcut (position, velocity, motor) reads its parameters
+  // from the nearest class, its own first, whose actuator was written with the same shortcut or a fixed-gain general,
+  // else from its documented defaults, as in MuJoCo's xml_shortcut.cc. A positive biasprm[2] is a dampratio.
+  function writeActuator(slot, tag, a, cls) {
+    if (tag === 'general') {
+      return { type: 'general', gaintype: a.gaintype ?? slot.gaintype, biastype: a.biastype ?? slot.biastype,
+        gainprm: a.gainprm !== undefined ? nums(a.gainprm) : slot.gainprm, biasprm: a.biasprm !== undefined ? nums(a.biasprm) : slot.biasprm };
+    }
+    if (tag === 'motor') return { ...MAIN_ACTUATOR, type: 'motor' };
+    const reads = (x) => x.type === tag || (x.type === 'general' && x.gaintype === 'fixed');
+    let src = reads(slot) ? slot : null;
+    for (let c = classParent.get(cls); !src && c; c = classParent.get(c)) if (reads(actSlots.get(c))) src = actSlots.get(c);
+    const g0 = src ? (src.gainprm[0] ?? 0) : 1, b2 = src ? (src.biasprm[2] ?? 0) : 0;
+    if (tag === 'velocity') {
+      const kv = a.kv !== undefined ? +a.kv : g0;
+      return { type: 'velocity', gaintype: 'fixed', biastype: 'affine', gainprm: [kv], biasprm: [0, 0, -kv] };
+    }
+    let kp = g0, kv = b2 < 0 ? -b2 : 0, dampratio = b2 > 0 ? b2 : 0, both = false;
+    if (a.kp !== undefined) kp = +a.kp;
+    if (a.kv !== undefined || a.dampratio !== undefined) {
+      kv = +(a.kv ?? 0); dampratio = +(a.dampratio ?? 0); both = kv > 0 && dampratio > 0;
+    }
+    return { type: 'position', gaintype: 'fixed', biastype: 'affine', gainprm: [kp], biasprm: [0, -kp, kv > 0 ? -kv : dampratio], both };
+  }
+  for (const d of kids(doc, 'default')) readDefaults(d, classes.get('main'), null);
   const attrs = (el, cls) => {
     const tag = el.tagName === 'freejoint' ? 'joint' : el.tagName;
     const base = classes.get(el.getAttribute('class') ?? cls ?? 'main')?.[tag] ?? {};
@@ -507,25 +542,21 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
     await walk(world, -1, xform, IDENTITY, 'main');
   }
 
-  // Actuators: position (kp, kv or dampratio) and velocity (kv) set the joint's drive gains. A dampratio is resolved
-  // to damping by finalize(), from the dof's inertia, as MuJoCo's compiler does.
+  // Actuators: position (kp, kv or dampratio), velocity (kv) and PD general servos set the joint's drive gains. A
+  // dampratio is resolved to damping by finalize(), from the dof's inertia, as MuJoCo's compiler does.
   for (const act of kids(doc, 'actuator').flatMap((a) => [...a.children])) {
-    const a = attrs(act);
+    if (!ACTUATORS.has(act.tagName)) continue;
+    const a = Object.fromEntries([...act.attributes].map((x) => [x.name, x.value]));
     const target = dofOf.get(a.joint);
     if (!target) continue;
-    if (act.tagName === 'position') {
-      const kv = +(a.kv ?? 0), dampratio = +(a.dampratio ?? 0);
-      if (kv > 0 && dampratio > 0) console.warn(`MJCF position actuator on ${a.joint} sets both kv and dampratio; kv is used`);
-      builder.setJointDofConfig(target[0], target[1], { targetKe: +(a.kp ?? 1), targetKd: kv, dampratio: kv > 0 ? 0 : dampratio });
-    }
-    else if (act.tagName === 'velocity') builder.setJointDofConfig(target[0], target[1], { targetKd: +(a.kv ?? 1) });
-    else if (act.tagName === 'general' && a.biastype === 'affine') {
-      // A PD servo (gain kp, bias -kp, -kv) becomes the joint drive; Newton leaves it to MuJoCo's actuators. A positive
-      // biasprm[2] is a damping ratio, as MuJoCo's compiler reads it, and finalize() resolves it as for <position>.
-      const g = nums(a.gainprm, [1]), b = nums(a.biasprm, [0, 0, 0]), b2 = b[2] ?? 0;
-      if (Math.abs(g[0] + (b[1] ?? 0)) <= 1e-9 * Math.abs(g[0])) {
-        builder.setJointDofConfig(target[0], target[1], { targetKe: g[0], targetKd: b2 > 0 ? 0 : -b2, dampratio: b2 > 0 ? b2 : 0 });
-      }
+    const cls = a.class ?? 'main';
+    const s = writeActuator(actSlots.get(cls) ?? MAIN_ACTUATOR, act.tagName, a, cls);
+    const kp = s.gainprm[0] ?? 0, b1 = s.biasprm[1] ?? 0, b2 = s.biasprm[2] ?? 0;
+    if (s.both) console.warn(`MJCF position actuator on ${a.joint} sets both kv and dampratio; kv is used`);
+    if (act.tagName === 'velocity') builder.setJointDofConfig(target[0], target[1], { targetKd: kp });
+    else if (s.biastype === 'affine' && s.gaintype === 'fixed' && Math.abs(kp + b1) <= 1e-9 * Math.abs(kp)) {
+      // A PD servo (gain kp, bias -kp, -kv) becomes the joint drive; Newton leaves it to MuJoCo's actuators.
+      builder.setJointDofConfig(target[0], target[1], { targetKe: kp, targetKd: b2 < 0 ? -b2 : 0, dampratio: b2 > 0 ? b2 : 0 });
     }
   }
   // <contact><exclude body1 body2>: no collisions between the two bodies' shapes.
