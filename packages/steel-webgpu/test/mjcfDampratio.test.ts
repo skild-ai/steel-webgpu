@@ -71,3 +71,21 @@ describe('MJCF position servo dampratio', () => {
     ).rejects.toThrow('moves no mass or armature');
   });
 });
+
+describe('MJCF general PD servo dampratio', () => {
+  const arm = `<body name="arm"><joint name="swing" axis="0 1 0"/><inertial pos="0.3 0 0" mass="2" diaginertia="0.01 0.02 0.03"/></body>`;
+  const general = (biasprm: string) =>
+    `<mujoco><worldbody>${arm}</worldbody><actuator><general joint="swing" biastype="affine" gainprm="10" biasprm="${biasprm}"/></actuator></mujoco>`;
+
+  test('a positive biasprm[2] is a dampratio, as for <position>', async () => {
+    const kd = await kdOf(general('0 -10 1'));
+    const asPosition = await kdOf(`<mujoco><worldbody>${arm}</worldbody>${servo('swing', 'kp="10" dampratio="1"')}</mujoco>`);
+    expect(kd('swing')).toBeGreaterThan(0);
+    expect(kd('swing')).toBeCloseTo(asPosition('swing'), 12);
+  });
+
+  test('a negative biasprm[2] is -kv', async () => {
+    const kd = await kdOf(general('0 -10 -3'));
+    expect(kd('swing')).toBe(3);
+  });
+});
