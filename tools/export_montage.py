@@ -22,7 +22,7 @@ from newton_export import export_model  # noqa: E402
 # Seconds, from the montage README and runners.
 DURATION = {"beer_pong": 7, "spinning_top": 9, "box_turn": 13, "cereal": 18, "toaster": 18, "lava_fall": 6}
 # Steel settings per kind (substeps, iterations), sized for 20 ms frames in the browser.
-SOLVER = {"cereal": (3, 8), "spill": (3, 10), "drawer": (4, 8), "lift": (4, 8), "stack": (2, 16)}
+SOLVER = {"cereal": (4, 8), "spill": (3, 10), "drawer": (4, 8), "lift": (4, 8), "stack": (2, 16)}
 # Grasped thin objects: the montage's point friction, with Steel's warm start so the pads'
 # twist friction converges within the iteration budget.
 SOLVER_OPTIONS = {k: {"contact_warmstart": True, "friction_anchor_beta": 0.0} for k in ("toaster", "cereal")}
