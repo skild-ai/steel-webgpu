@@ -714,10 +714,11 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
       if (jointBound !== undefined) cfg.effortLimit = jointBound;
       builder.setJointDofConfig(target[0], target[1], cfg);
     } else if (act.tagName === 'general' && a.biastype === 'affine') {
-      // A PD servo (gain kp, bias -kp, -kv) becomes the joint drive; Newton leaves it to MuJoCo's actuators.
-      const g = nums(a.gainprm, [1]), b = nums(a.biasprm, [0, 0, 0]);
+      // A PD servo (gain kp, bias -kp, -kv) becomes the joint drive; Newton leaves it to MuJoCo's actuators. A positive
+      // biasprm[2] is a damping ratio, as MuJoCo's compiler reads it, and finalize() resolves it as for <position>.
+      const g = nums(a.gainprm, [1]), b = nums(a.biasprm, [0, 0, 0]), b2 = b[2] ?? 0;
       if (Math.abs(g[0] + (b[1] ?? 0)) <= 1e-9 * Math.abs(g[0])) {
-        const cfg = { targetKe: g[0] * gainScale, targetKd: -(b[2] ?? 0) * gainScale };
+        const cfg = { targetKe: g[0] * gainScale, targetKd: b2 > 0 ? 0 : -b2 * gainScale, dampratio: b2 > 0 ? b2 : 0 };
         if (jointBound !== undefined) cfg.effortLimit = jointBound;
         builder.setJointDofConfig(target[0], target[1], cfg);
       }
