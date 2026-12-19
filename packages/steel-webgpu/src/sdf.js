@@ -605,6 +605,7 @@ export function cookBrickSparseMeshSDF(vertices, indices, opts = {}) {
     activeBrickCount,
     totalBrickCount,
     contactEdges,
+    edgeCount: contactEdges.length,
     vertices: centeredVerts,
     packedFloats,
     packedTable: brickTable,

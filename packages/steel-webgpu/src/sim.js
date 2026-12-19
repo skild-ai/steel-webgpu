@@ -135,7 +135,7 @@ export class Sim {
     for (const [art, js] of artJoints) {
       if (art < 0) { loops.push(...js); continue; }
       if (js.length === 1 && (J.type[js[0]] === JT.FREE || J.type[js[0]] === JT.DISTANCE)) continue;
-      if (js.every((j) => J.type[j] === JT.CABLE)) continue;
+      if (js.some((j) => J.type[j] === JT.CABLE) && js.every((j) => J.type[j] === JT.CABLE || J.type[j] === JT.FREE || J.type[j] === JT.FIXED)) continue;
       const a = arts.length;
       const linkStart = links.length, dofStart = dofs.length;
       const localLink = new Map();
@@ -251,9 +251,12 @@ export class Sim {
         art: bodyArt[J.child[j]],
         parentBody: J.parent[j], childBody: J.child[j],
         parentAnchor: [xp[0], xp[1], xp[2]], childAnchor: [xc[0], xc[1], xc[2]],
+        rA: [xp[0], xp[1], xp[2]], rB: [xc[0], xc[1], xc[2]],
         parentQuat: [xp[3], xp[4], xp[5], xp[6]], childQuat: [xc[3], xc[4], xc[5], xc[6]],
         parentAxis: quatRotate([xp[3], xp[4], xp[5], xp[6]], ax),
         childAxis: quatRotate([xc[3], xc[4], xc[5], xc[6]], ax),
+        axisA: quatRotate([xp[3], xp[4], xp[5], xp[6]], ax),
+        axisB: quatRotate([xc[3], xc[4], xc[5], xc[6]], ax),
       };
     });
     const closPlan = directClosureRequested && loopDescs.length > 0
@@ -471,10 +474,11 @@ export class Sim {
       statF.set(d.packedFloats, SF.SF_SDF_DATA * 4 + sdfDataOffF);
       statF.set(d.packedEdges, (SF.SF_SDF_EDGES + sdfEdgeOff * 2) * 4);
       statU.set(d.packedTable, SU.SU_SDF_TABLE + sdfTableOff);
-      statU.set([d.dims[0], d.dims[1], d.dims[2], sdfDataOffF, sdfTableOff, sdfEdgeOff, d.edgeCount, 0], SU.SU_SDF_HDR + si * 8);
+      const edgeCount = d.edgeCount ?? d.contactEdges.length;
+      statU.set([d.dims[0], d.dims[1], d.dims[2], sdfDataOffF, sdfTableOff, sdfEdgeOff, edgeCount, 0], SU.SU_SDF_HDR + si * 8);
       sdfDataOffF += Math.ceil(d.packedFloats.length / 4) * 4;
       sdfTableOff += d.packedTable.length;
-      sdfEdgeOff += d.edgeCount;
+      sdfEdgeOff += edgeCount;
     });
     // Pack direct loop-closure descriptors.
     if (closPlan) {
@@ -488,8 +492,8 @@ export class Sim {
       ? { RF_BODY: RF_BASE + rodTree.layout.RF_BODY, RF_JOINT: RF_BASE + rodTree.layout.RF_JOINT, RF_ARM: RF_BASE + rodTree.layout.RF_ARM }
       : { RF_BODY: RF_BASE, RF_JOINT: RF_BASE, RF_ARM: RF_BASE };
     const RU = rodTree
-      ? { RU_ART: RU_BASE + rodTree.layout.RU_ART, RU_JOINT: RU_BASE + rodTree.layout.RU_JOINT, RU_BJ: RU_BASE + rodTree.layout.RU_BJ }
-      : { RU_ART: RU_BASE, RU_JOINT: RU_BASE, RU_BJ: RU_BASE };
+      ? { RU_ART: RU_BASE + rodTree.layout.RU_ART, RU_JOINT: RU_BASE + rodTree.layout.RU_JOINT, RU_BJ: RU_BASE + rodTree.layout.RU_BJ, RU_SB: RU_BASE + rodTree.layout.RU_SB }
+      : { RU_ART: RU_BASE, RU_JOINT: RU_BASE, RU_BJ: RU_BASE, RU_SB: RU_BASE };
     if (rodTree) {
       statF.set(rodTree.rodStatF, RF_BASE * 4);
       statU.set(rodTree.rodStatU, RU_BASE);

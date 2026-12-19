@@ -27,11 +27,102 @@ export function solveWGSL(C, hooks = {}) {
     S_TMEM: 0,
     HERTZ: 0,
     DIRECT_CLOSURE: 0,
+    NCLOS_BLOCKS: 0,
+    MAX_BLOCK_ROWS: 1,
+    F_CLOS_CFM: 1e-6,
+    SU_CBLK: 0,
+    A_CLOS_J: 0,
+    A_CLOS_Y: 0,
+    A_CLOS_RHS: 0,
+    A_CLOS_LAM: 0,
+    A_CLOS_G: 0,
     PINCH_BLOCKS: 0,
     HAS_CABLES: 0,
   });
+  const defaultDirectClosureWGSL = (C.NCLOS_BLOCKS ?? 0) > 0 ? /* wgsl */ `
+var<workgroup> wDirRhs: array<f32, MAX_BLOCK_ROWS>;
+var<workgroup> wDirLam: array<f32, MAX_BLOCK_ROWS>;
+var<workgroup> wDirSkip: u32;
+
+fn solve_direct_closures(tid: u32, it: u32) {
+  let _it = it;
+  let g_stride = MAX_BLOCK_ROWS * MAX_BLOCK_ROWS;
+  for (var blk_id = 0u; blk_id < NCLOS_BLOCKS; blk_id++) {
+    let bo = SU_CBLK + blk_id * 8u;
+    let art_id = statU[bo + 0u];
+    let row_start = statU[bo + 3u];
+    let n = statU[bo + 4u];
+    if (tid == 0u) {
+      wDirSkip = select(0u, 1u, n == 0u || (SLEEP == 1u && node_asleep(i32(NB + art_id))));
+    }
+    if (workgroupUniformLoad(&wDirSkip) != 0u) { continue; }
+    let ai = art_info(art_id);
+    let g_base = A_CLOS_G + blk_id * g_stride;
+
+    // Residual r_a = -(J_a * aqd + rhs_a + cfm * lam_a)
+    for (var a = tid; a < n; a += WG) {
+      let ra = row_start + a;
+      var jv = 0.0;
+      for (var k = 0u; k < ai.w; k++) {
+        jv += art[A_CLOS_J + ra * NDA + k] * aqd[ai.z + k];
+      }
+      wDirRhs[a] = -(jv + art[A_CLOS_RHS + ra] + F_CLOS_CFM * art[A_CLOS_LAM + ra]);
+      wDirLam[a] = 0.0;
+    }
+    workgroupBarrier();
+
+    // Parallel right-looking forward solve L y = r
+    for (var k = 0u; k < n; k++) {
+      let diag = art[g_base + k * n + k];
+      if (tid == 0u) {
+        wDirLam[k] = select(0.0, wDirRhs[k] / diag, diag > 0.0);
+      }
+      workgroupBarrier();
+      let yk = wDirLam[k];
+      if (yk != 0.0) {
+        for (var a = k + 1u + tid; a < n; a += WG) {
+          wDirRhs[a] -= art[g_base + a * n + k] * yk;
+        }
+      }
+      workgroupBarrier();
+    }
+    // Parallel left-looking/column backward solve L^T dlam = y
+    for (var ii = 0u; ii < n; ii++) {
+      let k = n - 1u - ii;
+      let diag = art[g_base + k * n + k];
+      if (tid == 0u) {
+        wDirLam[k] = select(0.0, wDirLam[k] / diag, diag > 0.0);
+      }
+      workgroupBarrier();
+      let lk = wDirLam[k];
+      if (lk != 0.0) {
+        for (var a = tid; a < k; a += WG) {
+          wDirLam[a] -= art[g_base + k * n + a] * lk;
+        }
+      }
+      workgroupBarrier();
+    }
+
+    // Apply generalized velocity impulse aqd += Y * dlam and accumulate lam
+    for (var k = tid; k < ai.w; k += WG) {
+      var dqd = 0.0;
+      for (var a = 0u; a < n; a++) {
+        let ra = row_start + a;
+        dqd += art[A_CLOS_Y + ra * NDA + k] * wDirLam[a];
+      }
+      aqd[ai.z + k] += dqd;
+    }
+    for (var a = tid; a < n; a += WG) {
+      let ra = row_start + a;
+      art[A_CLOS_LAM + ra] += wDirLam[a];
+    }
+    workgroupBarrier();
+  }
+  if (tid < NA) { art_propagate(tid, false, true); }
+}
+` : 'fn solve_direct_closures(tid: u32, it: u32) {}\n';
   const hookDecls = [
-    directClosure ? (hooks.directClosureWGSL ?? 'fn solve_direct_closures(tid: u32, it: u32) {}\n') : '',
+    directClosure ? (hooks.directClosureWGSL ?? defaultDirectClosureWGSL) : '',
     pinchBlocks ? (hooks.pinchBlocksWGSL ?? 'fn solve_pinch_blocks(tid: u32, it: u32) {}\n') : '',
     hasCables ? (hooks.cablesWGSL ?? 'fn solve_cables(tid: u32, it: u32) {}\n') : '',
   ].join('');

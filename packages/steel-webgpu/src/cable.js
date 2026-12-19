@@ -627,59 +627,215 @@ function capsuleInertia(mass, radius, length) {
  * - Mixed `JOINT_CABLE` (3-DOF inextensible / 6-DOF extensible), `JT_REVOLUTE`, `JT_PRISMATIC`, `JT_BALL`, `JT_FIXED`, `JT_FREE`.
  */
 export function compileRodTree(cables = [], bodies = [], joints = []) {
-  // Normalize SceneBuilder's per-joint CableJointJson[] into chain descriptors automatically.
-  if (Array.isArray(cables) && cables.length > 0 && cables[0] && cables[0].child !== undefined && !cables[0].points && !cables[0].segmentLengths) {
-    const bodyPos = (b) => {
-      if (b < 0 || !bodies?.q?.[b]) return [0, 0, 0];
-      const q = bodies.q[b];
-      return [q[0], q[1], q[2]];
-    };
-    const byParent = new Map();
-    const childSet = new Set();
-    for (const cj of cables) {
-      if (!byParent.has(cj.parent)) byParent.set(cj.parent, []);
-      byParent.get(cj.parent).push(cj);
-      childSet.add(cj.child);
-    }
-    const chains = [];
-    for (const cj of cables) {
-      if (childSet.has(cj.parent)) continue;
-      // Walk chain from root parent
-      const pts = [bodyPos(cj.parent)];
-      const segLens = [];
-      let cur = cj;
-      while (cur) {
-        pts.push(bodyPos(cur.child));
-        const len = cur.rest_length > 1e-6 ? cur.rest_length : Math.hypot(
-          pts[pts.length - 1][0] - pts[pts.length - 2][0],
-          pts[pts.length - 1][1] - pts[pts.length - 2][1],
-          pts[pts.length - 1][2] - pts[pts.length - 2][2],
-        );
-        segLens.push(Math.max(len, 0.05));
-        const nexts = byParent.get(cur.child);
-        cur = nexts?.[0] ?? null;
-      }
-      chains.push({
-        points: pts,
-        segmentLengths: segLens,
-        extensible: !!cj.extensible,
-        bendStiffness: cj.bend_stiffness ?? 0,
-        bendDamping: cj.bend_damping ?? 0,
-        twistStiffness: cj.twist_stiffness ?? 0,
-        twistDamping: cj.twist_damping ?? 0,
-        stretchStiffness: cj.stretch_stiffness ?? 0,
-        stretchDamping: cj.stretch_damping ?? 0,
-        rootFixed: cj.parent < 0 || Boolean(bodies?.kinematic?.[cj.parent]),
-      });
-    }
-    cables = chains;
-    bodies = [];
-    joints = [];
-  }
-
   const rawBodies = [];
   const rawJoints = [];
   const closures = [];
+
+  // Normalize SceneBuilder / newton_export.py per-joint CableJointJson[] directly into
+  // RodTree rawBodies & rawJoints, preserving exact global `sceneBody` indices, branching
+  // topologies (e.g. Y-junction), and pinned/zero-mass anchors (e.g. plectoneme, Y-junction).
+  if (Array.isArray(cables) && cables.length > 0 && cables[0] && cables[0].child !== undefined && !cables[0].points && !cables[0].segmentLengths) {
+    const getBodyXf = (b) => {
+      const q = bodies?.q?.[b];
+      if (!q) return { p: [0, 0, 0], q: [0, 0, 0, 1] };
+      return { p: [q[0], q[1], q[2]], q: quatNorm([q[3], q[4], q[5], q[6]]) };
+    };
+    const xformInv = (xf) => {
+      const iq = quatConj(xf.q);
+      return { p: quatRot(iq, v3Scale(xf.p, -1)), q: iq };
+    };
+
+    // Index scene joint X_p / X_c by (parent, child) when available.
+    const sceneJointFrames = new Map();
+    if (joints && Array.isArray(joints.parent) && Array.isArray(joints.child)) {
+      for (let i = 0; i < joints.parent.length; i++) {
+        const key = `${joints.parent[i]}:${joints.child[i]}`;
+        const xp = joints.X_p?.[i];
+        const xc = joints.X_c?.[i];
+        if (xp && xc) {
+          sceneJointFrames.set(key, {
+            xp: { p: [xp[0], xp[1], xp[2]], q: quatNorm([xp[3], xp[4], xp[5], xp[6]]) },
+            xc: { p: [xc[0], xc[1], xc[2]], q: quatNorm([xc[3], xc[4], xc[5], xc[6]]) },
+          });
+        }
+      }
+    }
+
+    // Collect all unique scene bodies referenced by cable edges.
+    const sbToRb = new Map();
+    const rbPinned = [];
+    const ensureBody = (sb) => {
+      if (sbToRb.has(sb)) return sbToRb.get(sb);
+      const rb = rawBodies.length;
+      sbToRb.set(sb, rb);
+      const rawMass = bodies?.mass?.[sb] ?? 0.02;
+      const isPinned = rawMass <= 0 || Boolean(bodies?.kinematic?.[sb]);
+      rbPinned.push(isPinned);
+      const rawI = bodies?.inertia?.[sb];
+      let inertia = [1e-5, 1e-5, 1e-5];
+      if (Array.isArray(rawI) && rawI.length === 9) {
+        inertia = [Math.max(rawI[0], 1e-8), Math.max(rawI[4], 1e-8), Math.max(rawI[8], 1e-8)];
+      } else if (Array.isArray(rawI) && rawI.length === 3) {
+        inertia = [Math.max(rawI[0], 1e-8), Math.max(rawI[1], 1e-8), Math.max(rawI[2], 1e-8)];
+      }
+      const com = bodies?.com?.[sb] ? [...bodies.com[sb]] : [0, 0, 0];
+      const xf = getBodyXf(sb);
+      rawBodies.push({
+        sceneBody: sb,
+        mass: isPinned ? 1e6 : Math.max(rawMass, 1e-6),
+        inertia: isPinned ? [1e6, 1e6, 1e6] : inertia,
+        com,
+        radius: 0.01,
+        segmentLength: 0.05,
+        restFrame: xf.q,
+      });
+      return rb;
+    };
+
+    // Build undirected adjacency of cable edges.
+    const adj = new Map();
+    const origChildSet = new Set();
+    for (const cj of cables) {
+      if (cj.parent < 0 || cj.child < 0) continue;
+      const pRb = ensureBody(cj.parent);
+      const cRb = ensureBody(cj.child);
+      origChildSet.add(cRb);
+      const frames = sceneJointFrames.get(`${cj.parent}:${cj.child}`);
+      const xfP = getBodyXf(cj.parent);
+      const xfC = getBodyXf(cj.child);
+      const midWorld = v3Scale(v3Add(xfP.p, xfC.p), 0.5);
+      const xp = frames?.xp ?? { p: xformInvPoint(xfP, midWorld), q: [0, 0, 0, 1] };
+      const xc = frames?.xc ?? { p: xformInvPoint(xfC, midWorld), q: [0, 0, 0, 1] };
+      const edge = { pRb, cRb, xp, xc, cj };
+      if (!adj.has(pRb)) adj.set(pRb, []);
+      if (!adj.has(cRb)) adj.set(cRb, []);
+      adj.get(pRb).push(edge);
+      adj.get(cRb).push(edge);
+    }
+
+    // Orient each connected component from a pinned body (if any) or original root.
+    const visitedBody = new Uint8Array(rawBodies.length);
+    for (let startRb = 0; startRb < rawBodies.length; startRb++) {
+      if (visitedBody[startRb]) continue;
+      // Gather component nodes
+      const comp = [];
+      const qComp = [startRb];
+      visitedBody[startRb] = 1;
+      while (qComp.length > 0) {
+        const u = qComp.shift();
+        comp.push(u);
+        for (const e of adj.get(u) ?? []) {
+          const v = e.pRb === u ? e.cRb : e.pRb;
+          if (!visitedBody[v]) { visitedBody[v] = 1; qComp.push(v); }
+        }
+      }
+      // Prefer a pinned body as component root; else an original root (not in origChildSet).
+      let rootRb = comp.find((rb) => rbPinned[rb]);
+      if (rootRb === undefined) rootRb = comp.find((rb) => !origChildSet.has(rb)) ?? comp[0];
+
+      const rootXf = getBodyXf(rawBodies[rootRb].sceneBody);
+      if (rbPinned[rootRb]) {
+        rawJoints.push({
+          type: JT_FIXED,
+          extensible: false,
+          parentBody: -1,
+          childBody: rootRb,
+          dofCount: 0,
+          coordCount: 0,
+          xp: rootXf,
+          xc: { p: [0, 0, 0], q: [0, 0, 0, 1] },
+          axis: [0, 0, 1],
+          keLin: [0, 0, 0], kdLin: [0, 0, 0],
+          keAng: [0, 0, 0], kdAng: [0, 0, 0],
+          restRotation: [0, 0, 0, 1],
+          dahlEpsMax: 0, dahlTau: 0,
+          armature: [],
+          segmentLength: 0.05,
+          initQ: null, initQd: null,
+        });
+      } else {
+        rawJoints.push({
+          type: JT_FREE,
+          extensible: true,
+          parentBody: -1,
+          childBody: rootRb,
+          dofCount: 6,
+          coordCount: 7,
+          xp: { p: [0, 0, 0], q: [0, 0, 0, 1] },
+          xc: { p: [0, 0, 0], q: [0, 0, 0, 1] },
+          axis: [0, 0, 1],
+          keLin: [0, 0, 0], kdLin: [0, 0, 0],
+          keAng: [0, 0, 0], kdAng: [0, 0, 0],
+          restRotation: [0, 0, 0, 1],
+          dahlEpsMax: 0, dahlTau: 0,
+          armature: [0, 0, 0, 0, 0, 0],
+          segmentLength: 0.05,
+          initQ: [...rootXf.p, ...rootXf.q],
+          initQd: null,
+        });
+      }
+
+      // BFS tree from rootRb
+      const inTree = new Set([rootRb]);
+      const queue = [rootRb];
+      while (queue.length > 0) {
+        const u = queue.shift();
+        for (const e of adj.get(u) ?? []) {
+          const forward = e.pRb === u;
+          const v = forward ? e.cRb : e.pRb;
+          if (inTree.has(v)) continue;
+          inTree.add(v);
+          queue.push(v);
+
+          const xp = forward ? e.xp : e.xc;
+          const xc = forward ? e.xc : e.xp;
+          const xfU = getBodyXf(rawBodies[u].sceneBody);
+          const xfV = getBodyXf(rawBodies[v].sceneBody);
+          const xwpj = xformMul(xfU, xp);
+          const xwcj = xformMul(xfV, xc);
+          const xRel = xformMul(xformInv(xwpj), xwcj);
+
+          const cj = e.cj;
+          const extensible = Boolean(cj.extensible);
+          const dofCount = extensible ? 6 : 3;
+          const coordCount = extensible ? 7 : 4;
+          const ks = cj.stretch_stiffness ?? 1e4;
+          const kdS = cj.stretch_damping ?? 0;
+          const kb = cj.bend_stiffness ?? 1;
+          const kdB = cj.bend_damping ?? 0.05;
+          const kt = cj.twist_stiffness ?? kb;
+          const kdT = cj.twist_damping ?? kdB;
+
+          rawJoints.push({
+            type: JOINT_CABLE,
+            extensible,
+            parentBody: u,
+            childBody: v,
+            dofCount,
+            coordCount,
+            xp,
+            xc,
+            axis: [0, 0, 1],
+            keLin: extensible ? [ks, ks, ks] : [0, 0, 0],
+            kdLin: extensible ? [kdS, kdS, kdS] : [0, 0, 0],
+            keAng: [kb, kb, kt],
+            kdAng: [kdB, kdB, kdT],
+            restRotation: xRel.q,
+            dahlEpsMax: 0,
+            dahlTau: 0,
+            armature: new Array(dofCount).fill(0),
+            segmentLength: cj.rest_length ?? 0.05,
+            initQ: extensible ? [...xRel.p, ...xRel.q] : [...xRel.q],
+            initQd: null,
+          });
+        }
+      }
+    }
+
+    cables = [];
+    bodies = [];
+    joints = [];
+  }
 
   // Copy explicit bodies & joints first (if provided)
   for (let i = 0; i < bodies.length; i++) {
@@ -1162,10 +1318,16 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
   //   RU_ART   (4 u32 per art): [jointStart, jointEnd, dofStart, flags]
   //   RU_JOINT (8 u32 per joint): [type, parentJoint+1, parentBody+1, childBody, dofStart, dofCount, coordStart, subtreeEnd]
   //   RU_BJ    (bodyCount u32): bodyJoint[b] + 1
+  //   RU_SB    (bodyCount u32): global sceneBody index for each rod body b
   const RU_ART = 8;
   const RU_JOINT = RU_ART + articulationCount * 4;
   const RU_BJ = RU_JOINT + jointCount * 8;
-  const rodStatU = new Uint32Array(Math.max(RU_BJ + bodyCount, 8));
+  const RU_SB = RU_BJ + bodyCount;
+  const rodStatU = new Uint32Array(Math.max(RU_SB + bodyCount, 8));
+  const sceneBody = new Int32Array(bodyCount);
+  for (let b = 0; b < bodyCount; b++) {
+    sceneBody[b] = rawBodies[b].sceneBody ?? b;
+  }
   rodStatU[0] = articulationCount;
   rodStatU[1] = jointCount;
   rodStatU[2] = bodyCount;
@@ -1192,6 +1354,7 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
   }
   for (let b = 0; b < bodyCount; b++) {
     rodStatU[RU_BJ + b] = bodyJoint[b] + 1;
+    rodStatU[RU_SB + b] = sceneBody[b];
   }
 
   return {
@@ -1200,6 +1363,7 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
     bodyCount,
     dofCount,
     coordCount,
+    sceneBody,
     artJointStart: Int32Array.from(artJointStart),
     artJointEnd: Int32Array.from(artJointEnd),
     artDofStart,
@@ -1238,7 +1402,7 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
     closures,
     rodStatF,
     rodStatU,
-    layout: { RF_BODY, RF_JOINT, RF_ARM, RU_ART, RU_JOINT, RU_BJ },
+    layout: { RF_BODY, RF_JOINT, RF_ARM, RU_ART, RU_JOINT, RU_BJ, RU_SB },
   };
 }
 
