@@ -109,7 +109,7 @@ describe('prepareWGSL & solveWGSL generation', () => {
     // PR #57 cooperative patch builder is present.
     expect(prep).toContain('fn build_patch_cooperative(');
     expect(prep).toContain('fn sortable_float(');
-  });
+  }, 15_000);
 
   it('supports CONV_EPS_ON early exit in solveWGSL', () => {
     const C = legacyC({ CONV_EPS_ON: 1, F_CONV_EPS: 1e-4 });

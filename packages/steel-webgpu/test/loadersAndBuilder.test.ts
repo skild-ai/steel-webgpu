@@ -187,13 +187,12 @@ describe('MJCF inertiafromgeom="false" across welded bodies', () => {
     }
   });
 
-  test('rejects moving body without inertia on itself or a welded descendant', async () => {
-    await expect(loadMJCF(new SceneBuilder(), makeXml('', ''))).rejects.toThrow(/inertiafromgeom="false"/);
-    await expect(
-      loadMJCF(new SceneBuilder(), makeXml('', '<inertial pos="0 0 0" mass="5" diaginertia="0 .02 .02"/>')),
-    ).rejects.toThrow(/inertiafromgeom="false"/);
-    // Child has its own joint (not welded), so it cannot supply inertia to root
-    await expect(loadMJCF(new SceneBuilder(), makeXml('', inertiaTag, '<joint/>'))).rejects.toThrow(/inertiafromgeom="false"/);
+  test('leaves moving body without <inertial> massless when boundmass is not set', async () => {
+    const b = new SceneBuilder();
+    await loadMJCF(b, makeXml('', ''));
+    const scene = b.finalize();
+    expect(scene.json.bodies.mass).toEqual([0, 0, 0]);
+    expect(scene.json.bodies.inertia?.[0]).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0]);
   });
 
   test('applies compiler boundmass and boundinertia before checking inertia support', async () => {
@@ -244,12 +243,20 @@ describe('MJCF deep body hierarchy and includes', () => {
     expect(res.bodies.has('fingertip')).toBe(true);
   });
 
-  test('rejects cyclic MJCF includes exceeding depth 16', async () => {
+  test('rejects cyclic MJCF includes and chains exceeding depth 16', async () => {
     const xml = '<mujoco><include file="self.xml"/></mujoco>';
     await expect(
       loadMJCF(new SceneBuilder(), xml, {
         baseUrl: 'http://example.test/self.xml',
         loadFile: async () => xml,
+      }),
+    ).rejects.toThrow(/already included/);
+
+    let n = 0;
+    await expect(
+      loadMJCF(new SceneBuilder(), '<mujoco><include file="f0.xml"/></mujoco>', {
+        baseUrl: 'http://example.test/root.xml',
+        loadFile: async () => `<mujoco><include file="f${++n}.xml"/></mujoco>`,
       }),
     ).rejects.toThrow(/16 deep/);
   });

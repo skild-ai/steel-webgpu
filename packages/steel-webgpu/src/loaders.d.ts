@@ -24,8 +24,8 @@ export interface LoadedRobot {
   joints: Map<string, number>;
   /** URDF: the root link's body. */
   root?: number;
-  /** MJCF: first Newton dof per joint name, valid after `finalize()`. */
-  dofs?: Map<string, number>;
+  /** MJCF: per hinge, slide or ball joint name, its joint and axis. */
+  dofs?: Map<string, [joint: number, axis: number]>;
   /** MJCF: authored `ref` (radians for hinges, metres for slides) per joint name. */
   jointRefs?: Map<string, number>;
   /** MJCF: parsed actuator descriptors (with gear-scaled gains and shifted position ctrlrange). */
@@ -41,6 +41,11 @@ export declare function loadURDF(
   text: string,
   options?: RobotOptions & { packages?: Record<string, string>; floating?: boolean; density?: number },
 ): Promise<LoadedRobot>;
-export declare function loadMJCF(builder: SceneBuilder, text: string, options?: RobotOptions): Promise<LoadedRobot>;
+/** `loadText` reads each `<include>` file; it defaults to `fetch`. */
+export declare function loadMJCF(
+  builder: SceneBuilder,
+  text: string,
+  options?: RobotOptions & { loadText?: (url: string) => Promise<string> },
+): Promise<LoadedRobot>;
 export declare function parseUSDA(text: string): unknown;
 export declare function loadUSDA(builder: SceneBuilder, text: string, options?: { xform?: Transform }): LoadedRobot;
