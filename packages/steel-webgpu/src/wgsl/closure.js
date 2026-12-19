@@ -605,7 +605,12 @@ fn clos_solve_block_small(blk_id: u32, vel_pass: bool) {
 `;
 
 // Workgroup-SRAM cooperative Cholesky solve for larger supernode blocks (n > CLOS_SMALL_MAX).
-const CLOSURE_SRAM_SOLVER = /* wgsl */ `
+// When MAX_BLOCK_ROWS > 64 (e.g. Strandbeest's 24-closure 120-row block), factorize G in-place
+// in global storage `art[A_CLOS_G + ...]` so workgroup storage stays well below WebGPU's 32 KB limit.
+function closureSramSolverWGSL(cfg) {
+  const useGlobalG = (cfg.MAX_BLOCK_ROWS ?? 1) > 64;
+  if (!useGlobalG) {
+    return /* wgsl */ `
 var<workgroup> wClosG: array<f32, CLOS_G_STRIDE>;
 var<workgroup> wClosRhs: array<f32, MAX_BLOCK_ROWS>;
 var<workgroup> wClosLam: array<f32, MAX_BLOCK_ROWS>;
@@ -739,6 +744,141 @@ fn clos_solve_block_sram(blk_id: u32, tid: u32, vel_pass: bool) {
   }
 }
 `;
+  }
+  return /* wgsl */ `
+var<workgroup> wClosDiag: array<f32, MAX_BLOCK_ROWS>;
+var<workgroup> wClosRhs: array<f32, MAX_BLOCK_ROWS>;
+var<workgroup> wClosLam: array<f32, MAX_BLOCK_ROWS>;
+var<workgroup> wClosActive: atomic<u32>;
+var<workgroup> wClosAnyPos: atomic<u32>;
+
+fn clos_solve_block_sram(blk_id: u32, tid: u32, vel_pass: bool) {
+  let blk = cblk_info(blk_id);
+  let n = blk.row_count;
+  let ai = art_info(blk.art_id);
+  let g_base = A_CLOS_G + blk_id * CLOS_G_STRIDE;
+
+  // Save original diagonal (upper triangle a < b stays untouched since G is symmetric) and compute RHS.
+  for (var a = tid; a < n; a += CLOS_WG) {
+    wClosDiag[a] = art[g_base + a * n + a];
+    let ra = blk.row_start + a;
+    var jv = 0.0;
+    for (var k = 0u; k < ai.w; k++) {
+      jv += art[A_CLOS_J + ra * NDA + k] * art[A_QDH + ai.z + k];
+    }
+    let bias = select(art[A_CLOS_RHS + ra], 0.0, vel_pass);
+    wClosRhs[a] = -(jv + bias);
+    wClosLam[a] = 0.0;
+  }
+  storageBarrier();
+  workgroupBarrier();
+
+  // Rank-floored left-looking Cholesky in-place on lower triangle of art[g_base + ...] with pivot-shift fallback.
+  var shift = 0.0;
+  for (var attempt = 0u; attempt < 2u; attempt++) {
+    if (attempt == 1u) {
+      for (var a = tid; a < n; a += CLOS_WG) {
+        art[g_base + a * n + a] = wClosDiag[a];
+        for (var b = 0u; b < a; b++) {
+          art[g_base + a * n + b] = art[g_base + b * n + a];
+        }
+      }
+      storageBarrier();
+    }
+    if (tid == 0u) {
+      atomicStore(&wClosActive, 0u);
+      atomicStore(&wClosAnyPos, 0u);
+    }
+    workgroupBarrier();
+
+    for (var b = 0u; b < n; b++) {
+      if (tid == 0u) {
+        let raw_diag = wClosDiag[b];
+        if (raw_diag > 0.0) { atomicStore(&wClosAnyPos, 1u); }
+        let diag_b = raw_diag + shift * abs(raw_diag);
+        var sum = diag_b;
+        for (var k = 0u; k < b; k++) {
+          let v = art[g_base + b * n + k];
+          sum -= v * v;
+        }
+        let floor_val = max(max(F_CLOS_CFM, abs(diag_b) * F_CLOS_RANK_FLOOR), 1e-30);
+        if (diag_b > 0.0 && sum > floor_val) {
+          art[g_base + b * n + b] = sqrt(sum);
+          atomicAdd(&wClosActive, 1u);
+        } else {
+          art[g_base + b * n + b] = -1.0;
+        }
+      }
+      storageBarrier();
+      workgroupBarrier();
+
+      let piv = art[g_base + b * n + b];
+      for (var a = b + 1u + tid; a < n; a += CLOS_WG) {
+        if (piv < 0.0) {
+          art[g_base + a * n + b] = 0.0;
+        } else {
+          var sum = art[g_base + a * n + b];
+          for (var k = 0u; k < b; k++) {
+            sum -= art[g_base + a * n + k] * art[g_base + b * n + k];
+          }
+          art[g_base + a * n + b] = sum / piv;
+        }
+      }
+      storageBarrier();
+      workgroupBarrier();
+    }
+
+    let act = workgroupUniformLoad(&wClosActive);
+    let pos = workgroupUniformLoad(&wClosAnyPos);
+    if (act > 0u || pos == 0u || F_CLOS_PIVOT_SHIFT <= 0.0) { break; }
+    shift = F_CLOS_PIVOT_SHIFT;
+  }
+
+  // Forward solve L y = rhs, then backward solve L^T lam = y (lane 0).
+  if (tid == 0u) {
+    for (var a = 0u; a < n; a++) {
+      let diag = art[g_base + a * n + a];
+      if (diag <= 0.0) { wClosLam[a] = 0.0; continue; }
+      var sum = wClosRhs[a];
+      for (var k = 0u; k < a; k++) { sum -= art[g_base + a * n + k] * wClosLam[k]; }
+      wClosLam[a] = sum / diag;
+    }
+    for (var ii = 0u; ii < n; ii++) {
+      let a = n - 1u - ii;
+      let diag = art[g_base + a * n + a];
+      if (diag <= 0.0) { wClosLam[a] = 0.0; continue; }
+      var sum = wClosLam[a];
+      for (var k = a + 1u; k < n; k++) { sum -= art[g_base + k * n + a] * wClosLam[k]; }
+      wClosLam[a] = sum / diag;
+    }
+  }
+  workgroupBarrier();
+
+  for (var k = tid; k < ai.w; k += CLOS_WG) {
+    var dqd = 0.0;
+    for (var a = 0u; a < n; a++) {
+      let ra = blk.row_start + a;
+      dqd += art[A_CLOS_Y + ra * NDA + k] * wClosLam[a];
+    }
+    art[A_QDH + ai.z + k] += dqd;
+  }
+  for (var a = tid; a < n; a += CLOS_WG) {
+    let ra = blk.row_start + a;
+    if (vel_pass) {
+      art[A_CLOS_VLAM + ra] = wClosLam[a];
+    } else {
+      art[A_CLOS_LAM + ra] = wClosLam[a];
+    }
+  }
+  for (var ci_idx = tid; ci_idx < blk.clos_count; ci_idx += CLOS_WG) {
+    let c = statU[SU_CORD + blk.clos_start + ci_idx];
+    let ci = clos_info(c);
+    art[A_CLOS_FACTORED + c] = 1.0;
+    if (!vel_pass) { clos_store_warm_load(c, ci.z, ci.w); }
+  }
+}
+`;
+}
 
 // Standalone compute shader: parallel closure row construction, sleep misalignment veto,
 // and Schur complement G = J M^-1 J^T assembly.
@@ -770,7 +910,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) tid:
 // Dispatch: workgroups = (max(NCLOS_BLOCKS, 1), 1, 1).
 export function closureSolveWGSL(C) {
   const cfg = mergeClosureC(C);
-  return HEADER(cfg, CLOSURE_USES) + BODY + ART + CLOSURE_HELPERS + CLOSURE_SRAM_SOLVER + /* wgsl */ `
+  return HEADER(cfg, CLOSURE_USES) + BODY + ART + CLOSURE_HELPERS + closureSramSolverWGSL(cfg) + /* wgsl */ `
 var<workgroup> wBlockActive: atomic<u32>;
 
 @compute @workgroup_size(CLOS_WG)
@@ -805,7 +945,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) tid:
 // Combined multi-entry WGSL module exposing both `build_closures` and `solve_closures`.
 export function closureWGSL(C) {
   const cfg = mergeClosureC(C);
-  return HEADER(cfg, CLOSURE_USES) + BODY + ART + CLOSURE_HELPERS + CLOSURE_SRAM_SOLVER + /* wgsl */ `
+  return HEADER(cfg, CLOSURE_USES) + BODY + ART + CLOSURE_HELPERS + closureSramSolverWGSL(cfg) + /* wgsl */ `
 var<workgroup> wBlockActive: atomic<u32>;
 
 @compute @workgroup_size(CLOS_WG)

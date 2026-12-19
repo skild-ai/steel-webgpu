@@ -84,7 +84,7 @@ def shape_points(model, s):
 
 def export_model(
     model, out, *, name, solver=None, targets=None, driven=0, integral_count=0, control=None, info=None, twists=None,
-    targets_held=False, mouse_drag=True,
+    targets_held=False, mouse_drag=True, sdf_meshes=False, sdf_resolution=24, sdf_margin=None,
 ):
     """Write ``scene.json`` and ``scene.bin`` for ``model`` into ``out``.
 
@@ -135,24 +135,36 @@ def export_model(
         if values is not None:
             bodies[key] = [float(v) if np.isfinite(v) else None for v in values.numpy()]
     jt = model.joint_type.numpy()
+    jparent = model.joint_parent.numpy()
+    jchild = model.joint_child.numpy()
+    jxp = model.joint_X_p.numpy()
+    jxc = model.joint_X_c.numpy()
+    jdof_dim = model.joint_dof_dim.numpy()
+    jqd_start = model.joint_qd_start.numpy()
+    jke = model.joint_target_ke.numpy()
+    jkd = model.joint_target_kd.numpy()
+    jlabel = list(model.joint_label)
+    joint_stiffness_attr = getattr(model, "joint_stiffness", None)
+    if joint_stiffness_attr is None:
+        joint_stiffness_attr = getattr(model, "joint_spring_stiffness", None)
     joints = {
         "count": model.joint_count,
         "type": jt.tolist(),
-        "parent": model.joint_parent.numpy().tolist(),
-        "child": model.joint_child.numpy().tolist(),
-        "X_p": model.joint_X_p.numpy().tolist(),
-        "X_c": model.joint_X_c.numpy().tolist(),
+        "parent": jparent.tolist(),
+        "child": jchild.tolist(),
+        "X_p": jxp.tolist(),
+        "X_c": jxc.tolist(),
         "axis": model.joint_axis.numpy().tolist(),
-        "dof_dim": model.joint_dof_dim.numpy().tolist(),
+        "dof_dim": jdof_dim.tolist(),
         "mimic_joint": getattr(model, "joint_mimic_joint", None).numpy().tolist() if getattr(model, "joint_mimic_joint", None) is not None else [],
         "mimic_coeffs": model.joint_mimic_coeffs.numpy().tolist() if getattr(model, "joint_mimic_coeffs", None) is not None else [],
         "q_start": model.joint_q_start.numpy().tolist(),
-        "qd_start": model.joint_qd_start.numpy().tolist(),
+        "qd_start": jqd_start.tolist(),
         "articulation": model.joint_articulation.numpy().tolist(),
         "q": model.joint_q.numpy().tolist(),
         "armature": model.joint_armature.numpy().tolist(),
-        "ke": model.joint_target_ke.numpy().tolist(),
-        "kd": model.joint_target_kd.numpy().tolist(),
+        "ke": jke.tolist(),
+        "kd": jkd.tolist(),
         "effort": model.joint_effort_limit.numpy().tolist(),
         "lower": model.joint_limit_lower.numpy().tolist(),
         "upper": model.joint_limit_upper.numpy().tolist(),
@@ -161,16 +173,50 @@ def export_model(
         "friction_load_coefficient": getattr(getattr(model, "steel", None), "joint_friction_load_coefficient", None).numpy().tolist()
         if getattr(getattr(model, "steel", None), "joint_friction_load_coefficient", None) is not None
         else [],
-        "spring_stiffness": model.joint_spring_stiffness.numpy().tolist() if getattr(model, "joint_spring_stiffness", None) is not None else [],
+        "spring_stiffness": joint_stiffness_attr.numpy().tolist() if joint_stiffness_attr is not None else [],
         "spring_ref": model.joint_spring_ref.numpy().tolist() if getattr(model, "joint_spring_ref", None) is not None else [],
         "passive_damping": model.joint_damping.numpy().tolist() if model.joint_damping is not None else [],
         "target_q": model.joint_target_q.numpy().tolist(),
         "target_qd": model.joint_target_qd.numpy().tolist(),
         "target_mode": model.joint_target_mode.numpy().tolist() if hasattr(model, "joint_target_mode") else [],
-        "damping": model.joint_target_kd.numpy().tolist(),
+        "damping": jkd.tolist(),
         "articulation_start": model.articulation_start.numpy().tolist(),
-        "label": list(model.joint_label),
+        "label": jlabel,
     }
+    # Export native cable/rod joints (JointType.ROD / JT.CABLE == 7) into scene.cables.
+    jt_cable = int(getattr(newton.JointType, "ROD", getattr(newton.JointType, "CABLE", 7)))
+    cables = []
+    for j in range(model.joint_count):
+        if int(jt[j]) != jt_cable:
+            continue
+        p, c = int(jparent[j]), int(jchild[j])
+        qd0 = int(jqd_start[j])
+        ndof = int(jqd_start[j + 1] - qd0)
+        nlin = int(jdof_dim[j][0])
+        extensible = nlin > 0
+        if p >= 0:
+            rest_len = float(np.linalg.norm(body_q[c, :3] - body_q[p, :3]))
+        else:
+            rest_len = float(np.linalg.norm(body_q[c, :3] - jxp[j, :3]))
+        if rest_len < 1e-6:
+            rest_len = float(np.linalg.norm(jxp[j, :3]) + np.linalg.norm(jxc[j, :3]))
+        bend_ke = float(jke[qd0 + nlin]) if ndof > nlin else 0.0
+        bend_kd = float(jkd[qd0 + nlin]) if ndof > nlin else 0.0
+        twist_ke = float(jke[qd0 + nlin + 2]) if ndof >= nlin + 3 else bend_ke
+        twist_kd = float(jkd[qd0 + nlin + 2]) if ndof >= nlin + 3 else bend_kd
+        cables.append({
+            "parent": p,
+            "child": c,
+            "extensible": extensible,
+            "rest_length": rest_len,
+            "stretch_stiffness": float(jke[qd0]) if extensible else 0.0,
+            "stretch_damping": float(jkd[qd0]) if extensible else 0.0,
+            "bend_stiffness": bend_ke,
+            "bend_damping": bend_kd,
+            "twist_stiffness": twist_ke,
+            "twist_damping": twist_kd,
+            "label": jlabel[j],
+        })
     flags = model.shape_flags.numpy()
     stype = model.shape_type.numpy()
     sbody = model.shape_body.numpy()
@@ -216,6 +262,36 @@ def export_model(
             shapes.append(entry)
             continue
         if collide:
+            if sdf_meshes and t == G.MESH and model.shape_source[s] is not None:
+                src = model.shape_source[s]
+                scale = np.asarray(model.shape_scale.numpy()[s], dtype=np.float32)
+                skey = ("sdf_mesh", id(src), tuple(np.round(scale, 9)))
+                if skey not in hull_cache:
+                    v = np.asarray(src.vertices, dtype=np.float32) * scale
+                    idx = np.asarray(src.indices, dtype=np.uint32).reshape(-1)
+                    hull_cache[skey] = {
+                        "v": put(v, np.float32),
+                        "i": put(idx, np.uint32),
+                        "nv": int(len(v)),
+                        "nt": int(len(idx) // 3),
+                    }
+                entry.update(
+                    mesh=hull_cache[skey],
+                    sdf=True,
+                    sdf_resolution=int(sdf_resolution),
+                    visible=bool(flags[s] & int(newton.ShapeFlags.VISIBLE)),
+                    **material,
+                )
+                if sdf_margin is not None:
+                    entry["sdf_margin"] = float(sdf_margin)
+                shapes.append(entry)
+                if flags[s] & int(newton.ShapeFlags.VISIBLE):
+                    mkey = ("vis", id(src), tuple(np.round(scale, 9)))
+                    if mkey not in hull_cache:
+                        v = np.asarray(src.vertices, dtype=np.float32) * scale
+                        hull_cache[mkey] = {"v": put(v, np.float32), "i": put(np.asarray(src.indices, dtype=np.uint32), np.uint32)}
+                    visuals.append({"body": int(sbody[s]), "xf": sxf[s].tolist(), "color": colors[s].tolist(), "mesh": hull_cache[mkey]})
+                continue
             key = (t, tuple(np.round(model.shape_scale.numpy()[s], 9)), id(model.shape_source[s]) if model.shape_source[s] is not None else 0)
             if key not in hull_cache:
                 verts, faces = hull_of(shape_points(model, s))
@@ -305,12 +381,17 @@ def export_model(
         "joint_type_names": {m.name: int(m.value) for m in newton.JointType},
         "geo_type_names": {m.name: int(m.value) for m in newton.GeoType},
     }
+    if cables:
+        scene["cables"] = cables
     (out / "scene.json").write_text(json.dumps(scene))
     (out / "scene.bin").write_bytes(bytes(blob))
     share_assets(out)
     print(
         f"bodies {model.body_count} joints {model.joint_count} shapes {model.shape_count} "
-        f"collide {sum(1 for s in shapes if 'hull' in s)} hulls {sum(1 for k in hull_cache if k[0] not in ('vis', 'vprim'))} "
+        f"collide {sum(1 for s in shapes if 'hull' in s or s.get('sdf'))} "
+        f"hulls {sum(1 for k in hull_cache if k[0] not in ('vis', 'vprim', 'sdf_mesh'))} "
+        f"sdfs {sum(1 for k in hull_cache if k[0] == 'sdf_mesh')} "
+        f"cables {len(cables)} "
         f"visuals {len(visuals)} bin {len(blob) / 1e6:.1f} MB filters {len(filters)}"
     )
 

@@ -294,24 +294,59 @@
   "short": "A paddle on a fixed path sweeps boxes; one box ignores gravity."
  },
  {
-  "name": "cable_pile",
+  "name": "newton_cable_pile",
   "title": "Cable pile",
-  "about": "A 4-DOF articulated arm sweeps a tethered elastic cable across a stacked pile of multi-segment cables and floor obstacle bars, coupling articulated drives, native O(N) RodTree cable dynamics, and multi-body contact.",
-  "category": "Cables and rods",
-  "short": "A robot arm drags an elastic cable across a pile of cables and obstacle bars."
+  "about": "Layered sinusoidal cables with alternating X and Y orientations drop onto the floor and settle under gravity with cable-to-cable contact (exact Newton example_cable_pile.py).",
+  "category": "Cables",
+  "short": "Layered sinusoidal cables settle into a pile with cable-to-cable contact."
  },
  {
-  "name": "delta_linkage",
-  "title": "Delta parallel linkage",
-  "about": "A three-arm closed-loop Delta parallel robot closed by coupled spherical loop joints drives its platform into a stack of dynamic blocks and cylinders on a worktable.",
-  "category": "Mechanisms",
-  "short": "A closed-loop Delta robot sweeps a stack of blocks across a worktable."
+  "name": "newton_cable_y_junction",
+  "title": "Cable Y-junction",
+  "about": "A symmetric three-branch rod graph suspended from one pinned tip oscillates and settles into a hanging configuration (exact Newton example_cable_y_junction.py).",
+  "category": "Cables",
+  "short": "A three-way branched cable hangs and oscillates from one pinned tip."
  },
  {
-  "name": "nist_sdf_peg",
-  "title": "NIST SDF peg assembly",
-  "about": "A three-bore concave NIST-style MeshSDF housing receives tightly-toleranced cylindrical and hexagonal pegs while a 2-DOF articulated pusher arm drives the center peg cleanly into its bore.",
-  "category": "Contacts and SDF",
-  "short": "Tight-tolerance pegs and an articulated pusher seat into a concave MeshSDF housing."
+  "name": "newton_cable_plectoneme",
+  "title": "Cable plectoneme",
+  "about": "An 80-segment twist-stiff cable suspended in a hanging arc between fixed endpoints with rod self-contact (exact Newton example_cable_plectoneme.py).",
+  "category": "Cables",
+  "short": "An 80-segment twist-stiff cable hangs in an arc with self-contact."
+ },
+ {
+  "name": "loop_strandbeest_blocks",
+  "title": "Strandbeest under heavy blocks",
+  "about": "Theo Jansen's eight-legged Strandbeest walker (50 bodies, 55 tree DOFs, 24 revolute loop closures) solved with the direct supernodal loop-closure solver alongside 20 blocks (exact skild-ai/steel loop_strandbeest_blocks).",
+  "category": "Closed-loop linkages",
+  "short": "An eight-legged Jansen walker with 24 revolute loop closures and 20 blocks."
+ },
+ {
+  "name": "loop_robotiq_curl",
+  "title": "Robotiq 2F-85 curl grasp",
+  "about": "A Robotiq 2F-85 parallel gripper with four-bar finger linkages closed by spherical loop joints and mirrored drivers grasping a 66 mm ball (exact skild-ai/steel loop_robotiq_curl).",
+  "category": "Closed-loop linkages",
+  "short": "A Robotiq 2F-85 gripper with closed-loop finger linkages grasps a ball."
+ },
+ {
+  "name": "kamino_fourbar",
+  "title": "Kamino four-bar linkage",
+  "about": "A closed four-bar box linkage (3 tree revolute joints plus 1 closed-loop revolute joint) settling onto the floor (exact Newton example_kamino_basic_fourbar.py).",
+  "category": "Closed-loop linkages",
+  "short": "A closed four-bar box linkage settles onto the floor."
+ },
+ {
+  "name": "nut_bolt_sdf",
+  "title": "Threaded nut & bolt (MeshSDF)",
+  "about": "Real M20 threaded nut and bolt triangle meshes colliding via brick-sparse signed distance fields (exact Newton example_nut_bolt_sdf.py).",
+  "category": "Mesh & SDF contacts",
+  "short": "Real M20 threaded nut and bolt meshes colliding via brick-sparse MeshSDF."
+ },
+ {
+  "name": "contacts_rj45_plug",
+  "title": "RJ45 plug & socket (MeshSDF + cable)",
+  "about": "Real RJ45 Ethernet socket, plug, and spring-hinged latch USD triangle meshes colliding via brick-sparse MeshSDF with an attached 34-segment flexible cable (exact Newton example_contacts_rj45_plug.py).",
+  "category": "Mesh & SDF contacts",
+  "short": "An RJ45 plug, hinged latch, and socket (MeshSDF) with an attached cable."
  }
 ]
