@@ -18,6 +18,8 @@ export const BUFFERS = {
   indirect: 'array<u32>',
   scratch: 'array<vec4u>',
   craw: 'array<vec4f>',
+  pinchU: 'array<u32>',
+  pinchF: 'array<f32>',
 };
 export const BUFFER_NAMES = Object.keys(BUFFERS);
 

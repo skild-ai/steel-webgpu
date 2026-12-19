@@ -1,4 +1,5 @@
 import { HEADER, MATH, BODY } from './common.js';
+import { sdfWGSL } from './sdf.js';
 
 export function narrowWGSL(C) {
   return (C.SG ? 'enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n' : '') + HEADER(C, ['statF', 'statU', 'poses', 'counters', 'pairs', 'contacts']) + BODY + /* wgsl */ `
@@ -14,29 +15,114 @@ fn fvert(k: u32) -> u32 { return statU[SU_FV + k]; }
 fn hne(h: u32) -> u32 { return statU[SU_HEDGE + h * 2u + 1u]; }
 // Hull edge k: vertices v0 < v1 and its two faces.
 fn hedge(h: u32, k: u32) -> vec4u { let o = SU_EDGE + (statU[SU_HEDGE + h * 2u] + k) * 4u; return vec4u(statU[o], statU[o + 1u], statU[o + 2u], statU[o + 3u]); }
+${C.HAS_HULL_ADJ ? `
+fn hull_edge_seed(h: u32) -> u32 { return bitcast<u32>(statF[SF_HAABB + h * 2u].w); }
+fn vadj_off(h: u32, v: u32) -> u32 { return statU[SU_VADJ_OFF + (statU[SU_HULL + h * 4u] + v) * 2u]; }
+fn vadj_cnt(h: u32, v: u32) -> u32 { return statU[SU_VADJ_OFF + (statU[SU_HULL + h * 4u] + v) * 2u + 1u]; }
+fn vadj_nb(k: u32) -> u32 { return statU[SU_VADJ_NB + k]; }
 
+// Single-lane CSR vertex-graph hill-climbing support point along d (hull frame, PR #85).
+fn support_hull_hillclimb(h: u32, d: vec3f, seed: ptr<function, u32>) -> vec3f {
+  let nv = hnv(h);
+  if (nv <= 32u) {
+    var best = -1e30; var bp = vec3f(0.0);
+    for (var v = 0u; v < nv; v++) {
+      let x = hv(h, v); let s = dot(x, d);
+      if (s > best) { best = s; bp = x; }
+    }
+    return bp;
+  }
+  let fallback = hull_edge_seed(h);
+  let s0 = *seed;
+  var curr = select(fallback, s0, s0 < nv && vadj_cnt(h, s0) > 0u);
+  if (curr >= nv || vadj_cnt(h, curr) == 0u) {
+    var best = -1e30; var bp = vec3f(0.0);
+    for (var v = 0u; v < nv; v++) {
+      let x = hv(h, v); let s = dot(x, d);
+      if (s > best) { best = s; bp = x; }
+    }
+    return bp;
+  }
+  var pt = hv(h, curr);
+  var best = dot(pt, d);
+  for (var step = 0u; step < nv; step++) {
+    let ro = vadj_off(h, curr);
+    let rc = vadj_cnt(h, curr);
+    var next = curr;
+    for (var k = 0u; k < rc; k++) {
+      let nb = vadj_nb(ro + k);
+      let x = hv(h, nb);
+      let s = dot(x, d);
+      if (s > best) { best = s; next = nb; pt = x; }
+    }
+    if (next == curr) { break; }
+    curr = next;
+  }
+  *seed = curr;
+  return pt;
+}
+fn support_hull_hillclimb_once(h: u32, d: vec3f) -> vec3f {
+  var seed = hull_edge_seed(h);
+  return support_hull_hillclimb(h, d, &seed);
+}
+` : ''}
 // max over faces of A of min over B verts of (n.x - d), B given in A frame by (R, t).
+// Includes branch-and-bound pruning (PR #85) and CSR hill-climbing when C.HAS_HULL_ADJ is set.
 struct FaceQ { sep: f32, face: u32 };
-fn face_query(ha: u32, hb: u32, rq: vec4f, t: vec3f, lane: u32) -> FaceQ {
+fn face_query(ha: u32, hb: u32, rq: vec4f, t: vec3f, lane: u32, cutoff: f32) -> FaceQ {
   var best = FaceQ(-1e30, 0u);
   let fo = hfo(ha); let nf = hnf(ha); let nv = hnv(hb);
+  ${C.HAS_HULL_ADJ ? `var curr = hull_edge_seed(hb);` : ''}
   for (var f = lane; f < nf; f += NLANE) {
     let pl = fplane(fo + f);
     let nb = qinvrot(rq, pl.xyz);  // normal in B frame
+    let offset = dot(pl.xyz, t) - pl.w;
+    let limit = best.sep - offset;
     var m = 1e30;
-    for (var v = 0u; v < nv; v++) { m = min(m, dot(nb, hv(hb, v))); }
-    let s = m + dot(pl.xyz, t) - pl.w;
-    if (s > best.sep) { best = FaceQ(s, f); }
+    ${C.HAS_HULL_ADJ ? `if (nv > 32u && curr < nv && vadj_cnt(hb, curr) > 0u) {
+      m = dot(nb, hv(hb, curr));
+      if (m > limit) {
+        for (var step = 0u; step < nv; step++) {
+          let ro = vadj_off(hb, curr);
+          let rc = vadj_cnt(hb, curr);
+          var next = curr;
+          for (var k = 0u; k < rc; k++) {
+            let nb_v = vadj_nb(ro + k);
+            let d = dot(nb, hv(hb, nb_v));
+            if (d < m) {
+              m = d; next = nb_v;
+              if (d <= limit) { next = curr; break; }
+            }
+          }
+          if (next == curr) { break; }
+          curr = next;
+        }
+      }
+    } else` : ''}
+    {
+      for (var v = 0u; v < nv; v++) {
+        let d = dot(nb, hv(hb, v));
+        if (d <= limit) { m = d; break; }
+        if (d < m) { m = d; }
+      }
+    }
+    let s = m + offset;
+    if (s > best.sep) {
+      best = FaceQ(s, f);
+      if (s > cutoff) { break; }
+    }
   }
   return best;
 }
 
 fn support_min(h: u32, n: vec3f) -> f32 {
+  ${C.HAS_HULL_ADJ ? `if (hnv(h) > 32u) { return dot(n, support_hull_hillclimb_once(h, -n)); }` : ''}
   var m = 1e30;
   for (var v = 0u; v < hnv(h); v++) { m = min(m, dot(n, hv(h, v))); }
   return m;
 }
 fn support_max(h: u32, n: vec3f) -> f32 {
+  ${C.HAS_HULL_ADJ ? `if (hnv(h) > 32u) { return dot(n, support_hull_hillclimb_once(h, n)); }` : ''}
   var m = -1e30;
   for (var v = 0u; v < hnv(h); v++) { m = max(m, dot(n, hv(h, v))); }
   return m;
@@ -450,6 +536,7 @@ const GT_SPHERE: u32 = 3u;
 const GT_CAPSULE: u32 = 4u;
 const GT_CYL: u32 = 6u;
 const GT_BOX: u32 = 7u;
+const GT_MESH: u32 = 8u;
 const GT_CONE: u32 = 9u;
 const GT_CONVEX: u32 = 10u;
 const MEPS: f32 = 1e-5;
@@ -490,6 +577,7 @@ fn gsup(g: Geo, d: vec3f) -> vec3f {
     if (d.z > 0.0) { p.z = g.s.y; } else if (d.z < 0.0) { p.z = -g.s.y; }
     return p;
   }
+  ${C.HAS_HULL_ADJ ? `if (hnv(g.h) > 32u) { return support_hull_hillclimb_once(g.h, d); }` : ''}
   var best = -1e10; var bp = vec3f(0.0);
   for (var v = 0u; v < hnv(g.h); v++) { let x = hv(g.h, v); let s = dot(x, d); if (s > best) { best = s; bp = x; } }
   return bp;
@@ -713,12 +801,19 @@ fn build_manifold(ga: Geo, gb: Geo, rq: vec4f, rt: vec3f, wa: vec3f, wb: vec3f, 
   var ta = Trk(vec3f(0.0), vec3f(0.0), vec3f(0.0), 0.0, false); var tbk = ta;
   let lnb = qinvrot(rq, -n); let lfb = qinvrot(rq, -fna);
   let lta = qinvrot(rq, -tb[0]); let ltb = qinvrot(rq, -tb[1]);
+  ${C.HAS_HULL_ADJ ? `var seed_a = 0u; if (ga.t == GT_CONVEX) { seed_a = hull_edge_seed(ga.h); }
+  var seed_b = 0u; if (gb.t == GT_CONVEX) { seed_b = hull_edge_seed(gb.h); }` : ''}
   for (var e = 0u; e < 5u; e++) {
     let cs = PENT[e] * SIN_TILT;
-    let x = fsup(ga, n * COS_TILT + cs.x * tb[0] + cs.y * tb[1], fna);
+    let dir_a = n * COS_TILT + cs.x * tb[0] + cs.y * tb[1];
+    ${C.HAS_HULL_ADJ ? `var x: vec3f;
+    if (ga.t == GT_CONVEX) { x = support_hull_hillclimb(ga.h, dir_a, &seed_a); } else { x = fsup(ga, dir_a, fna); }` : `let x = fsup(ga, dir_a, fna);`}
     let xa = x - center;
     if (add_nodup(&A, ac, vec2f(dot(tb[0], xa), dot(tb[1], xa)))) { ac++; ta = trk_add(ta, x, u32(ac - 1), pa); }
-    let y = qrot(rq, fsup(gb, lnb * COS_TILT + cs.x * lta + cs.y * ltb, lfb)) + rt;
+    let dir_b = lnb * COS_TILT + cs.x * lta + cs.y * ltb;
+    ${C.HAS_HULL_ADJ ? `var lb_s: vec3f;
+    if (gb.t == GT_CONVEX) { lb_s = support_hull_hillclimb(gb.h, dir_b, &seed_b); } else { lb_s = fsup(gb, dir_b, lfb); }` : `let lb_s = fsup(gb, dir_b, lfb);`}
+    let y = qrot(rq, lb_s) + rt;
     let yb = y - center;
     if (add_nodup(&B, bc, vec2f(dot(tb[0], yb), dot(tb[1], yb)))) { bc++; tbk = trk_add(tbk, y, u32(bc - 1), pb); }
   }
@@ -788,13 +883,15 @@ fn gen_run(sa: u32, sb: u32, ga: Geo, gb: Geo, pa: vec3f, qa: vec4f, rq: vec4f, 
     }
   }
   let base = hash_u32(sa * 7919u + sb * 104729u);
+  wstaged_n = 0u;
   for (var i = 0u; i < m.n; i++) {
     var p = pa + qrot(qa, m.p[i]) + nw * (0.5 * ra) - nw * (0.5 * rb);
     let d = m.d[i] - ra - rb;
     if (roll) { p = p - rn * dot(p - rpos, rn); }
     if (d > thresh) { continue; }
-    emit(sa, sb, p, nw, d, hash_u32(base ^ (i * 0x9e3779b1u + 0x51u)));
+    stage_contact(p, nw, d, hash_u32(base ^ (i * 0x9e3779b1u + 0x51u)));
   }
+  flush_staged(sa, sb);
 }
 
 // Witnesses on the supporting planes along n, inside both hulls as MPR's are: B's support point when
@@ -842,20 +939,129 @@ fn sat_generic(sa: u32, sb: u32, ha: u32, hb: u32, pa: vec3f, qa: vec4f, rBA: ve
   gen_emit(sa, sb, ga, gb, pa, qa, rBA, tBA, w[0], w[1], n, thresh);
 }
 
-// Plane against a convex hull: Newton turns the plane into a large box whose top face is the
-// plane, centered under the hull.
-fn plane_convex(sa: u32, sb: u32, pa: vec3f, qa: vec4f, pb: vec3f, qb: vec4f, thresh: f32) {
-  let gb = geo(sb);
-  let nw = qrot(qa, vec3f(0.0, 0.0, 1.0));
-  let L = 10.0 * (length(statF[SF_HAABB + gb.h * 2u].xyz) + length(statF[SF_HAABB + gb.h * 2u + 1u].xyz));
-  let c = pb - nw * (dot(pb - pa, nw) + L);
-  let rq = qmul(qconj(qa), qb); let rt = qinvrot(qa, pb - c);
-  let n = vec3f(0.0, 0.0, 1.0);
-  let wb = qrot(rq, gsup(gb, qinvrot(rq, -n))) + rt;
-  let sep = wb.z - L;
-  if (sep > thresh) { return; }
-  gen_emit(sa, sb, Geo(GT_BOX, vec3f(L, L, L), 0u), gb, c, qa, rq, rt, wb - n * sep, wb, n, thresh);
+// Planar support against a convex hull: keep the deepest vertex, then spread up to 3 more
+// contacts over the near support patch. Includes df8a180 fix (tangent-plane extent floor on
+// depth_scale so zero-gap shapes do not cluster contacts on one side of a slightly tilted face).
+fn hull_on_plane(sa: u32, sb: u32, hull: u32, pa: vec3f, pb: vec3f, qb: vec4f, n: vec3f, thresh: f32, face: u32) {
+  let local_n = qinvrot(qb, n);
+  let offset = dot(pb - pa, n);
+  let deepest = support_min(hull, local_n) + offset;
+  if (deepest > thresh) { return; }
+  let half_extent = statF[SF_HAABB + hull * 2u + 1u].xyz;
+  let tangent_extent = sqrt(max(0.0, dot(half_extent * half_extent, vec3f(1.0) - local_n * local_n)));
+  let depth_scale = max(MEPS, max(0.1 * (statF[SF_SHAPE + sa * 7u].w + statF[SF_SHAPE + sb * 7u].w), 0.02 * tangent_extent));
+  let key = hash_u32(hash_u32(sa * 7919u + sb * 104729u) + face * 149u);
+  var selected: array<u32, 4>;
+  var projections: array<vec3f, 4>;
+  let nv = hnv(hull);
+  wstaged_n = 0u;
+  for (var count = 0u; count < 4u; count++) {
+    var best = -1e30;
+    var winner = 0xffffffffu;
+    var projection = vec3f(0.0);
+    for (var i = 0u; i < nv; i++) {
+      let v = hv(hull, i);
+      let height = dot(local_n, v);
+      let gap = height + offset;
+      if (gap > thresh) { continue; }
+      let tangent = v - height * local_n;
+      var score = select(1e30, -gap, count == 0u);
+      var dup = false;
+      for (var j = 0u; j < count; j++) {
+        if (i == selected[j]) { dup = true; break; }
+        let delta = tangent - projections[j];
+        score = min(score, dot(delta, delta));
+      }
+      if (dup) { continue; }
+      if (count != 0u) {
+        let depth_weight = 1.0 + max(0.0, gap - deepest) / depth_scale;
+        score = score / (depth_weight * depth_weight);
+      }
+      if (score > best) { best = score; winner = i; projection = tangent; }
+    }
+    if (winner == 0xffffffffu || (count != 0u && best <= MEPS * MEPS)) { break; }
+    selected[count] = winner;
+    projections[count] = projection;
+    let sv = hv(hull, winner);
+    let gap = dot(local_n, sv) + offset;
+    let pt = pb + qrot(qb, sv) - 0.5 * gap * n;
+    stage_contact(pt, n, gap, hash_u32(key ^ (winner + 0x6f584175u)));
+  }
+  flush_staged(sa, sb);
 }
+
+fn hull_over_face(support: u32, face: u32, hull: u32, rq: vec4f, rt: vec3f, normal: vec3f) -> bool {
+  let sr = fstart(face); let cr = fcount(face);
+  for (var k = 0u; k < cr; k++) {
+    let a = hv(support, fvert(sr + k));
+    let b = hv(support, fvert(sr + (k + 1u) % cr));
+    let outward = cross(b - a, normal);
+    if (dot(rt - a, outward) + support_max(hull, qinvrot(rq, outward)) > 0.0) { return false; }
+  }
+  return true;
+}
+
+fn shape_fixed(s: u32) -> bool {
+  let b = i32(statF[SF_SHAPE + s * 7u].x);
+  return b < 0 || body_kind(b) == 3u || (body_flags(b) & 1u) != 0u;
+}
+
+// Workgroup contact staging (PR #85): batch contact writes for one manifold with a single atomicAdd.
+struct StagedContact { p: vec3f, phi: f32, n: vec3f, key: u32 };
+var<workgroup> wstaged: array<StagedContact, 8>;
+var<workgroup> wstaged_n: u32;
+
+fn stage_contact(p: vec3f, n: vec3f, phi: f32, key: u32) {
+  let idx = wstaged_n;
+  if (idx < 8u) {
+    wstaged[idx] = StagedContact(p, phi, n, key);
+    wstaged_n = idx + 1u;
+  }
+}
+
+fn flush_staged(sa: u32, sb: u32) {
+  let cnt = wstaged_n;
+  if (cnt == 0u) { return; }
+  let ba = i32(statF[SF_SHAPE + sa * 7u].x);
+  let bb = i32(statF[SF_SHAPE + sb * 7u].x);
+  let ma = statF[SF_SHAPE + sa * 7u + 4u]; let mb = statF[SF_SHAPE + sb * 7u + 4u];
+  let mu = combine(statF[SF_SHAPE + sa * 7u].z, statF[SF_SHAPE + sb * 7u].z, FRICTION_COMBINE);
+  let art_c = (ba >= 0 && body_kind(ba) >= 2u) || (bb >= 0 && body_kind(bb) >= 2u);
+  var mt = 0.0; var mr = 0.0;
+  if (art_c) {
+    if (ANG_ART == 1u) { mt = combine(ma.y, mb.y, FRICTION_COMBINE); mr = combine(ma.z, mb.z, FRICTION_COMBINE); }
+  } else {
+    mt = max(select(0.0, ma.y, ma.w >= 4.0), select(0.0, mb.y, mb.w >= 4.0));
+    mr = max(select(0.0, ma.z, ma.w >= 6.0), select(0.0, mb.z, mb.w >= 6.0));
+    if (F_FR_MUT >= 0.0) { mt = F_FR_MUT; }
+    if (F_FR_MUR >= 0.0) { mr = F_FR_MUR; }
+  }
+  let tr = select(0.0, max(statF[SF_SHAPE + sa * 7u + 3u].w, statF[SF_SHAPE + sb * 7u + 3u].w), art_c);
+  let mat = vec3f(combine(clamp(ma.x, 0.0, 1.0), clamp(mb.x, 0.0, 1.0), RESTITUTION_COMBINE), mt, mr);
+  var a = ba; var b = bb;
+  var flip_n = false;
+  var shape_mu = vec2f(statF[SF_SHAPE + sa * 7u].z, statF[SF_SHAPE + sb * 7u].z);
+  if (a > b) { a = bb; b = ba; flip_n = true; shape_mu = shape_mu.yx; }
+  let ka = statF[SF_SHAPE + sa * 7u + 5u].x; let kb = statF[SF_SHAPE + sb * 7u + 5u].x;
+  let kc = select(0.0, ka * kb / (ka + kb), ka > 0.0 && kb > 0.0);
+  var ga = statF[SF_SHAPE + sa * 7u + 5u].z; var gb = statF[SF_SHAPE + sb * 7u + 5u].z;
+  if (ba > bb) { let t = ga; ga = gb; gb = t; }
+  let kd_sum = statF[SF_SHAPE + sa * 7u + 5u].y + statF[SF_SHAPE + sb * 7u + 5u].y;
+  let base_k = atomicAdd(&counters[1], cnt);
+  for (var i = 0u; i < cnt; i++) {
+    let k = base_k + i;
+    if (k >= MAXC) { break; }
+    let c = wstaged[i];
+    let nn = select(c.n, -c.n, flip_n);
+    contacts[MAXC * 5u + k] = vec4f(shape_mu, 0.0, 0.0);
+    contacts[k * 5u] = vec4f(c.p, c.phi);
+    contacts[k * 5u + 1u] = vec4f(nn, mu);
+    contacts[k * 5u + 2u] = vec4f(f32(a), f32(b), f32(c.key & 0xffffu), f32(c.key >> 16u));
+    contacts[k * 5u + 3u] = vec4f(mat, tr);
+    contacts[k * 5u + 4u] = vec4f(kc, kd_sum, ga, gb);
+  }
+}
+
 var<workgroup> rsep: array<f32, NLANE>;
 var<workgroup> rface: array<u32, NLANE>;
 var<workgroup> wbest: vec2f;
@@ -880,7 +1086,7 @@ fn reduce_face(lane: u32, q: FaceQ) -> FaceQ {
   let r = workgroupUniformLoad(&wbest);
   return FaceQ(r.x, u32(r.y));
 }
-
+${sdfWGSL(C)}
 @compute @workgroup_size(32)
 fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lane: u32) {
   narrow_pair(wid.x, lane);
@@ -904,9 +1110,26 @@ fn narrow_pair(pi: u32, lane: u32) {
   let rBA = qmul(qconj(qa), qb); let tBA = qinvrot(qa, pb - pa);
   let rAB = qconj(rBA); let tAB = qinvrot(qb, pa - pb);
   let ka = shape_prim(sa); let kb = shape_prim(sb);
+  ${C.HAS_SDF ? `// Brick-sparse MeshSDF narrowphase dispatch (GT_MESH == 8).
+  let is_ma = geo_type(sa) == GT_MESH;
+  let is_mb = geo_type(sb) == GT_MESH;
+  if (uniform_bool(lane, is_ma || is_mb)) {
+    if (uniform_bool(lane, is_ma && is_mb)) {
+      sdf_vs_sdf(sa, sb, pa, qa, pb, qb, thresh, lane);
+      return;
+    }
+    let flip = is_mb;
+    let other_gt = select(geo_type(sb), geo_type(sa), flip);
+    if (uniform_bool(lane, other_gt == GT_SPHERE || other_gt == GT_CAPSULE)) {
+      sdf_vs_sphere_capsule(sa, sb, pa, qa, pb, qb, thresh, flip, lane);
+      return;
+    }
+    sdf_vs_convex(sa, sb, pa, qa, pb, qb, thresh, flip, lane);
+    return;
+  }` : ''}
   if (uniform_bool(lane, ka.x == 4.0 || kb.x == 4.0)) {
     if (lane == 0u) {
-      if (geo_type(sb) == GT_CONVEX) { plane_convex(sa, sb, pa, qa, pb, qb, thresh); }
+      if (geo_type(sb) == GT_CONVEX) { hull_on_plane(sa, sb, hb, pa, pb, qb, qrot(qa, vec3f(0.0, 0.0, 1.0)), thresh, 0u); }
       else { plane_contacts(sa, sb, pa, qa, pb, qb, thresh, false); }
     }
     return;
@@ -977,18 +1200,64 @@ fn narrow_pair(pi: u32, lane: u32) {
     }
     return;
   }
-  let fa = reduce_face(lane, face_query(ha, hb, rBA, tBA, lane));
-  if (uniform_bool(lane, fa.sep > thresh)) { return; }
-  let fb = reduce_face(lane, face_query(hb, ha, rAB, tAB, lane));
-  if (uniform_bool(lane, fb.sep > thresh)) { return; }
-  var eq = EdgeQ(-1e30, vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), 0u);
   let small = uniform_bool(lane, hnv(ha) <= 16u && hnv(hb) <= 16u);
+  var m_large = vec4f(0.0, 0.0, 1.0, -1.0);
   if (!small) {
-    // Face-only SAT misjudges edge contacts on large hulls; use MPR's normal instead, unless a face
+    // Fast bounding-sphere + 6-axis OBB pre-reject before MPR / vertex buffer reads (PR #85).
+    let ha_c = statF[SF_HAABB + ha * 2u].xyz; let ha_h = statF[SF_HAABB + ha * 2u + 1u].xyz;
+    let hb_c = statF[SF_HAABB + hb * 2u].xyz; let hb_h = statF[SF_HAABB + hb * 2u + 1u].xyz;
+    let rot = qmat(rBA);
+    let d = rot * hb_c + tBA - ha_c;
+    let ra = length(ha_h); let rb = length(hb_h);
+    let pad = max(thresh, 0.0) + 1e-5 * (1.0 + ra + rb);
+    let r_sum = ra + rb + pad;
+    var obb_sep = dot(d, d) > r_sum * r_sum;
+    if (!obb_sep) {
+      let ar0 = abs(rot[0]); let ar1 = abs(rot[1]); let ar2 = abs(rot[2]);
+      let b_in_a = ar0 * hb_h.x + ar1 * hb_h.y + ar2 * hb_h.z;
+      let d_in_b = vec3f(dot(rot[0], d), dot(rot[1], d), dot(rot[2], d));
+      let a_in_b = vec3f(dot(ar0, ha_h), dot(ar1, ha_h), dot(ar2, ha_h));
+      obb_sep = any(abs(d) > ha_h + b_in_a + vec3f(pad)) || any(abs(d_in_b) > hb_h + a_in_b + vec3f(pad));
+    }
+    if (uniform_bool(lane, obb_sep)) { return; }
+    // Fast O(V_A + V_B) MPR early rejection before O(F_A * V_B + F_B * V_A) face queries.
+    m_large = mpr(ha, hb, rBA, tBA, 0.5 * max(thresh, 0.0), lane);
+    let has_fixed = uniform_bool(lane, shape_fixed(sa) || shape_fixed(sb));
+    if (!has_fixed && uniform_bool(lane, m_large.w < 0.0)) { return; }
+  }
+  let fa = reduce_face(lane, face_query(ha, hb, rBA, tBA, lane, thresh));
+  if (uniform_bool(lane, fa.sep > thresh)) { return; }
+  let fb = reduce_face(lane, face_query(hb, ha, rAB, tAB, lane, thresh));
+  if (uniform_bool(lane, fb.sep > thresh)) { return; }
+  // Fixed planar support face shortcut (uses hull_on_plane with df8a180 fix).
+  let fix_a = shape_fixed(sa); let fix_b = shape_fixed(sb);
+  if (uniform_bool(lane, (fix_a != fix_b) && (geo_type(select(sb, sa, fix_b)) == GT_CONVEX))) {
+    let flip_sup = fix_b;
+    let sup_h = select(ha, hb, flip_sup);
+    let dyn_h = select(hb, ha, flip_sup);
+    let fq = select(fa, fb, flip_sup);
+    let other_f = select(fb, fa, flip_sup);
+    let fidx = hfo(sup_h) + fq.face;
+    let fpl = fplane(fidx);
+    let rq_s = select(rBA, rAB, flip_sup);
+    let rt_s = select(tBA, tAB, flip_sup);
+    let use_plane = fq.sep >= other_f.sep - SAT_TIE && hull_over_face(sup_h, fidx, dyn_h, rq_s, rt_s, fpl.xyz);
+    if (uniform_bool(lane, use_plane)) {
+      if (lane == 0u) {
+        let sup_p = select(pa, pb, flip_sup); let sup_q = select(qa, qb, flip_sup);
+        let dyn_p = select(pb, pa, flip_sup); let dyn_q = select(qb, qa, flip_sup);
+        let wn = qrot(sup_q, fpl.xyz);
+        hull_on_plane(select(sa, sb, flip_sup), select(sb, sa, flip_sup), dyn_h, sup_p + fpl.w * wn, dyn_p, dyn_q, wn, thresh, fq.face + 1u);
+      }
+      return;
+    }
+  }
+  var eq = EdgeQ(-1e30, vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), 0u);
+  if (!small) {
+    // Face-only SAT misjudges edge contacts on large hulls; reuse MPR's normal instead, unless a face
     // axis separates the hulls better (MPR can take the far side of a thin wall in deep overlap).
-    let m = mpr(ha, hb, rBA, tBA, 0.5 * thresh, lane);
-    if (lane == 0u && m.w >= 0.0) {
-      let n = -m.xyz;
+    if (lane == 0u && m_large.w >= 0.0) {
+      let n = -m_large.xyz;
       let sep = dot(n, tBA) + support_min(hb, qinvrot(rBA, n)) - support_max(ha, n);
       if (max(fa.sep, fb.sep) > sep + 1e-4) {
         sat_generic(sa, sb, ha, hb, pa, qa, rBA, tBA, thresh, fa, fb, EdgeQ(-1e30, vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), 0u));

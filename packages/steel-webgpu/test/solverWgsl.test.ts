@@ -1,0 +1,210 @@
+import { describe, expect, it } from 'vite-plus/test';
+import { ART } from '../src/artwgsl.js';
+import { prepareWGSL } from '../src/wgsl/prepare.js';
+import { solveWGSL } from '../src/wgsl/solve.js';
+
+/** Minimal legacy `C` dictionary matching existing `sim.js` callers (no new feature flags). */
+function legacyC(overrides: Record<string, number> = {}): Record<string, number> {
+  return {
+    TGT_HELD: 0, NEST: 0, MO: 20, NB: 8, NBP: 8, NBP2: 16, NCOLW: 2, NCOL: 64, NBATCH: 8,
+    RH: 256, NS: 16, NA: 2, NAP: 2, NL: 6, ND: 6, NDP: 6, NLOOP: 0, NMIMIC: 0,
+    CTRL_KIND: 0, CTRL_A: 0, CTRL_B: 0, NLP: 6, NDA: 4, JDIM: 12, MAXDENSE: 64,
+    DHDR: 25, DPS: 49, MAXP: 1024, MAXC: 512, MAXU: 256, UH: 512, WH: 1024, ROWS: 24,
+    PO: 19, FMO: 23, FMODE: 0, PATCH: 1, F_ANCHOR_BETA: 0.2, EXTRA: 1, SHARED: 0, FSHARED: 0,
+    F_CFM: 1e-6, F_OMEGA: 1.0, F_SPEC: 1.0, F_GAP_GATE: 1e30, F_FGAP: 1e30, F_FSCALE: 1.0,
+    F_REST_SPEED: 0.5, REST: 1, PWG: 256, CSB: 512, CTI: 0,
+    SLEEP: 0, F_SLEEP_LIN: 0.05, F_SLEEP_ANG: 0.15, F_SLEEP_TIME: 0.5,
+    DRIVE_ROWS: 0, VEL_DRIVE_ACTIVE: 0, FUSE_VLIM: 1, VLIM_ON: 0, FSTART: 0, VELITERS: 0,
+    AH: 512, ANG: 0, ANG_ART: 0, F_FR_MUT: -1, F_FR_MUR: -1, JFL: 0, TORS: 0, TO: 23, EO: 23,
+    PYRAMID: 0, CO: 23, COMPL: 0, F_CREEP: 0, F_BP_CELL: 0.06, LONGEST_FIRST: 0,
+    SG: 0, SG32: 0, F_VLIM_FRAC: 0, F_JL_GAP: 0.05, F_JL_SPEED: 2, VLIM_FREE: 0,
+    JT_REVOLUTE: 1, JT_PRISMATIC: 0, JT_BALL: 2, JT_FREE: 4, JT_D6: 6,
+    FRICTION_COMBINE: 0, RESTITUTION_COMBINE: 0, JM: 3, MAXPATH: 4, MAXLP: 4,
+    // Static / pose / sched / art offsets
+    SF_BODY: 0, SF_SHAPE: 64, SF_HAABB: 176, SF_VERTS: 180, SF_FPLANE: 190, SF_LINK: 200,
+    SF_DOF: 236, SF_PATH: 266, SF_LOOP: 270, SF_MIMIC: 275, SF_CTRL: 277,
+    SU_HULL: 0, SU_FACE: 4, SU_FV: 8, SU_HEDGE: 12, SU_EDGE: 16, SU_ART: 20, SU_ACON: 28, SU_FILTER: 30,
+    P_BODY: 0, P_SHAPE: 16, P_AABB: 48, P_PREV: 80,
+    S_HKEY: 0, S_HCNT: 512, S_SLOT2U: 1024, S_CSLOT: 1536, S_CLOCAL: 2048,
+    S_USIZE_TMP: 2560, S_UKEY: 2816, S_USIZE: 3072, S_USTART: 3328, S_CSTART: 3585, S_META: 3651,
+    S_CORDER: 3659, S_RK0: 4171, S_RK1: 4683, S_RK2: 5195, S_KEPT: 5707, S_OSTART: 6219,
+    S_LEAD: 6475, S_SLOT: 6987, S_ROWOF: 20299, S_RUNIT: 20811, S_PCOL: 21323, S_PORD: 21835,
+    S_UTC: 22347, S_UTP: 22603, S_UF: 22859, S_UFF: 22869, S_RCON: 22879, S_WWIN: 23391,
+    S_UWOFF: 24415, S_WALK: 24927, S_WSLOT: 25439, S_RHT: 26015, S_SHCNT: 26271, S_SHLIST: 26335,
+    S_SHACC: 26343,
+    A_Q: 0, A_QD: 6, A_QDH: 12, A_INT: 18, A_TGT: 24, A_TGTV: 30, A_LIM: 36, A_DRV: 48,
+    A_JFL: 54, A_JF: 60, A_BF: 66, A_SLP: 130, A_FRIC: 170, A_HINV: 176, A_LINK: 182,
+    A_SNAP: 1790, A_VLG: 1860, A_AVL: 1914, A_LG: 1916, A_RL: 1922, A_RLN: 1928,
+    A_ULOAD: 1930, A_DENSE: 2186,
+    ...overrides,
+  };
+}
+
+function assertCleanWGSL(wgsl: string) {
+  expect(wgsl).not.toMatch(/\bundefined\b/);
+  expect(wgsl).not.toMatch(/\bNaN\b/);
+  expect(wgsl).not.toContain('[object Object]');
+
+  // No duplicate top-level const declarations.
+  const consts = [...wgsl.matchAll(/^const\s+([A-Za-z0-9_]+)\s*:/gm)].map((m) => m[1]);
+  const seen = new Set<string>();
+  const dups: string[] = [];
+  for (const name of consts) {
+    if (seen.has(name)) dups.push(name);
+    seen.add(name);
+  }
+  expect(dups).toEqual([]);
+
+  // Balanced braces and parentheses (ignoring line comments).
+  const code = wgsl.replace(/\/\/[^\n]*/g, '');
+  let braces = 0;
+  let parens = 0;
+  for (const ch of code) {
+    if (ch === '{') braces++;
+    else if (ch === '}') braces--;
+    else if (ch === '(') parens++;
+    else if (ch === ')') parens--;
+    expect(braces).toBeGreaterThanOrEqual(0);
+    expect(parens).toBeGreaterThanOrEqual(0);
+  }
+  expect(braces).toBe(0);
+  expect(parens).toBe(0);
+}
+
+describe('artwgsl sparse tree routines', () => {
+  it('exports ART with ABA entry points and sparse reverse-Cholesky routines', () => {
+    expect(ART).toContain('const LB: u32 = 268u;');
+    expect(ART).toContain('const NDA2: u32 = NDA * NDA;');
+    expect(ART).toContain('fn art_fk(a: u32)');
+    expect(ART).toContain('fn art_factor(a: u32)');
+    expect(ART).toContain('fn art_solve_gen(a: u32,');
+    expect(ART).toContain('fn art_build_dof_parent(');
+    expect(ART).toContain('fn art_assemble_mass_sparse(');
+    expect(ART).toContain('fn art_cholesky_factor_sparse(');
+    expect(ART).toContain('fn art_cholesky_solve_sparse(');
+    // Single-DOF fast path and sparse branch pruning.
+    expect(ART).toContain('if (n == 0u)');
+    expect(ART).toContain('if (n == 1u)');
+    expect(ART).toContain('var active: array<bool, MAXLP>;');
+  });
+});
+
+describe('prepareWGSL & solveWGSL generation', () => {
+  it('generates clean WGSL for legacy default C without new flags', () => {
+    const C = legacyC();
+    const prep = prepareWGSL(C);
+    const sol = solveWGSL(C);
+    assertCleanWGSL(prep);
+    assertCleanWGSL(sol);
+
+    // Fixed-iteration path must not emit convergence tracking when CONV_EPS_ON is off.
+    expect(sol).not.toContain('sweep_converged');
+    expect(sol).not.toContain('record_dv');
+    // PR #111 fixes are present in prepare.
+    expect(prep).toContain('fn pair_heaviness(');
+    expect(prep).toContain('fn pair_bid(');
+    expect(prep).toContain('fn contact_shape_pair(');
+    expect(prep).toContain('select(0u, 1u, largest > limit)');
+    expect(prep).toContain('0x00f1bbcdu');
+    // PR #57 cooperative patch builder is present.
+    expect(prep).toContain('fn build_patch_cooperative(');
+    expect(prep).toContain('fn sortable_float(');
+  });
+
+  it('supports CONV_EPS_ON early exit in solveWGSL', () => {
+    const C = legacyC({ CONV_EPS_ON: 1, F_CONV_EPS: 1e-4 });
+    const sol = solveWGSL(C);
+    assertCleanWGSL(sol);
+    expect(sol).toContain('fn sweep_converged(tid: u32) -> bool');
+    expect(sol).toContain('fn record_dv(dv: vec3f)');
+    expect(sol).toContain('fn record_dv_scalar(dv: f32)');
+    expect(sol).toContain('F_CONV_EPS');
+    expect(sol).toContain('atomicStore(&stats[9], pos_sweeps)');
+  });
+
+  it('supports critically-damped HERTZ contact impedance', () => {
+    const C = legacyC({ HERTZ: 1, F_CONTACT_HERTZ: 30, F_CONTACT_DAMPING: 1.0, SAMPLE_SUBSTEPS: 2 });
+    const prep = prepareWGSL(C);
+    const sol = solveWGSL(C);
+    assertCleanWGSL(prep);
+    assertCleanWGSL(sol);
+    expect(prep).toContain('fn contact_hertz_weights(');
+    expect(prep).toContain('contact_hertz_weights(F_CONTACT_HERTZ, P.dt, P.iterations)');
+    expect(prep).toContain('hertz_w.x');
+    expect(prep).toContain('hertz_w.y');
+  });
+
+  it('supports displacement-based SLEEP_MOTION sleeping', () => {
+    const C = legacyC({ SLEEP: 1, SLEEP_MOTION: 1, F_SLEEP_MOTION: 0.005, A_SLP_POSE: 5500 });
+    const prep = prepareWGSL(C);
+    assertCleanWGSL(prep);
+    expect(prep).toContain('fn sleep_material_displacement_sq(');
+    expect(prep).toContain('fn sleep_first_order_displacement_sq(');
+    expect(prep).toContain('fn sleep_displacement_quiet(');
+    expect(prep).toContain('A_SLP_POSE + n * 8u');
+
+    const offPrep = prepareWGSL(legacyC({ SLEEP: 1, SLEEP_MOTION: 0 }));
+    assertCleanWGSL(offPrep);
+    expect(offPrep).not.toContain('A_SLP_POSE + n * 8u');
+  });
+
+  it('supports SPARSE_TORS sparse torsion witness storage', () => {
+    const C = legacyC({
+      TORS: 1, SPARSE_TORS: 1, MAXTORS: 64,
+      A_TORS: 5600, S_UTORS: 27000, S_TMEM: 27512,
+    });
+    const prep = prepareWGSL(C);
+    const sol = solveWGSL(C);
+    assertCleanWGSL(prep);
+    assertCleanWGSL(sol);
+    expect(prep).toContain('sched[S_UTORS + sp]');
+    expect(prep).toContain('sched[S_TMEM + i]');
+    expect(prep).toContain('A_TORS + ts * 20u');
+    expect(sol).toContain('sched[S_UTORS + us]');
+    expect(sol).toContain('sched[S_TMEM + m]');
+    expect(sol).toContain('A_TORS + atomicLoad(&sched[S_UTORS + us]) * 20u');
+  });
+
+  it('supports COMPL + PATCH + warm-starting together (PR #80)', () => {
+    const C = legacyC({ COMPL: 1, PATCH: 1, EXTRA: 1, F_ANCHOR_BETA: 0.2, REST: 0 });
+    const prep = prepareWGSL(C);
+    const sol = solveWGSL(C);
+    assertCleanWGSL(prep);
+    assertCleanWGSL(sol);
+    expect(prep).toContain('fn patch_seed_key(');
+    expect(prep).toContain('art[o + 23u] = gam;');
+    expect(sol).toContain('if (COMPL == 1u && !vpass) { res += rows[o + CO].x * lam.x; }');
+    expect(sol).toContain('if (COMPL == 1u && !vpass) { dres += art[o + 23u] * lam.x; }');
+  });
+
+  it('supports DIRECT_CLOSURE, PINCH_BLOCKS, and HAS_CABLES hook points', () => {
+    const C = legacyC({ DIRECT_CLOSURE: 1, PINCH_BLOCKS: 1, HAS_CABLES: 1 });
+    const solDefault = solveWGSL(C);
+    assertCleanWGSL(solDefault);
+    expect(solDefault).toContain('solve_direct_closures(tid, it);');
+    expect(solDefault).toContain('solve_pinch_blocks(tid, P.iterations);');
+    expect(solDefault).toContain('solve_cables(tid, it);');
+
+    const solCustom = solveWGSL(C, {
+      directClosureWGSL: 'fn solve_direct_closures(tid: u32, it: u32) { _ = tid + it; }\n',
+      pinchBlocksWGSL: 'fn solve_pinch_blocks(tid: u32, it: u32) { _ = tid + it; }\n',
+      cablesWGSL: 'fn solve_cables(tid: u32, it: u32) { _ = tid + it; }\n',
+    });
+    assertCleanWGSL(solCustom);
+    expect(solCustom).toContain('_ = tid + it;');
+  });
+
+  it('generates clean WGSL with all new and existing flags enabled together', () => {
+    const C = legacyC({
+      CONV_EPS_ON: 1, F_CONV_EPS: 1e-5,
+      HERTZ: 1, F_CONTACT_HERTZ: 25, F_CONTACT_DAMPING: 1.0, SAMPLE_SUBSTEPS: 4,
+      SLEEP: 1, SLEEP_MOTION: 1, F_SLEEP_MOTION: 0.004, A_SLP_POSE: 5500,
+      TORS: 1, SPARSE_TORS: 1, MAXTORS: 64, A_TORS: 5600, S_UTORS: 27000, S_TMEM: 27512,
+      COMPL: 1, PATCH: 1, EXTRA: 1, F_ANCHOR_BETA: 0.2,
+      DIRECT_CLOSURE: 1, PINCH_BLOCKS: 1, HAS_CABLES: 1,
+      SG: 1, SG32: 1, CTI: 1, NEST: 1, VELITERS: 2, ANG: 1, ANG_ART: 1,
+    });
+    assertCleanWGSL(prepareWGSL(C));
+    assertCleanWGSL(solveWGSL(C));
+  });
+});

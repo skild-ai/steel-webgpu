@@ -25,6 +25,7 @@ const L_TAU: u32 = 223u;   // generalized test impulse (JM)
 const L_JR: u32 = 229u;    // COM minus joint child origin (world)
 const L_W2: u32 = 232u;    // unsplit COM response, 6x6 row-major (regularization reweight)
 const PD: u32 = MAXPATH * JM;
+const NDA2: u32 = NDA * NDA;
 
 struct SV { a: vec3f, l: vec3f };
 
@@ -279,6 +280,58 @@ fn art_factor(a: u32) {
     let l = ai.x + ai.y - 1u - kk; let L = lo(l);
     let n = link_ndof(l);
     let pA = ldsv(L + L_PA);
+    let par = link_parent(l);
+    if (n == 0u) {
+      if (par < 0) { continue; }
+      let A = ldm(L + L_IA); let B = ldm(L + L_IA + 9u); let C = ldm(L + L_IA + 18u);
+      let pa = sadd(pA, imul(L + L_IA, ldsv(L + L_C)));
+      let P0 = lo(u32(par));
+      let r = link_r(l);
+      add_shifted_inertia(P0 + L_IA, A, B, C, r);
+      stsv(P0 + L_PA, sadd(ldsv(P0 + L_PA), fshift(pa, r)));
+      continue;
+    }
+    if (n == 1u) {
+      let S0 = ldS(l, 0u);
+      let U0 = imul(L + L_IA, S0);
+      stsv(L + L_U, U0);
+      let d = link_dof(l);
+      let dr = dof_drive(d);
+      let damp = dof_passive(d).x;
+      var d0 = sdot(S0, U0) + dr.x + P.dt * damp;
+      var tau = -damp * art[A_QD + d] + art[A_JF + d];
+      let sp = dof_spring(d);
+      if (sp.x != 0.0) { tau += sp.x * (sp.y - art[A_Q + link_qs(l)]); }
+      if (DRIVE_ROWS == 0u && (dr.y > 0.0 || dr.z > 0.0)) {
+        let q = art[A_Q + link_qs(l)]; let qd = art[A_QD + d];
+        let err = art[A_TGT + d] - q;
+        let tv = art[A_TGTV + d];
+        let m = max(d0, 1e-9);
+        let qdn = (m * qd + P.dt * (dr.y * err + dr.z * tv)) / (m + P.dt * dr.z + P.dt * P.dt * dr.y);
+        let ti = dr.y * (err - P.dt * qdn) + dr.z * (tv - qdn);
+        if (abs(ti) <= dr.w || dr.w <= 0.0) {
+          d0 += P.dt * P.dt * dr.y + P.dt * dr.z;
+          tau += dr.y * err - P.dt * dr.y * qd + dr.z * (tv - qd);
+        } else {
+          tau += clamp(ti, -dr.w, dr.w);
+        }
+      }
+      let u0 = tau - sdot(S0, pA);
+      let di0 = 1.0 / max(d0, 1e-12);
+      art[L + L_DI] = di0;
+      art[L + L_UU] = u0;
+      if (par < 0) { continue; }
+      let A = ldm(L + L_IA) - di0 * outer3(U0.a, U0.a);
+      let B = ldm(L + L_IA + 9u) - di0 * outer3(U0.a, U0.l);
+      let C = ldm(L + L_IA + 18u) - di0 * outer3(U0.l, U0.l);
+      stm(L + L_IA, A); stm(L + L_IA + 9u, B); stm(L + L_IA + 18u, C);
+      let pa = sadd(sadd(pA, imul(L + L_IA, ldsv(L + L_C))), sscale(U0, di0 * u0));
+      let P0 = lo(u32(par));
+      let r = link_r(l);
+      add_shifted_inertia(P0 + L_IA, A, B, C, r);
+      stsv(P0 + L_PA, sadd(ldsv(P0 + L_PA), fshift(pa, r)));
+      continue;
+    }
     var D: array<f32, 36>;
     for (var i = 0u; i < JM * JM; i++) { D[i] = 0.0; }
     var u: array<f32, 6>;
@@ -319,7 +372,6 @@ fn art_factor(a: u32) {
     let Di = inv_spd(&D, n);
     for (var i = 0u; i < JM * JM; i++) { art[L + L_DI + i] = Di[i]; }
     for (var r = 0u; r < JM; r++) { art[L + L_UU + r] = u[r]; }
-    let par = link_parent(l);
     if (par < 0) { continue; }
     var A = ldm(L + L_IA); var B = ldm(L + L_IA + 9u); var C = ldm(L + L_IA + 18u);
     var Duu = sv0();
@@ -554,44 +606,259 @@ fn add_gen_ang(x: u32, sgn: f32, d0: vec3f, d1: vec3f, ds: u32, J: ptr<function,
 }
 
 // qd change of articulation a for generalized impulse tau (private scratch, any thread).
+// Exploits kinematic tree sparsity: untouched subtrees with zero tau and zero child forces
+// skip backward elimination and forward substitution entirely.
 fn art_solve_gen(a: u32, tau: ptr<function, array<f32, NDA>>, out: ptr<function, array<f32, NDA>>) {
   let ai = art_info(a);
   var p: array<SV, MAXLP>; var uu: array<array<f32, 6>, MAXLP>; var dvs: array<SV, MAXLP>;
-  for (var k = 0u; k < ai.y; k++) { p[k] = sv0(); }
+  var active: array<bool, MAXLP>; var moved: array<bool, MAXLP>;
+  for (var k = 0u; k < ai.y; k++) { p[k] = sv0(); active[k] = false; moved[k] = false; }
   for (var kk = 0u; kk < ai.y; kk++) {
     let k = ai.y - 1u - kk; let l = ai.x + k;
     let n = link_ndof(l);
+    let d0 = link_dof(l) - ai.z;
+    var has_tau = false;
+    for (var r = 0u; r < n; r++) {
+      if ((*tau)[d0 + r] != 0.0) { has_tau = true; }
+    }
+    if (!active[k] && !has_tau) { continue; }
+    active[k] = true;
     var u: array<f32, 6>;
-    for (var r = 0u; r < n; r++) { u[r] = (*tau)[link_dof(l) + r - ai.z] - sdot(ldS(l, r), p[k]); }
+    for (var r = 0u; r < n; r++) { u[r] = (*tau)[d0 + r] - sdot(ldS(l, r), p[k]); }
     uu[k] = u;
     let par = link_parent(l);
     if (par >= 0) {
       var pp = p[k];
-      for (var r = 0u; r < n; r++) {
-        var du = 0.0;
-        for (var c = 0u; c < n; c++) { du += ldDI(l, r, c) * u[c]; }
-        pp = sadd(pp, sscale(ldU(l, r), du));
+      if (n == 1u) {
+        pp = sadd(pp, sscale(ldU(l, 0u), art[lo(l) + L_DI] * u[0]));
+      } else {
+        for (var r = 0u; r < n; r++) {
+          var du = 0.0;
+          for (var c = 0u; c < n; c++) { du += ldDI(l, r, c) * u[c]; }
+          pp = sadd(pp, sscale(ldU(l, r), du));
+        }
       }
       let pk = u32(par) - ai.x;
       p[pk] = sadd(p[pk], fshift(pp, link_r(l)));
+      active[pk] = true;
     }
   }
   for (var k = 0u; k < ai.y; k++) {
     let l = ai.x + k;
     let par = link_parent(l);
-    var dv = sv0();
-    if (par >= 0) { dv = mshift(dvs[u32(par) - ai.x], link_r(l)); }
+    let p_moved = par >= 0 && moved[u32(par) - ai.x];
     let n = link_ndof(l);
-    var dq: array<f32, 6>;
-    for (var r = 0u; r < n; r++) {
-      dq[r] = 0.0;
-      for (var c = 0u; c < n; c++) { dq[r] += ldDI(l, r, c) * (uu[k][c] - sdot(ldU(l, c), dv)); }
+    let d0 = link_dof(l) - ai.z;
+    if (!active[k] && !p_moved) {
+      dvs[k] = sv0();
+      for (var r = 0u; r < n; r++) { (*out)[d0 + r] = 0.0; }
+      continue;
     }
-    for (var r = 0u; r < n; r++) {
-      dv = sadd(dv, sscale(ldS(l, r), dq[r]));
-      (*out)[link_dof(l) + r - ai.z] = dq[r];
+    moved[k] = true;
+    var dv = sv0();
+    if (p_moved) { dv = mshift(dvs[u32(par) - ai.x], link_r(l)); }
+    if (n == 1u) {
+      let u0 = select(0.0, uu[k][0], active[k]);
+      let dq0 = art[lo(l) + L_DI] * (u0 - sdot(ldU(l, 0u), dv));
+      dv = sadd(dv, sscale(ldS(l, 0u), dq0));
+      (*out)[d0] = dq0;
+    } else if (n > 1u) {
+      var dq: array<f32, 6>;
+      for (var r = 0u; r < n; r++) {
+        dq[r] = 0.0;
+        for (var c = 0u; c < n; c++) {
+          let uc = select(0.0, uu[k][c], active[k]);
+          dq[r] += ldDI(l, r, c) * (uc - sdot(ldU(l, c), dv));
+        }
+      }
+      for (var r = 0u; r < n; r++) {
+        dv = sadd(dv, sscale(ldS(l, r), dq[r]));
+        (*out)[d0 + r] = dq[r];
+      }
     }
     dvs[k] = dv;
+  }
+}
+
+// Sparse kinematic-tree mass assembly and fill-free reverse Cholesky factorization (H = L^T L).
+// Exploits the kinematic tree parent[j] so assembly, factorization, and triangular solves skip
+// all zero off-branch entries without fill-in.
+
+// Build local DOF parent indices in [0, ai.w) for articulation a (-1 for root DOFs).
+fn art_build_dof_parent(a: u32, dof_parent: ptr<function, array<i32, NDA>>) {
+  let ai = art_info(a);
+  var last_dof: array<i32, MAXLP>;
+  for (var k = 0u; k < ai.y; k++) {
+    let l = ai.x + k;
+    let par = link_parent(l);
+    var p_dof = -1;
+    if (par >= 0) { p_dof = last_dof[u32(par) - ai.x]; }
+    let n = link_ndof(l);
+    let d0 = link_dof(l) - ai.z;
+    for (var r = 0u; r < n; r++) {
+      (*dof_parent)[d0 + r] = p_dof;
+      p_dof = i32(d0 + r);
+    }
+    last_dof[k] = p_dof;
+  }
+}
+
+// Sparse CRBA mass assembly: accumulates composite rigid-body inertias bottom-up and writes only
+// ancestor lower-triangle entries H[li * n + lj] (lj <= li), skipping zero off-branch pairs.
+fn art_assemble_mass_sparse(a: u32, H: ptr<function, array<f32, NDA2>>) {
+  let ai = art_info(a);
+  let nd = ai.w;
+  var cA: array<mat3x3f, MAXLP>;
+  var cB: array<mat3x3f, MAXLP>;
+  var cC: array<mat3x3f, MAXLP>;
+  for (var k = 0u; k < ai.y; k++) {
+    let l = ai.x + k;
+    let b = link_body(l);
+    let m = body_mass(b);
+    let R = qmat(link_rot(l));
+    cA[k] = R * body_inertia(b) * transpose(R);
+    cB[k] = mat3x3f(vec3f(0.0), vec3f(0.0), vec3f(0.0));
+    cC[k] = mat3x3f(vec3f(m, 0.0, 0.0), vec3f(0.0, m, 0.0), vec3f(0.0, 0.0, m));
+  }
+  for (var kk = 0u; kk < ai.y; kk++) {
+    let k = ai.y - 1u - kk; let l = ai.x + k;
+    let par = link_parent(l);
+    if (par < 0) { continue; }
+    let pk = u32(par) - ai.x;
+    let R = skew3(link_r(l));
+    cA[pk] += cA[k] - cB[k] * R + R * transpose(cB[k]) - R * cC[k] * R;
+    cB[pk] += cB[k] + R * cC[k];
+    cC[pk] += cC[k];
+  }
+  for (var k = 0u; k < ai.y; k++) {
+    let l = ai.x + k;
+    let n = link_ndof(l);
+    let d0 = link_dof(l) - ai.z;
+    for (var r = 0u; r < n; r++) {
+      let li = d0 + r;
+      let Si = ldS(l, r);
+      var f = SV(cA[k] * Si.a + cB[k] * Si.l, transpose(cB[k]) * Si.a + cC[k] * Si.l);
+      let d_glob = link_dof(l) + r;
+      let dr = dof_drive(d_glob);
+      let damp = dof_passive(d_glob).x;
+      // Same-link lower triangle (including diagonal + armature + implicit damping).
+      for (var c = 0u; c <= r; c++) {
+        var s = sdot(ldS(l, c), f);
+        if (c == r) { s += dr.x + P.dt * damp; }
+        (*H)[li * nd + d0 + c] = s;
+      }
+      // Walk strictly along the ancestor chain, shifting force to each ancestor COM.
+      var cur = l;
+      var anc = link_parent(cur);
+      loop {
+        if (anc < 0) { break; }
+        f = fshift(f, link_r(cur));
+        let al = u32(anc);
+        let an = link_ndof(al);
+        let ad0 = link_dof(al) - ai.z;
+        for (var c = 0u; c < an; c++) {
+          (*H)[li * nd + ad0 + c] = sdot(ldS(al, c), f);
+        }
+        cur = al;
+        anc = link_parent(cur);
+      }
+    }
+  }
+}
+
+// Fill-free reverse Cholesky factorization (H = L^T L) on a kinematic tree with diagonal
+// equilibration and normalized pivot floor (1e-5). Only reads/writes ancestor entries.
+fn art_cholesky_factor_sparse(
+  n: u32,
+  H: ptr<function, array<f32, NDA2>>,
+  L: ptr<function, array<f32, NDA2>>,
+  dof_parent: ptr<function, array<i32, NDA>>,
+) {
+  var scales: array<f32, NDA>;
+  for (var d = 0u; d < n; d++) {
+    scales[d] = sqrt(max((*H)[d * n + d], 1e-30));
+  }
+  for (var d = 0u; d < n; d++) {
+    (*L)[d * n + d] = 1.0;
+    var p = (*dof_parent)[d];
+    loop {
+      if (p < 0) { break; }
+      let pu = u32(p);
+      (*L)[d * n + pu] = (*H)[d * n + pu] / (scales[d] * scales[pu]);
+      p = (*dof_parent)[pu];
+    }
+  }
+  for (var kk = 0u; kk < n; kk++) {
+    let k = n - 1u - kk;
+    let lkk = sqrt(max((*L)[k * n + k], 1e-5));
+    (*L)[k * n + k] = lkk;
+    let inv_lkk = 1.0 / lkk;
+    var i = (*dof_parent)[k];
+    loop {
+      if (i < 0) { break; }
+      let iu = u32(i);
+      (*L)[k * n + iu] *= inv_lkk;
+      i = (*dof_parent)[iu];
+    }
+    i = (*dof_parent)[k];
+    loop {
+      if (i < 0) { break; }
+      let iu = u32(i);
+      let lki = (*L)[k * n + iu];
+      var j = i;
+      loop {
+        if (j < 0) { break; }
+        let ju = u32(j);
+        (*L)[iu * n + ju] -= lki * (*L)[k * n + ju];
+        j = (*dof_parent)[ju];
+      }
+      i = (*dof_parent)[iu];
+    }
+  }
+  for (var d = 0u; d < n; d++) {
+    (*L)[d * n + d] *= scales[d];
+    var p = (*dof_parent)[d];
+    loop {
+      if (p < 0) { break; }
+      let pu = u32(p);
+      (*L)[d * n + pu] *= scales[pu];
+      p = (*dof_parent)[pu];
+    }
+  }
+}
+
+// Fill-free triangular solve x = L^-1 L^-T rhs walking only ancestor entries of the reverse factor L.
+fn art_cholesky_solve_sparse(
+  n: u32,
+  L: ptr<function, array<f32, NDA2>>,
+  dof_parent: ptr<function, array<i32, NDA>>,
+  rhs: ptr<function, array<f32, NDA>>,
+  out: ptr<function, array<f32, NDA>>,
+) {
+  var y: array<f32, NDA>;
+  for (var d = 0u; d < n; d++) { y[d] = (*rhs)[d]; }
+  for (var kk = 0u; kk < n; kk++) {
+    let k = n - 1u - kk;
+    let yk = y[k] / (*L)[k * n + k];
+    y[k] = yk;
+    var p = (*dof_parent)[k];
+    loop {
+      if (p < 0) { break; }
+      let pu = u32(p);
+      y[pu] -= (*L)[k * n + pu] * yk;
+      p = (*dof_parent)[pu];
+    }
+  }
+  for (var k = 0u; k < n; k++) {
+    var val = y[k];
+    var p = (*dof_parent)[k];
+    loop {
+      if (p < 0) { break; }
+      let pu = u32(p);
+      val -= (*L)[k * n + pu] * (*out)[pu];
+      p = (*dof_parent)[pu];
+    }
+    (*out)[k] = val / (*L)[k * n + k];
   }
 }
 `;

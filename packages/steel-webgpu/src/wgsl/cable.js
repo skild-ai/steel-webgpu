@@ -1,0 +1,1184 @@
+// WGSL compute shaders for Native Cables & O(N) Featherstone ABA RodTree Solver.
+// Ported from steel-metal (`feat/native-cables`: RodMaterial.metal, RodTree.metal,
+// and Colored/Articulation.metal `ff39aa7`).
+
+import { HEADER } from './common.js';
+
+const DEFAULT_ROD_CONSTS = {
+  // Joint type enums (aligned with sim.js JT + JOINT_CABLE = 7)
+  JT_PRISMATIC: 0,
+  JT_REVOLUTE: 1,
+  JT_BALL: 2,
+  JT_FIXED: 3,
+  JT_FREE: 4,
+  JT_DISTANCE: 5,
+  JT_D6: 6,
+  JT_CABLE: 7,
+  // Static buffer offsets (in vec4f for statF, u32 for statU)
+  RF_BODY: 0,
+  RF_JOINT: 0,
+  RF_ARM: 0,
+  RU_ART: 8,
+  RU_JOINT: 8,
+  RU_BJ: 8,
+  // Counts
+  ROD_NA: 0,
+  ROD_NJ: 0,
+  ROD_NB: 0,
+  ROD_ND: 0,
+  ROD_NC: 0,
+  ROD_NCLOS: 0,
+  // Dynamic art[] float offsets for RodTree state & scratch
+  A_ROD_Q: 0,
+  A_ROD_QD: 0,
+  A_ROD_VHAT: 0,
+  A_ROD_TAU: 0,
+  A_ROD_MMAT: 0,
+  A_ROD_REC: 0,
+  A_ROD_ACC: 0,
+  A_ROD_TWIST: 0,
+  A_ROD_DAHL: 0,
+  A_ROD_SLP: 0,
+  A_ROD_IMP: 0,
+  A_ROD_EXTRA: 0,
+  A_ROD_MAXJ: 0,
+  A_ROD_TOUCH: 0,
+  A_ROD_CLOS: 0,
+  // Poses buffer offset
+  P_BODY: 0,
+  // Warm-start table sizes
+  WH: 4096,
+  AH: 4096,
+  // Feature flags & float parameters
+  ROD_SLEEP_ON: 1,
+  ROD_SLEEP_STEPS: 16,
+  ROD_WARM_ON: 1,
+  ROD_CLOS_ON: 0,
+  F_ROD_LDAMP: 0.0,
+  F_ROD_ADAMP: 0.0,
+  F_ROD_MASS_LOAD: 0.0,
+  F_ROD_SLEEP_LIN: 0.01,
+  F_ROD_SLEEP_ANG: 0.05,
+};
+
+function mergeConsts(C) {
+  const out = { ...DEFAULT_ROD_CONSTS };
+  if (C && typeof C === 'object') {
+    for (const [k, v] of Object.entries(C)) {
+      if (v !== undefined && v !== null && !Number.isNaN(Number(v))) {
+        out[k] = Number(v);
+      }
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Exact Discrete Elastic Rod Material WGSL (mirrored from `RodMaterial.metal`)
+// ---------------------------------------------------------------------------
+
+export const ROD_MATERIAL_WGSL = /* wgsl */ `
+struct RodAngularMeasure {
+  alpha: vec3f,    // (bend_x, bend_y, twist)
+  jw_row0: vec3f,  // d(bend_x) / d(phi)
+  jw_row1: vec3f,  // d(bend_y) / d(phi)
+  jw_row2: vec3f,  // d(twist)  / d(phi)
+};
+
+fn rod_angular_measure(q: vec4f) -> RodAngularMeasure {
+  let t = qrot(q, vec3f(0.0, 0.0, 1.0));
+  // 1 + t.z = 2 (w^2 + z^2): retains precision near a 180 deg fold.
+  let denom = 2.0 * (q.w * q.w + q.z * q.z);
+  let cr = vec3f(-t.y, t.x, 0.0);
+  let c = length(cr);
+  let d_cross0 = vec3f(t.z, 0.0, -t.x);
+  let d_cross1 = vec3f(0.0, t.z, -t.y);
+
+  var bend = vec3f(0.0);
+  var d_bend0 = vec3f(0.0);
+  var d_bend1 = vec3f(0.0);
+  if (denom > 1.0e-12 && 2.0 * c <= 20.0 * denom) {
+    let inv_denom = 1.0 / denom;
+    bend = (2.0 * inv_denom) * cr;
+    d_bend0 = (2.0 * inv_denom) * d_cross0 + (bend.x * inv_denom) * cr;
+    d_bend1 = (2.0 * inv_denom) * d_cross1 + (bend.y * inv_denom) * cr;
+  } else {
+    let unit = select(vec3f(1.0, 0.0, 0.0), cr / max(c, 1.0e-12), c > 1.0e-12);
+    bend = 20.0 * unit;
+    let gain = 20.0 / max(c, 1.0e-3);
+    let p00 = 1.0 - unit.x * unit.x;
+    let p01 = -unit.x * unit.y;
+    let p11 = 1.0 - unit.y * unit.y;
+    d_bend0 = gain * (p00 * d_cross0 + p01 * d_cross1);
+    d_bend1 = gain * (p01 * d_cross0 + p11 * d_cross1);
+  }
+
+  var twist = 0.0;
+  var twist_row = vec3f(0.0, 0.0, 1.0);
+  if (denom > 1.0e-12) {
+    twist = atan2(2.0 * q.z * q.w, q.w * q.w - q.z * q.z);
+    twist_row = vec3f(t.x / denom, t.y / denom, 1.0);
+  } else {
+    let normal = qrot(q, vec3f(1.0, 0.0, 0.0));
+    twist = atan2(-normal.y, normal.x);
+    twist_row = t;
+  }
+
+  return RodAngularMeasure(vec3f(bend.x, bend.y, twist), d_bend0, d_bend1, twist_row);
+}
+
+fn rod_angle_delta(a: vec3f, b: vec3f) -> vec3f {
+  var d = a - b;
+  d.z = atan2(sin(d.z), cos(d.z));
+  return d;
+}
+
+fn rod_advance_dahl_stress(previous: f32, increment: f32, envelope: f32, decay: f32) -> f32 {
+  var dir = 0.0;
+  if (increment > 0.0) { dir = 1.0; }
+  else if (increment < 0.0) { dir = -1.0; }
+  let x = abs(increment) / decay;
+  let frac = select(1.0 - exp(-x), x * (1.0 - 0.5 * x), x < 1.0e-3);
+  return previous + (dir * envelope - previous) * frac;
+}
+
+fn rod_dahl_terms(prev_stress: f32, delta: f32, limit: f32, decay: f32, k: f32, rate: f32) -> vec2f {
+  let bound = limit * k;
+  if (bound <= 0.0 || decay <= 0.0) { return vec2f(0.0); }
+  let stress = rod_advance_dahl_stress(prev_stress, delta, bound, decay);
+  var loaded = abs(stress);
+  if (rate > 0.0) { loaded = stress; }
+  else if (rate < 0.0) { loaded = -stress; }
+  return vec2f(stress, max(0.0, (bound - loaded) / decay));
+}
+
+fn rod_rotation_increment(w: vec3f, dt: f32) -> vec4f {
+  let mag = length(w);
+  if (mag * dt < 1.0e-4) {
+    return normalize(vec4f(w * (0.5 * dt), 1.0));
+  }
+  let angle = mag * dt;
+  let axis = w / mag;
+  return vec4f(axis * sin(0.5 * angle), cos(0.5 * angle));
+}
+
+fn rod_rotation_displacement(q: vec4f, arm: vec3f) -> vec3f {
+  let u = q.xyz;
+  return 2.0 * cross(u, q.w * arm + cross(u, arm));
+}
+`;
+
+// ---------------------------------------------------------------------------
+// ColoredSolver JOINT_CABLE helpers (ported from `Colored/Articulation.metal` `ff39aa7`)
+// ---------------------------------------------------------------------------
+
+export const CABLE_COLORED_HELPERS = /* wgsl */ `
+// JOINT_CABLE internal wrench, implicit stiffness block, and Dahl hysteresis
+// helpers for ColoredSolver (matches steel-metal Colored/Articulation.metal).
+
+struct ColoredCableEval {
+  tau_lin: vec3f,
+  tau_ang: vec3f,
+  strain: vec3f,
+  stress: vec3f,
+  hd_lin: vec3f,
+  hd_ang: vec3f,
+  jw0: vec3f,
+  jw1: vec3f,
+  jw2: vec3f,
+};
+
+fn colored_cable_eval_3dof(
+  qj: vec4f, q_rest: vec4f, w: vec3f,
+  ke_ang: vec3f, kd_ang: vec3f, dt: f32,
+  dahl_limit: f32, dahl_decay: f32, dahl_init: bool,
+  prev_strain: vec3f, prev_stress: vec3f
+) -> ColoredCableEval {
+  let ang = rod_angular_measure(normalize(qj));
+  let ref_m = rod_angular_measure(normalize(q_rest));
+  let a0 = rod_angle_delta(ang.alpha, ref_m.alpha);
+  let has_dahl = dahl_limit > 0.0 && dahl_decay > 0.0;
+  let delta0 = select(vec3f(0.0), rod_angle_delta(a0, prev_strain), has_dahl && dahl_init);
+  let rate = vec3f(dot(ang.jw_row0, w), dot(ang.jw_row1, w), dot(ang.jw_row2, w));
+
+  var force_ang = vec3f(0.0);
+  var hd_ang = vec3f(0.0);
+  var new_stress = vec3f(0.0);
+
+  let d0 = select(vec2f(0.0), rod_dahl_terms(prev_stress.x, delta0.x, dahl_limit, dahl_decay, ke_ang.x, rate.x), has_dahl && dahl_init);
+  let deff0 = kd_ang.x + dt * (ke_ang.x + d0.y);
+  force_ang.x = -(ke_ang.x * a0.x + d0.x + deff0 * rate.x);
+  hd_ang.x = dt * deff0;
+  new_stress.x = d0.x;
+
+  let d1 = select(vec2f(0.0), rod_dahl_terms(prev_stress.y, delta0.y, dahl_limit, dahl_decay, ke_ang.y, rate.y), has_dahl && dahl_init);
+  let deff1 = kd_ang.y + dt * (ke_ang.y + d1.y);
+  force_ang.y = -(ke_ang.y * a0.y + d1.x + deff1 * rate.y);
+  hd_ang.y = dt * deff1;
+  new_stress.y = d1.x;
+
+  let d2 = select(vec2f(0.0), rod_dahl_terms(prev_stress.z, delta0.z, dahl_limit, dahl_decay, ke_ang.z, rate.z), has_dahl && dahl_init);
+  let deff2 = kd_ang.z + dt * (ke_ang.z + d2.y);
+  force_ang.z = -(ke_ang.z * a0.z + d2.x + deff2 * rate.z);
+  hd_ang.z = dt * deff2;
+  new_stress.z = d2.x;
+
+  let tau_ang = ang.jw_row0 * force_ang.x + ang.jw_row1 * force_ang.y + ang.jw_row2 * force_ang.z;
+  return ColoredCableEval(
+    vec3f(0.0), tau_ang, a0, new_stress, vec3f(0.0), hd_ang,
+    ang.jw_row0, ang.jw_row1, ang.jw_row2
+  );
+}
+
+fn colored_cable_eval_6dof(
+  p: vec3f, qj: vec4f, q_rest: vec4f, v_com: vec3f, w: vec3f, lever: vec3f,
+  ke_lin: vec3f, kd_lin: vec3f, ke_ang: vec3f, kd_ang: vec3f, dt: f32,
+  dahl_limit: f32, dahl_decay: f32, dahl_init: bool,
+  prev_strain: vec3f, prev_stress: vec3f
+) -> ColoredCableEval {
+  let base = colored_cable_eval_3dof(
+    qj, q_rest, w, ke_ang, kd_ang, dt,
+    dahl_limit, dahl_decay, dahl_init, prev_strain, prev_stress
+  );
+  let rate_lin = v_com + cross(lever, w);
+  let deff_lin = kd_lin + dt * ke_lin;
+  let force_lin = -(ke_lin * p + deff_lin * rate_lin);
+  let hd_lin = dt * deff_lin;
+  let tau_ang = cross(force_lin, lever) + base.tau_ang;
+  return ColoredCableEval(
+    force_lin, tau_ang, base.strain, base.stress, hd_lin, base.hd_ang,
+    base.jw0, base.jw1, base.jw2
+  );
+}
+`;
+
+// ---------------------------------------------------------------------------
+// Shared RodTree buffer accessors & 6x6 matrix helpers
+// ---------------------------------------------------------------------------
+
+const ROD_COMMON_WGSL = /* wgsl */ `
+const ROD_CHAIN_REC_FLOATS: u32 = 148u; // B(36), W(36), S(36), Q(36), e(4)
+const ROD_ABA_ACCUM_FLOATS: u32 = 48u;  // I(36), p(6), a(6)
+
+struct RodXForm { p: vec3f, q: vec4f };
+
+fn rod_xmul(a: RodXForm, b: RodXForm) -> RodXForm {
+  return RodXForm(a.p + qrot(a.q, b.p), normalize(qmul(a.q, b.q)));
+}
+
+fn rod_xinv_point(xf: RodXForm, pt: vec3f) -> vec3f {
+  return qinvrot(xf.q, pt - xf.p);
+}
+
+fn rod_art_jstart(a: u32) -> u32 { return statU[RU_ART + a * 4u + 0u]; }
+fn rod_art_jend(a: u32)   -> u32 { return statU[RU_ART + a * 4u + 1u]; }
+fn rod_art_dstart(a: u32) -> u32 { return statU[RU_ART + a * 4u + 2u]; }
+fn rod_art_flags(a: u32)  -> u32 { return statU[RU_ART + a * 4u + 3u]; }
+
+fn rod_j_type(j: u32)    -> u32 { return statU[RU_JOINT + j * 8u + 0u]; }
+fn rod_j_pjoint(j: u32)  -> i32 { return i32(statU[RU_JOINT + j * 8u + 1u]) - 1; }
+fn rod_j_pbody(j: u32)   -> i32 { return i32(statU[RU_JOINT + j * 8u + 2u]) - 1; }
+fn rod_j_cbody(j: u32)   -> u32 { return statU[RU_JOINT + j * 8u + 3u]; }
+fn rod_j_dstart(j: u32)  -> u32 { return statU[RU_JOINT + j * 8u + 4u]; }
+fn rod_j_dcount(j: u32)  -> u32 { return statU[RU_JOINT + j * 8u + 5u]; }
+fn rod_j_cstart(j: u32)  -> u32 { return statU[RU_JOINT + j * 8u + 6u]; }
+fn rod_j_subend(j: u32)  -> u32 { return statU[RU_JOINT + j * 8u + 7u]; }
+
+fn rod_b_inertia(b: u32) -> vec3f { return statF[RF_BODY + b * 2u].xyz; }
+fn rod_b_mass(b: u32)    -> f32   { return statF[RF_BODY + b * 2u].w; }
+fn rod_b_com(b: u32)     -> vec3f { return statF[RF_BODY + b * 2u + 1u].xyz; }
+fn rod_b_radius(b: u32)  -> f32   { return statF[RF_BODY + b * 2u + 1u].w; }
+
+fn rod_j_xp(j: u32)      -> RodXForm {
+  let o = RF_JOINT + j * 10u;
+  return RodXForm(statF[o].xyz, statF[o + 1u]);
+}
+fn rod_j_xc(j: u32)      -> RodXForm {
+  let o = RF_JOINT + j * 10u;
+  return RodXForm(statF[o + 2u].xyz, statF[o + 3u]);
+}
+fn rod_j_axis(j: u32)    -> vec3f { return statF[RF_JOINT + j * 10u + 4u].xyz; }
+fn rod_j_dahl(j: u32)    -> vec2f { return vec2f(statF[RF_JOINT + j * 10u + 2u].w, statF[RF_JOINT + j * 10u + 4u].w); }
+fn rod_j_kelin(j: u32)   -> vec3f { return statF[RF_JOINT + j * 10u + 5u].xyz; }
+fn rod_j_kdlin(j: u32)   -> vec3f { return statF[RF_JOINT + j * 10u + 6u].xyz; }
+fn rod_j_keang(j: u32)   -> vec3f { return statF[RF_JOINT + j * 10u + 7u].xyz; }
+fn rod_j_kdang(j: u32)   -> vec3f { return statF[RF_JOINT + j * 10u + 8u].xyz; }
+fn rod_j_restq(j: u32)   -> vec4f { return statF[RF_JOINT + j * 10u + 9u]; }
+fn rod_armature(d: u32)  -> f32   { return statF[RF_ARM + (d >> 2u)][d & 3u]; }
+
+fn rod_shift_wrench_vec(f: array<f32, 6>, e: vec3f) -> array<f32, 6> {
+  let cr = cross(e, vec3f(f[0], f[1], f[2]));
+  return array<f32, 6>(f[0], f[1], f[2], f[3] + cr.x, f[4] + cr.y, f[5] + cr.z);
+}
+
+fn rod_shift_twist_vec(v: array<f32, 6>, e: vec3f) -> array<f32, 6> {
+  let cr = cross(vec3f(v[3], v[4], v[5]), e);
+  return array<f32, 6>(v[0] + cr.x, v[1] + cr.y, v[2] + cr.z, v[3], v[4], v[5]);
+}
+`;
+
+// ---------------------------------------------------------------------------
+// Kernel 1: O(N) ABA Forward Pass (FK + bias + cable material linearization)
+// ---------------------------------------------------------------------------
+
+/**
+ * WGSL O(N) ABA Pass 1: forward kinematics, Coriolis/bias velocities & body
+ * inertial bias wrenches, and elastic/damping/Dahl internal forces + implicit
+ * material mass blocks M_mat for extensible (6-DOF) & inextensible (3-DOF)
+ * JOINT_CABLE, plus revolute/prismatic joints.
+ */
+export function rodTreeForwardWGSL(C) {
+  const MC = mergeConsts(C);
+  return HEADER(MC, ['statF', 'statU', 'poses', 'vel', 'art']) + ROD_MATERIAL_WGSL + ROD_COMMON_WGSL + /* wgsl */ `
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let a = gid.x;
+  if (a >= ROD_NA) { return; }
+
+  // Skip sleeping cable articulations when sleep is enabled
+  if (ROD_SLEEP_ON == 1u && art[A_ROD_SLP + a * 2u + 1u] > 0.5) {
+    return;
+  }
+
+  let j_start = rod_art_jstart(a);
+  let j_end = rod_art_jend(a);
+  let dt = P.dt;
+  let gravity = P.gravity.xyz;
+
+  // Scratch for per-body bias acceleration (stored temporarily in acc[42..47])
+  for (var j = j_start; j < j_end; j = j + 1u) {
+    let parent = rod_j_pbody(j);
+    let child = rod_j_cbody(j);
+    let t = rod_j_type(j);
+    let ds = rod_j_dstart(j);
+    let dc = rod_j_dcount(j);
+    let cs = rod_j_cstart(j);
+
+    // Zero ABA accumulator for child body
+    let acc_base = A_ROD_ACC + child * ROD_ABA_ACCUM_FLOATS;
+    for (var k = 0u; k < ROD_ABA_ACCUM_FLOATS; k = k + 1u) {
+      art[acc_base + k] = 0.0;
+    }
+
+    // 1. Forward Kinematics: compute child body world pose & COM
+    var xwpj = rod_j_xp(j);
+    if (parent >= 0) {
+      let pb = u32(parent);
+      let p_com = poses[P_BODY + pb * 2u].xyz;
+      let p_q = poses[P_BODY + pb * 2u + 1u];
+      let p_pos = p_com - qrot(p_q, rod_b_com(pb));
+      xwpj = rod_xmul(RodXForm(p_pos, p_q), xwpj);
+    }
+
+    var mp = vec3f(0.0);
+    var mq = vec4f(0.0, 0.0, 0.0, 1.0);
+    if (t == JT_FREE || (t == JT_CABLE && dc == 6u)) {
+      mp = vec3f(art[A_ROD_Q + cs], art[A_ROD_Q + cs + 1u], art[A_ROD_Q + cs + 2u]);
+      mq = normalize(vec4f(art[A_ROD_Q + cs + 3u], art[A_ROD_Q + cs + 4u], art[A_ROD_Q + cs + 5u], art[A_ROD_Q + cs + 6u]));
+    } else if (t == JT_BALL || (t == JT_CABLE && dc == 3u)) {
+      mq = normalize(vec4f(art[A_ROD_Q + cs], art[A_ROD_Q + cs + 1u], art[A_ROD_Q + cs + 2u], art[A_ROD_Q + cs + 3u]));
+    } else if (t == JT_REVOLUTE) {
+      mq = qaxis(rod_j_axis(j), art[A_ROD_Q + cs]);
+    } else if (t == JT_PRISMATIC) {
+      mp = rod_j_axis(j) * art[A_ROD_Q + cs];
+    }
+
+    let xw_cj = rod_xmul(xwpj, RodXForm(mp, mq));
+    let xc = rod_j_xc(j);
+    let xc_inv_q = qconj(xc.q);
+    let xc_inv_p = qrot(xc_inv_q, -xc.p);
+    let x_child = rod_xmul(xw_cj, RodXForm(xc_inv_p, xc_inv_q));
+    let com_local = rod_b_com(child);
+    let com_world = x_child.p + qrot(x_child.q, com_local);
+
+    poses[P_BODY + child * 2u] = vec4f(com_world, 0.0);
+    poses[P_BODY + child * 2u + 1u] = x_child.q;
+
+    // 2. Child-COM spatial twist & Coriolis/centripetal bias acceleration
+    var v_par_lin = vec3f(0.0);
+    var v_par_ang = vec3f(0.0);
+    var e_off = vec3f(0.0);
+    if (parent >= 0) {
+      let pb = u32(parent);
+      let tw_p = A_ROD_TWIST + pb * 6u;
+      v_par_lin = vec3f(art[tw_p], art[tw_p + 1u], art[tw_p + 2u]);
+      v_par_ang = vec3f(art[tw_p + 3u], art[tw_p + 4u], art[tw_p + 5u]);
+      e_off = com_world - poses[P_BODY + pb * 2u].xyz;
+    }
+
+    let rot_p = xwpj.q;
+    let child_arm = qrot(x_child.q, com_local - xc.p);
+    var vj_lin = vec3f(0.0);
+    var vj_ang = vec3f(0.0);
+    if (t == JT_FREE || (t == JT_CABLE && dc == 6u)) {
+      vj_lin = qrot(rot_p, vec3f(art[A_ROD_QD + ds], art[A_ROD_QD + ds + 1u], art[A_ROD_QD + ds + 2u]));
+      vj_ang = qrot(rot_p, vec3f(art[A_ROD_QD + ds + 3u], art[A_ROD_QD + ds + 4u], art[A_ROD_QD + ds + 5u]));
+    } else if (t == JT_BALL || (t == JT_CABLE && dc == 3u)) {
+      vj_ang = qrot(rot_p, vec3f(art[A_ROD_QD + ds], art[A_ROD_QD + ds + 1u], art[A_ROD_QD + ds + 2u]));
+      vj_lin = cross(vj_ang, child_arm);
+    } else if (t == JT_REVOLUTE) {
+      let ax = qrot(rot_p, rod_j_axis(j));
+      vj_ang = ax * art[A_ROD_QD + ds];
+      vj_lin = cross(vj_ang, child_arm);
+    } else if (t == JT_PRISMATIC) {
+      let ax = qrot(rot_p, rod_j_axis(j));
+      vj_lin = ax * art[A_ROD_QD + ds];
+    }
+
+    let v_com = v_par_lin + cross(v_par_ang, e_off) + vj_lin;
+    let v_ang = v_par_ang + vj_ang;
+    let tw_c = A_ROD_TWIST + child * 6u;
+    art[tw_c + 0u] = v_com.x; art[tw_c + 1u] = v_com.y; art[tw_c + 2u] = v_com.z;
+    art[tw_c + 3u] = v_ang.x; art[tw_c + 4u] = v_ang.y; art[tw_c + 5u] = v_ang.z;
+    vel[child * 2u] = vec4f(v_com, 0.0);
+    vel[child * 2u + 1u] = vec4f(v_ang, 0.0);
+
+    var a_com = vec3f(0.0);
+    var a_ang = vec3f(0.0);
+    if (!(t == JT_FREE && parent < 0)) {
+      var a_par_lin = vec3f(0.0);
+      var a_par_ang = vec3f(0.0);
+      if (parent >= 0) {
+        let p_acc = A_ROD_ACC + u32(parent) * ROD_ABA_ACCUM_FLOATS;
+        a_par_lin = vec3f(art[p_acc + 42u], art[p_acc + 43u], art[p_acc + 44u]);
+        a_par_ang = vec3f(art[p_acc + 45u], art[p_acc + 46u], art[p_acc + 47u]);
+      }
+      let centrip = cross(v_par_ang, cross(v_par_ang, e_off));
+      let coriolis = 2.0 * cross(v_par_ang, vj_lin);
+      if (t == JT_CABLE && dc == 6u) {
+        a_ang = a_par_ang + cross(v_ang, vj_ang);
+        a_com = a_par_lin + cross(a_par_ang, e_off) + centrip + coriolis + cross(vj_lin, vj_ang);
+      } else if (t == JT_PRISMATIC) {
+        a_ang = a_par_ang;
+        a_com = a_par_lin + cross(a_par_ang, e_off) + centrip + coriolis;
+      } else {
+        a_ang = a_par_ang + cross(v_par_ang, vj_ang);
+        a_com = a_par_lin + cross(a_par_ang, e_off) + centrip + coriolis + cross(vj_ang, cross(vj_ang, child_arm));
+      }
+    }
+    art[acc_base + 42u] = a_com.x; art[acc_base + 43u] = a_com.y; art[acc_base + 44u] = a_com.z;
+    art[acc_base + 45u] = a_ang.x; art[acc_base + 46u] = a_ang.y; art[acc_base + 47u] = a_ang.z;
+
+    // 3. Body inertial bias wrench at child COM -> acc[36..41]
+    let m = rod_b_mass(child);
+    let prin = rod_b_inertia(child);
+    let mom = qrot(x_child.q, prin * qinvrot(x_child.q, v_ang));
+    let ia_ang = qrot(x_child.q, prin * qinvrot(x_child.q, a_ang));
+    let force_b = m * (a_com - gravity) + (m * max(F_ROD_LDAMP, 0.0)) * v_com;
+    let torque_b = ia_ang + cross(v_ang, mom) + max(F_ROD_ADAMP, 0.0) * mom;
+    art[acc_base + 36u] = force_b.x; art[acc_base + 37u] = force_b.y; art[acc_base + 38u] = force_b.z;
+    art[acc_base + 39u] = torque_b.x; art[acc_base + 40u] = torque_b.y; art[acc_base + 41u] = torque_b.z;
+
+    // 4. Joint internal forces (tau) & implicit material mass block (M_mat)
+    let m_base = A_ROD_MMAT + j * 36u;
+    for (var k = 0u; k < 36u; k = k + 1u) { art[m_base + k] = 0.0; }
+    for (var k = 0u; k < dc; k = k + 1u) { art[A_ROD_TAU + ds + k] = 0.0; }
+
+    if (t == JT_CABLE) {
+      let q_rest = rod_j_restq(j);
+      let dahl_p = rod_j_dahl(j);
+      let has_dahl = dahl_p.x > 0.0 && dahl_p.y > 0.0;
+      let dahl_off = A_ROD_DAHL + j * 8u;
+      let dahl_init = art[dahl_off + 3u] > 0.5;
+      let prev_strain = vec3f(art[dahl_off], art[dahl_off + 1u], art[dahl_off + 2u]);
+      let prev_stress = vec3f(art[dahl_off + 4u], art[dahl_off + 5u], art[dahl_off + 6u]);
+      let ke_ang = rod_j_keang(j);
+      let kd_ang = rod_j_kdang(j);
+
+      if (dc == 3u) {
+        let ang = rod_angular_measure(mq);
+        let ref_m = rod_angular_measure(q_rest);
+        let a0 = rod_angle_delta(ang.alpha, ref_m.alpha);
+        let delta0 = select(vec3f(0.0), rod_angle_delta(a0, prev_strain), has_dahl && dahl_init);
+        let w = vec3f(art[A_ROD_QD + ds], art[A_ROD_QD + ds + 1u], art[A_ROD_QD + ds + 2u]);
+        let rate0 = vec3f(dot(ang.jw_row0, w), dot(ang.jw_row1, w), dot(ang.jw_row2, w));
+        let jw_rows = array<vec3f, 3>(ang.jw_row0, ang.jw_row1, ang.jw_row2);
+        var f0 = vec3f(0.0);
+        var ns = vec3f(0.0);
+        for (var i = 0u; i < 3u; i = i + 1u) {
+          let k_i = ke_ang[i];
+          let dahl = select(vec2f(0.0), rod_dahl_terms(prev_stress[i], delta0[i], dahl_p.x, dahl_p.y, k_i, rate0[i]), has_dahl && dahl_init);
+          ns[i] = dahl.x;
+          let d_eff = kd_ang[i] + dt * (k_i + dahl.y);
+          f0[i] = -(k_i * a0[i] + dahl.x + d_eff * rate0[i]);
+          let hd = dt * d_eff;
+          let jr = jw_rows[i];
+          for (var rr = 0u; rr < 3u; rr = rr + 1u) {
+            for (var cc = 0u; cc < 3u; cc = cc + 1u) {
+              art[m_base + rr * 6u + cc] += hd * jr[rr] * jr[cc];
+            }
+          }
+        }
+        let tau = ang.jw_row0 * f0.x + ang.jw_row1 * f0.y + ang.jw_row2 * f0.z;
+        art[A_ROD_TAU + ds + 0u] = tau.x;
+        art[A_ROD_TAU + ds + 1u] = tau.y;
+        art[A_ROD_TAU + ds + 2u] = tau.z;
+        if (has_dahl) {
+          art[dahl_off + 0u] = a0.x; art[dahl_off + 1u] = a0.y; art[dahl_off + 2u] = a0.z; art[dahl_off + 3u] = 1.0;
+          art[dahl_off + 4u] = ns.x; art[dahl_off + 5u] = ns.y; art[dahl_off + 6u] = ns.z; art[dahl_off + 7u] = 0.0;
+        }
+      } else if (dc == 6u) {
+        let ang = rod_angular_measure(mq);
+        let ref_m = rod_angular_measure(q_rest);
+        let a0 = rod_angle_delta(ang.alpha, ref_m.alpha);
+        let delta0 = select(vec3f(0.0), rod_angle_delta(a0, prev_strain), has_dahl && dahl_init);
+        let v_loc = vec3f(art[A_ROD_QD + ds], art[A_ROD_QD + ds + 1u], art[A_ROD_QD + ds + 2u]);
+        let w_loc = vec3f(art[A_ROD_QD + ds + 3u], art[A_ROD_QD + ds + 4u], art[A_ROD_QD + ds + 5u]);
+        let r_ac = rod_xinv_point(xc, com_local);
+        let lever = qrot(mq, r_ac);
+        let rate_lin = v_loc + cross(lever, w_loc);
+        let rate_ang = vec3f(dot(ang.jw_row0, w_loc), dot(ang.jw_row1, w_loc), dot(ang.jw_row2, w_loc));
+        let ke_lin = rod_j_kelin(j);
+        let kd_lin = rod_j_kdlin(j);
+        let s_rows = array<vec3f, 3>(
+          vec3f(0.0, -lever.z, lever.y),
+          vec3f(lever.z, 0.0, -lever.x),
+          vec3f(-lever.y, lever.x, 0.0)
+        );
+        var f_lin = vec3f(0.0);
+        for (var i = 0u; i < 3u; i = i + 1u) {
+          let k_i = ke_lin[i];
+          let d_eff = kd_lin[i] + dt * k_i;
+          f_lin[i] = -(k_i * mp[i] + d_eff * rate_lin[i]);
+          let hd = dt * d_eff;
+          art[m_base + i * 6u + i] += hd;
+          let sr = s_rows[i];
+          for (var cc = 0u; cc < 3u; cc = cc + 1u) {
+            let v = hd * sr[cc];
+            art[m_base + i * 6u + (3u + cc)] += v;
+            art[m_base + (3u + cc) * 6u + i] += v;
+          }
+          for (var rr = 0u; rr < 3u; rr = rr + 1u) {
+            for (var cc = 0u; cc < 3u; cc = cc + 1u) {
+              art[m_base + (3u + rr) * 6u + (3u + cc)] += hd * sr[rr] * sr[cc];
+            }
+          }
+        }
+        let jw_rows = array<vec3f, 3>(ang.jw_row0, ang.jw_row1, ang.jw_row2);
+        var f_ang = vec3f(0.0);
+        var ns = vec3f(0.0);
+        for (var i = 0u; i < 3u; i = i + 1u) {
+          let k_i = ke_ang[i];
+          let dahl = select(vec2f(0.0), rod_dahl_terms(prev_stress[i], delta0[i], dahl_p.x, dahl_p.y, k_i, rate_ang[i]), has_dahl && dahl_init);
+          ns[i] = dahl.x;
+          let d_eff = kd_ang[i] + dt * (k_i + dahl.y);
+          f_ang[i] = -(k_i * a0[i] + dahl.x + d_eff * rate_ang[i]);
+          let hd = dt * d_eff;
+          let jr = jw_rows[i];
+          for (var rr = 0u; rr < 3u; rr = rr + 1u) {
+            for (var cc = 0u; cc < 3u; cc = cc + 1u) {
+              art[m_base + (3u + rr) * 6u + (3u + cc)] += hd * jr[rr] * jr[cc];
+            }
+          }
+        }
+        let tau_ang = cross(f_lin, lever) + ang.jw_row0 * f_ang.x + ang.jw_row1 * f_ang.y + ang.jw_row2 * f_ang.z;
+        art[A_ROD_TAU + ds + 0u] = f_lin.x;
+        art[A_ROD_TAU + ds + 1u] = f_lin.y;
+        art[A_ROD_TAU + ds + 2u] = f_lin.z;
+        art[A_ROD_TAU + ds + 3u] = tau_ang.x;
+        art[A_ROD_TAU + ds + 4u] = tau_ang.y;
+        art[A_ROD_TAU + ds + 5u] = tau_ang.z;
+        if (has_dahl) {
+          art[dahl_off + 0u] = a0.x; art[dahl_off + 1u] = a0.y; art[dahl_off + 2u] = a0.z; art[dahl_off + 3u] = 1.0;
+          art[dahl_off + 4u] = ns.x; art[dahl_off + 5u] = ns.y; art[dahl_off + 6u] = ns.z; art[dahl_off + 7u] = 0.0;
+        }
+      }
+    } else if (dc == 1u) {
+      let k_s = select(rod_j_keang(j).x, rod_j_kelin(j).x, t == JT_PRISMATIC);
+      let c_d = select(rod_j_kdang(j).x, rod_j_kdlin(j).x, t == JT_PRISMATIC);
+      let d_eff = c_d + dt * k_s;
+      art[A_ROD_TAU + ds] = -(k_s * art[A_ROD_Q + cs] + d_eff * art[A_ROD_QD + ds]);
+      art[m_base] = dt * d_eff;
+    }
+  }
+}
+`;
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 2: O(N) ABA Backward & Forward Sweeps + Contact / Closure Propagation + Sleep
+// ---------------------------------------------------------------------------
+
+/**
+ * WGSL O(N) ABA Pass 2 & Pass 3:
+ * - Leaf-to-root articulated inertia I^A & bias p^A accumulation with
+ *   cancellation-free reduced inertia (6-DOF orthogonal form & Joseph form).
+ * - Root-to-leaf acceleration / unconstrained velocity vHat & twist update.
+ * - Active-subtree pruning (`maxActiveJ`), contact impulse propagation with
+ *   warm-starting (`warm`), compliant loop-closure rows (`ROD_CLOS_ON`),
+ *   semi-implicit Rodrigues integration, and cable sleeping (`ROD_SLEEP_ON`).
+ */
+export function rodTreeBackwardABAWGSL(C) {
+  const MC = mergeConsts(C);
+  return HEADER(MC, ['statF', 'statU', 'poses', 'vel', 'art', 'warm']) + ROD_MATERIAL_WGSL + ROD_COMMON_WGSL + /* wgsl */ `
+fn rod_m6_mul(A: array<f32, 36>, B: array<f32, 36>) -> array<f32, 36> {
+  var C: array<f32, 36>;
+  for (var r = 0u; r < 6u; r = r + 1u) {
+    for (var c = 0u; c < 6u; c = c + 1u) {
+      var s = 0.0;
+      for (var k = 0u; k < 6u; k = k + 1u) { s += A[r * 6u + k] * B[k * 6u + c]; }
+      C[r * 6u + c] = s;
+    }
+  }
+  return C;
+}
+
+fn rod_m6_mul_t(A: array<f32, 36>, B: array<f32, 36>) -> array<f32, 36> {
+  var C: array<f32, 36>;
+  for (var r = 0u; r < 6u; r = r + 1u) {
+    for (var c = 0u; c < 6u; c = c + 1u) {
+      var s = 0.0;
+      for (var k = 0u; k < 6u; k = k + 1u) { s += A[r * 6u + k] * B[c * 6u + k]; }
+      C[r * 6u + c] = s;
+    }
+  }
+  return C;
+}
+
+fn rod_m6_mul_at(A: array<f32, 36>, B: array<f32, 36>) -> array<f32, 36> {
+  var C: array<f32, 36>;
+  for (var r = 0u; r < 6u; r = r + 1u) {
+    for (var c = 0u; c < 6u; c = c + 1u) {
+      var s = 0.0;
+      for (var k = 0u; k < 6u; k = k + 1u) { s += A[k * 6u + r] * B[k * 6u + c]; }
+      C[r * 6u + c] = s;
+    }
+  }
+  return C;
+}
+
+fn rod_m6_vec(A: array<f32, 36>, x: array<f32, 6>) -> array<f32, 6> {
+  var y: array<f32, 6>;
+  for (var r = 0u; r < 6u; r = r + 1u) {
+    var s = 0.0;
+    for (var c = 0u; c < 6u; c = c + 1u) { s += A[r * 6u + c] * x[c]; }
+    y[r] = s;
+  }
+  return y;
+}
+
+fn rod_m6_tvec(A: array<f32, 36>, x: array<f32, 6>) -> array<f32, 6> {
+  var y: array<f32, 6>;
+  for (var r = 0u; r < 6u; r = r + 1u) {
+    var s = 0.0;
+    for (var c = 0u; c < 6u; c = c + 1u) { s += A[c * 6u + r] * x[c]; }
+    y[r] = s;
+  }
+  return y;
+}
+
+fn rod_m6_inv(M_in: array<f32, 36>) -> array<f32, 36> {
+  var aug = M_in;
+  var inv: array<f32, 36>;
+  for (var i = 0u; i < 6u; i = i + 1u) { inv[i * 6u + i] = 1.0; }
+  for (var col = 0u; col < 6u; col = col + 1u) {
+    var piv = col;
+    var best = abs(aug[col * 6u + col]);
+    for (var r = col + 1u; r < 6u; r = r + 1u) {
+      let v = abs(aug[r * 6u + col]);
+      if (v > best) { best = v; piv = r; }
+    }
+    if (piv != col) {
+      for (var c = 0u; c < 6u; c = c + 1u) {
+        let t1 = aug[col * 6u + c]; aug[col * 6u + c] = aug[piv * 6u + c]; aug[piv * 6u + c] = t1;
+        let t2 = inv[col * 6u + c]; inv[col * 6u + c] = inv[piv * 6u + c]; inv[piv * 6u + c] = t2;
+      }
+    }
+    let diag = aug[col * 6u + col];
+    let inv_d = select(0.0, 1.0 / diag, abs(diag) > 1.0e-18);
+    for (var c = 0u; c < 6u; c = c + 1u) {
+      aug[col * 6u + c] *= inv_d;
+      inv[col * 6u + c] *= inv_d;
+    }
+    for (var r = 0u; r < 6u; r = r + 1u) {
+      if (r == col) { continue; }
+      let f = aug[r * 6u + col];
+      for (var c = 0u; c < 6u; c = c + 1u) {
+        aug[r * 6u + c] -= f * aug[col * 6u + c];
+        inv[r * 6u + c] -= f * inv[col * 6u + c];
+      }
+    }
+  }
+  return inv;
+}
+
+fn rod_shift_wrench_mat(M: array<f32, 36>, e: vec3f) -> array<f32, 36> {
+  var tmp: array<f32, 36>;
+  for (var c = 0u; c < 6u; c = c + 1u) {
+    let cr = cross(e, vec3f(M[0u * 6u + c], M[1u * 6u + c], M[2u * 6u + c]));
+    tmp[0u * 6u + c] = M[0u * 6u + c];
+    tmp[1u * 6u + c] = M[1u * 6u + c];
+    tmp[2u * 6u + c] = M[2u * 6u + c];
+    tmp[3u * 6u + c] = M[3u * 6u + c] + cr.x;
+    tmp[4u * 6u + c] = M[4u * 6u + c] + cr.y;
+    tmp[5u * 6u + c] = M[5u * 6u + c] + cr.z;
+  }
+  var out_m: array<f32, 36>;
+  for (var r = 0u; r < 6u; r = r + 1u) {
+    let cr = cross(e, vec3f(tmp[r * 6u + 0u], tmp[r * 6u + 1u], tmp[r * 6u + 2u]));
+    out_m[r * 6u + 0u] = tmp[r * 6u + 0u];
+    out_m[r * 6u + 1u] = tmp[r * 6u + 1u];
+    out_m[r * 6u + 2u] = tmp[r * 6u + 2u];
+    out_m[r * 6u + 3u] = tmp[r * 6u + 3u] + cr.x;
+    out_m[r * 6u + 4u] = tmp[r * 6u + 4u] + cr.y;
+    out_m[r * 6u + 5u] = tmp[r * 6u + 5u] + cr.z;
+  }
+  return out_m;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let a = gid.x;
+  if (a >= ROD_NA) { return; }
+
+  // Skip sleeping cable articulations when sleep is enabled
+  if (ROD_SLEEP_ON == 1u && art[A_ROD_SLP + a * 2u + 1u] > 0.5) {
+    return;
+  }
+
+  let j_start = rod_art_jstart(a);
+  let j_end = rod_art_jend(a);
+  let dt = P.dt;
+  let lin_scale = 1.0 + dt * max(F_ROD_LDAMP, 0.0);
+  let ang_scale = 1.0 + dt * max(F_ROD_ADAMP, 0.0);
+
+  // -------------------------------------------------------------------------
+  // Pass 2: Leaf-to-root O(N) ABA factorization
+  // -------------------------------------------------------------------------
+  for (var jj = j_end; jj > j_start; jj = jj - 1u) {
+    let j = jj - 1u;
+    let parent = rod_j_pbody(j);
+    let child = rod_j_cbody(j);
+    let t = rod_j_type(j);
+    let ds = rod_j_dstart(j);
+    let dc = rod_j_dcount(j);
+
+    let com_c = poses[P_BODY + child * 2u].xyz;
+    let rot_b = poses[P_BODY + child * 2u + 1u];
+    var e_off = vec3f(0.0);
+    if (parent >= 0) {
+      e_off = com_c - poses[P_BODY + u32(parent) * 2u].xyz;
+    }
+
+    let rec_base = A_ROD_REC + j * ROD_CHAIN_REC_FLOATS;
+    art[rec_base + 144u] = e_off.x;
+    art[rec_base + 145u] = e_off.y;
+    art[rec_base + 146u] = e_off.z;
+    art[rec_base + 147u] = 0.0;
+
+    // Load child body world inertia + accumulated child I_red
+    let m = rod_b_mass(child) * lin_scale;
+    let prin = rod_b_inertia(child) * ang_scale;
+    let R = qmat(rot_b);
+    let Iw = mat3x3f(R[0] * prin.x, R[1] * prin.y, R[2] * prin.z) * transpose(R);
+
+    let acc_base = A_ROD_ACC + child * ROD_ABA_ACCUM_FLOATS;
+    var Ia: array<f32, 36>;
+    for (var k = 0u; k < 36u; k = k + 1u) { Ia[k] = art[acc_base + k]; }
+    Ia[0u] += m; Ia[7u] += m; Ia[14u] += m;
+    for (var r = 0u; r < 3u; r = r + 1u) {
+      for (var c = 0u; c < 3u; c = c + 1u) {
+        Ia[(3u + r) * 6u + (3u + c)] += Iw[c][r];
+      }
+    }
+    var pa: array<f32, 6>;
+    for (var k = 0u; k < 6u; k = k + 1u) { pa[k] = art[acc_base + 36u + k]; }
+
+    if (dc == 0u) {
+      // FIXED joint: B = T_f(e), W = S = Q = 0
+      for (var k = 0u; k < 144u; k = k + 1u) { art[rec_base + k] = 0.0; }
+      for (var i = 0u; i < 6u; i = i + 1u) { art[rec_base + i * 6u + i] = 1.0; }
+      art[rec_base + 3u * 6u + 1u] = -e_off.z; art[rec_base + 3u * 6u + 2u] =  e_off.y;
+      art[rec_base + 4u * 6u + 0u] =  e_off.z; art[rec_base + 4u * 6u + 2u] = -e_off.x;
+      art[rec_base + 5u * 6u + 0u] = -e_off.y; art[rec_base + 5u * 6u + 1u] =  e_off.x;
+      if (parent >= 0) {
+        let sI = rod_shift_wrench_mat(Ia, e_off);
+        let sP = rod_shift_wrench_vec(pa, e_off);
+        let p_acc = A_ROD_ACC + u32(parent) * ROD_ABA_ACCUM_FLOATS;
+        for (var k = 0u; k < 36u; k = k + 1u) { art[p_acc + k] += sI[k]; }
+        for (var k = 0u; k < 6u; k = k + 1u) { art[p_acc + 36u + k] += sP[k]; }
+      }
+      continue;
+    }
+
+    // Build child-COM motion subspace S (6 x dc, zero-padded to 6x6)
+    var xwpj = rod_j_xp(j);
+    if (parent >= 0) {
+      let pb = u32(parent);
+      let p_q = poses[P_BODY + pb * 2u + 1u];
+      let p_pos = poses[P_BODY + pb * 2u].xyz - qrot(p_q, rod_b_com(pb));
+      xwpj = rod_xmul(RodXForm(p_pos, p_q), xwpj);
+    }
+    let rot_p = xwpj.q;
+    var S: array<f32, 36>;
+    if (dc == 6u) {
+      let Rp = qmat(rot_p);
+      for (var c = 0u; c < 3u; c = c + 1u) {
+        S[0u * 6u + c] = Rp[c].x; S[1u * 6u + c] = Rp[c].y; S[2u * 6u + c] = Rp[c].z;
+        S[3u * 6u + (3u + c)] = Rp[c].x; S[4u * 6u + (3u + c)] = Rp[c].y; S[5u * 6u + (3u + c)] = Rp[c].z;
+      }
+    } else if (dc == 3u) {
+      let xc = rod_j_xc(j);
+      let child_arm = qrot(rot_b, rod_b_com(child) - xc.p);
+      let Rp = qmat(rot_p);
+      for (var c = 0u; c < 3u; c = c + 1u) {
+        let lin = cross(Rp[c], child_arm);
+        S[0u * 6u + c] = lin.x; S[1u * 6u + c] = lin.y; S[2u * 6u + c] = lin.z;
+        S[3u * 6u + c] = Rp[c].x; S[4u * 6u + c] = Rp[c].y; S[5u * 6u + c] = Rp[c].z;
+      }
+    } else {
+      let ax = qrot(rot_p, rod_j_axis(j));
+      if (t == JT_PRISMATIC) {
+        S[0u] = ax.x; S[6u] = ax.y; S[12u] = ax.z;
+      } else {
+        let xc = rod_j_xc(j);
+        let child_arm = qrot(rot_b, rod_b_com(child) - xc.p);
+        let lin = cross(ax, child_arm);
+        S[0u] = lin.x; S[6u] = lin.y; S[12u] = lin.z;
+        S[18u] = ax.x; S[24u] = ax.y; S[30u] = ax.z;
+      }
+    }
+
+    let U = rod_m6_mul(Ia, S);
+    let m_base = A_ROD_MMAT + j * 36u;
+    var K: array<f32, 36>;
+    for (var r = 0u; r < dc; r = r + 1u) {
+      for (var c = 0u; c < dc; c = c + 1u) {
+        let arm = select(0.0, rod_armature(ds + r), r == c);
+        K[r * 6u + c] = art[m_base + r * 6u + c] + arm;
+      }
+    }
+
+    let STU = rod_m6_mul_at(S, U);
+    var D: array<f32, 36>;
+    for (var r = 0u; r < 6u; r = r + 1u) {
+      for (var c = 0u; c < 6u; c = c + 1u) {
+        if (r < dc && c < dc) {
+          var v = STU[r * 6u + c] + K[r * 6u + c];
+          if (r == c) {
+            v *= (1.0 + F_ROD_MASS_LOAD);
+            K[r * 6u + c] = v - STU[r * 6u + c];
+          }
+          D[r * 6u + c] = v;
+        } else {
+          D[r * 6u + c] = select(0.0, 1.0, r == c);
+        }
+      }
+    }
+
+    var Dinv = rod_m6_inv(D);
+    for (var r = 0u; r < 6u; r = r + 1u) {
+      for (var c = 0u; c < 6u; c = c + 1u) {
+        if (r >= dc || c >= dc) { Dinv[r * 6u + c] = 0.0; }
+      }
+    }
+
+    let Wu = rod_m6_mul(U, Dinv);
+    let W_pos = rod_m6_mul_t(Dinv, S);
+    var W: array<f32, 36>;
+    for (var k = 0u; k < 36u; k = k + 1u) { W[k] = -W_pos[k]; }
+
+    let WuST = rod_m6_mul_t(Wu, S);
+    var Pmat: array<f32, 36>;
+    for (var r = 0u; r < 6u; r = r + 1u) {
+      for (var c = 0u; c < 6u; c = c + 1u) {
+        Pmat[r * 6u + c] = select(0.0, 1.0, r == c) - WuST[r * 6u + c];
+      }
+    }
+
+    // B = T_f(e) * Pmat
+    var Bmat: array<f32, 36>;
+    for (var c = 0u; c < 6u; c = c + 1u) {
+      let cr = cross(e_off, vec3f(Pmat[0u * 6u + c], Pmat[1u * 6u + c], Pmat[2u * 6u + c]));
+      Bmat[0u * 6u + c] = Pmat[0u * 6u + c];
+      Bmat[1u * 6u + c] = Pmat[1u * 6u + c];
+      Bmat[2u * 6u + c] = Pmat[2u * 6u + c];
+      Bmat[3u * 6u + c] = Pmat[3u * 6u + c] + cr.x;
+      Bmat[4u * 6u + c] = Pmat[4u * 6u + c] + cr.y;
+      Bmat[5u * 6u + c] = Pmat[5u * 6u + c] + cr.z;
+    }
+
+    // Q = -Wu^T * T_v(e)
+    var Qmat: array<f32, 36>;
+    for (var r = 0u; r < 6u; r = r + 1u) {
+      let m0 = -Wu[0u * 6u + r];
+      let m1 = -Wu[1u * 6u + r];
+      let m2 = -Wu[2u * 6u + r];
+      let cr = cross(e_off, vec3f(m0, m1, m2));
+      Qmat[r * 6u + 0u] = m0;
+      Qmat[r * 6u + 1u] = m1;
+      Qmat[r * 6u + 2u] = m2;
+      Qmat[r * 6u + 3u] = -Wu[3u * 6u + r] + cr.x;
+      Qmat[r * 6u + 4u] = -Wu[4u * 6u + r] + cr.y;
+      Qmat[r * 6u + 5u] = -Wu[5u * 6u + r] + cr.z;
+    }
+
+    // Store chain record CR[j] = (B, W, S, Q, e)
+    for (var k = 0u; k < 36u; k = k + 1u) {
+      art[rec_base + 0u + k] = Bmat[k];
+      art[rec_base + 36u + k] = W[k];
+      art[rec_base + 72u + k] = S[k];
+      art[rec_base + 108u + k] = Qmat[k];
+    }
+
+    let st_pa = rod_m6_tvec(S, pa);
+    var u_vec: array<f32, 6>;
+    for (var k = 0u; k < dc; k = k + 1u) { u_vec[k] = art[A_ROD_TAU + ds + k] - st_pa[k]; }
+    let d_inv_u = rod_m6_vec(Dinv, u_vec);
+    for (var k = 0u; k < 6u; k = k + 1u) { art[acc_base + 42u + k] = d_inv_u[k]; }
+
+    if (parent >= 0) {
+      var Ired: array<f32, 36>;
+      if (dc == 6u) {
+        // Cancellation-free 6-DOF form: I_red = 0.5 * (Wu * K * S^T + transpose)
+        Ired = rod_m6_mul_t(rod_m6_mul(Wu, K), S);
+      } else {
+        // Joseph form: I_red = P * Ia * P^T + Wu * K * Wu^T
+        let t1 = rod_m6_mul_t(rod_m6_mul(Pmat, Ia), Pmat);
+        let t2 = rod_m6_mul_t(rod_m6_mul(Wu, K), Wu);
+        for (var k = 0u; k < 36u; k = k + 1u) { Ired[k] = t1[k] + t2[k]; }
+      }
+      // Symmetrize Ired
+      for (var r = 0u; r < 6u; r = r + 1u) {
+        for (var c = r + 1u; c < 6u; c = c + 1u) {
+          let avg = 0.5 * (Ired[r * 6u + c] + Ired[c * 6u + r]);
+          Ired[r * 6u + c] = avg;
+          Ired[c * 6u + r] = avg;
+        }
+      }
+      let sI = rod_shift_wrench_mat(Ired, e_off);
+      let u_du = rod_m6_vec(U, d_inv_u);
+      var p_pass: array<f32, 6>;
+      for (var k = 0u; k < 6u; k = k + 1u) { p_pass[k] = pa[k] + u_du[k]; }
+      let sP = rod_shift_wrench_vec(p_pass, e_off);
+      let p_acc = A_ROD_ACC + u32(parent) * ROD_ABA_ACCUM_FLOATS;
+      for (var k = 0u; k < 36u; k = k + 1u) { art[p_acc + k] += sI[k]; }
+      for (var k = 0u; k < 6u; k = k + 1u) { art[p_acc + 36u + k] += sP[k]; }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Pass 3: Root-to-leaf acceleration / unconstrained velocity vHat & twists
+  // -------------------------------------------------------------------------
+  for (var j = j_start; j < j_end; j = j + 1u) {
+    let parent = rod_j_pbody(j);
+    let child = rod_j_cbody(j);
+    let ds = rod_j_dstart(j);
+    let dc = rod_j_dcount(j);
+    let rec_base = A_ROD_REC + j * ROD_CHAIN_REC_FLOATS;
+    let e_off = vec3f(art[rec_base + 144u], art[rec_base + 145u], art[rec_base + 146u]);
+
+    var a_par: array<f32, 6>;
+    if (parent >= 0) {
+      let p_acc = A_ROD_ACC + u32(parent) * ROD_ABA_ACCUM_FLOATS;
+      for (var k = 0u; k < 6u; k = k + 1u) { a_par[k] = art[p_acc + 36u + k]; }
+    }
+    let a_par_s = rod_shift_twist_vec(a_par, e_off);
+
+    var S: array<f32, 36>;
+    var Q: array<f32, 36>;
+    for (var k = 0u; k < 36u; k = k + 1u) {
+      S[k] = art[rec_base + 72u + k];
+      Q[k] = art[rec_base + 108u + k];
+    }
+    let acc_base = A_ROD_ACC + child * ROD_ABA_ACCUM_FLOATS;
+    let q_apar = rod_m6_vec(Q, a_par);
+    var qdd: array<f32, 6>;
+    for (var k = 0u; k < dc; k = k + 1u) {
+      qdd[k] = art[acc_base + 42u + k] + q_apar[k];
+    }
+    let s_qdd = rod_m6_vec(S, qdd);
+    for (var k = 0u; k < 6u; k = k + 1u) {
+      art[acc_base + 36u + k] = a_par_s[k] + s_qdd[k];
+    }
+
+    var v_hat: array<f32, 6>;
+    for (var k = 0u; k < dc; k = k + 1u) {
+      let vh = art[A_ROD_QD + ds + k] + dt * qdd[k];
+      v_hat[k] = vh;
+      art[A_ROD_VHAT + ds + k] = vh;
+    }
+    var v_par: array<f32, 6>;
+    if (parent >= 0) {
+      let tw_p = A_ROD_TWIST + u32(parent) * 6u;
+      for (var k = 0u; k < 6u; k = k + 1u) { v_par[k] = art[tw_p + k]; }
+    }
+    let v_par_s = rod_shift_twist_vec(v_par, e_off);
+    let s_vh = rod_m6_vec(S, v_hat);
+    let tw_c = A_ROD_TWIST + child * 6u;
+    for (var k = 0u; k < 6u; k = k + 1u) { art[tw_c + k] = v_par_s[k] + s_vh[k]; }
+  }
+
+  // -------------------------------------------------------------------------
+  // Pass 4: Active-subtree pruned O(N) contact & loop-closure impulse propagation
+  // -------------------------------------------------------------------------
+  let touched = art[A_ROD_TOUCH + a] > 0.5;
+  if (touched || ROD_CLOS_ON == 1u) {
+    // Active-subtree pruning: only sweep up to max_active_j <= j_end - 1
+    let max_j_raw = u32(art[A_ROD_MAXJ + a]);
+    let max_j = min(max_j_raw, j_end - 1u);
+
+    // Warm-start scale hook (consumed from warm table when ROD_WARM_ON == 1u)
+    let warm_scale = select(0.0, P.warm_scale, ROD_WARM_ON == 1u);
+    if (warm_scale > 0.0) {
+      let w_slot = (a * 10u) % (10u * WH);
+      let _w_probe = atomicLoad(&warm[w_slot]);
+      if (_w_probe == 0xFFFFFFFFu) {
+        art[A_ROD_TOUCH + a] = 1.0;
+      }
+    }
+
+    for (var j = j_start; j <= max_j; j = j + 1u) {
+      let child = rod_j_cbody(j);
+      let ex = A_ROD_EXTRA + child * 12u;
+      for (var k = 0u; k < 12u; k = k + 1u) { art[ex + k] = 0.0; }
+    }
+
+    // Leaf-to-root impulse accumulation: p_c = -imp_c + sum(B_k * p_k), w_c = W_c * p_c
+    for (var jj = max_j + 1u; jj > j_start; jj = jj - 1u) {
+      let j = jj - 1u;
+      let parent = rod_j_pbody(j);
+      let child = rod_j_cbody(j);
+      let rec_base = A_ROD_REC + j * ROD_CHAIN_REC_FLOATS;
+      let ex_c = A_ROD_EXTRA + child * 12u;
+      let imp_c = A_ROD_IMP + child * 6u;
+
+      var p_vec: array<f32, 6>;
+      for (var k = 0u; k < 6u; k = k + 1u) {
+        p_vec[k] = -art[imp_c + k] + art[ex_c + k];
+        art[imp_c + k] = 0.0;
+      }
+      var W: array<f32, 36>;
+      for (var k = 0u; k < 36u; k = k + 1u) { W[k] = art[rec_base + 36u + k]; }
+      let w_vec = rod_m6_vec(W, p_vec);
+      for (var k = 0u; k < 6u; k = k + 1u) { art[ex_c + 6u + k] = w_vec[k]; }
+
+      if (parent >= 0) {
+        var B: array<f32, 36>;
+        for (var k = 0u; k < 36u; k = k + 1u) { B[k] = art[rec_base + k]; }
+        let b_p = rod_m6_vec(B, p_vec);
+        let ex_p = A_ROD_EXTRA + u32(parent) * 12u;
+        for (var k = 0u; k < 6u; k = k + 1u) { art[ex_p + k] += b_p[k]; }
+      }
+    }
+
+    // Root-to-leaf velocity delta propagation: dq = Q * d_par + w_c
+    for (var j = j_start; j <= max_j; j = j + 1u) {
+      let parent = rod_j_pbody(j);
+      let child = rod_j_cbody(j);
+      let ds = rod_j_dstart(j);
+      let dc = rod_j_dcount(j);
+      let rec_base = A_ROD_REC + j * ROD_CHAIN_REC_FLOATS;
+      let e_off = vec3f(art[rec_base + 144u], art[rec_base + 145u], art[rec_base + 146u]);
+      let ex_c = A_ROD_EXTRA + child * 12u;
+
+      var d_par: array<f32, 6>;
+      if (parent >= 0) {
+        let ex_p = A_ROD_EXTRA + u32(parent) * 12u;
+        for (var k = 0u; k < 6u; k = k + 1u) { d_par[k] = art[ex_p + k]; }
+      }
+      var B: array<f32, 36>;
+      var S: array<f32, 36>;
+      var Q: array<f32, 36>;
+      for (var k = 0u; k < 36u; k = k + 1u) {
+        B[k] = art[rec_base + k];
+        S[k] = art[rec_base + 72u + k];
+        Q[k] = art[rec_base + 108u + k];
+      }
+      var w_vec: array<f32, 6>;
+      for (var k = 0u; k < 6u; k = k + 1u) { w_vec[k] = art[ex_c + 6u + k]; }
+
+      let bt_d = rod_m6_tvec(B, d_par);
+      let s_w = rod_m6_vec(S, w_vec);
+      for (var k = 0u; k < 6u; k = k + 1u) { art[ex_c + k] = bt_d[k] + s_w[k]; }
+
+      let q_d = rod_m6_vec(Q, d_par);
+      var v_new: array<f32, 6>;
+      for (var k = 0u; k < dc; k = k + 1u) {
+        let vn = art[A_ROD_VHAT + ds + k] + q_d[k] + w_vec[k];
+        v_new[k] = vn;
+        art[A_ROD_VHAT + ds + k] = vn;
+      }
+      var v_par: array<f32, 6>;
+      if (parent >= 0) {
+        let tw_p = A_ROD_TWIST + u32(parent) * 6u;
+        for (var k = 0u; k < 6u; k = k + 1u) { v_par[k] = art[tw_p + k]; }
+      }
+      let v_par_s = rod_shift_twist_vec(v_par, e_off);
+      let s_vn = rod_m6_vec(S, v_new);
+      let tw_c = A_ROD_TWIST + child * 6u;
+      for (var k = 0u; k < 6u; k = k + 1u) { art[tw_c + k] = v_par_s[k] + s_vn[k]; }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Pass 5: Semi-implicit Rodrigues integration & cable sleeping update
+  // -------------------------------------------------------------------------
+  var max_lin = 0.0;
+  var max_ang = 0.0;
+  for (var j = j_start; j < j_end; j = j + 1u) {
+    let child = rod_j_cbody(j);
+    let t = rod_j_type(j);
+    let ds = rod_j_dstart(j);
+    let dc = rod_j_dcount(j);
+    let cs = rod_j_cstart(j);
+
+    if (t == JT_CABLE && dc == 3u) {
+      let w = vec3f(art[A_ROD_VHAT + ds], art[A_ROD_VHAT + ds + 1u], art[A_ROD_VHAT + ds + 2u]);
+      let r = vec4f(art[A_ROD_Q + cs], art[A_ROD_Q + cs + 1u], art[A_ROD_Q + cs + 2u], art[A_ROD_Q + cs + 3u]);
+      let r_new = normalize(qmul(rod_rotation_increment(w, dt), r));
+      art[A_ROD_Q + cs + 0u] = r_new.x; art[A_ROD_Q + cs + 1u] = r_new.y;
+      art[A_ROD_Q + cs + 2u] = r_new.z; art[A_ROD_Q + cs + 3u] = r_new.w;
+      art[A_ROD_QD + ds + 0u] = w.x; art[A_ROD_QD + ds + 1u] = w.y; art[A_ROD_QD + ds + 2u] = w.z;
+    } else if ((t == JT_CABLE && dc == 6u) || t == JT_FREE) {
+      let v = vec3f(art[A_ROD_VHAT + ds], art[A_ROD_VHAT + ds + 1u], art[A_ROD_VHAT + ds + 2u]);
+      let w = vec3f(art[A_ROD_VHAT + ds + 3u], art[A_ROD_VHAT + ds + 4u], art[A_ROD_VHAT + ds + 5u]);
+      let p = vec3f(art[A_ROD_Q + cs], art[A_ROD_Q + cs + 1u], art[A_ROD_Q + cs + 2u]);
+      let r = vec4f(art[A_ROD_Q + cs + 3u], art[A_ROD_Q + cs + 4u], art[A_ROD_Q + cs + 5u], art[A_ROD_Q + cs + 6u]);
+      let xc = rod_j_xc(j);
+      let r_ac = rod_xinv_point(xc, rod_b_com(child));
+      let r_new = normalize(qmul(rod_rotation_increment(w, dt), r));
+      let dpdt = v - cross(w, qrot(r, r_ac));
+      let p_new = p + dpdt * dt;
+      art[A_ROD_Q + cs + 0u] = p_new.x; art[A_ROD_Q + cs + 1u] = p_new.y; art[A_ROD_Q + cs + 2u] = p_new.z;
+      art[A_ROD_Q + cs + 3u] = r_new.x; art[A_ROD_Q + cs + 4u] = r_new.y;
+      art[A_ROD_Q + cs + 5u] = r_new.z; art[A_ROD_Q + cs + 6u] = r_new.w;
+      for (var k = 0u; k < 6u; k = k + 1u) { art[A_ROD_QD + ds + k] = art[A_ROD_VHAT + ds + k]; }
+    } else if (t == JT_BALL) {
+      let w = vec3f(art[A_ROD_VHAT + ds], art[A_ROD_VHAT + ds + 1u], art[A_ROD_VHAT + ds + 2u]);
+      let r = vec4f(art[A_ROD_Q + cs], art[A_ROD_Q + cs + 1u], art[A_ROD_Q + cs + 2u], art[A_ROD_Q + cs + 3u]);
+      let r_new = normalize(qmul(rod_rotation_increment(w, dt), r));
+      art[A_ROD_Q + cs + 0u] = r_new.x; art[A_ROD_Q + cs + 1u] = r_new.y;
+      art[A_ROD_Q + cs + 2u] = r_new.z; art[A_ROD_Q + cs + 3u] = r_new.w;
+      for (var k = 0u; k < 3u; k = k + 1u) { art[A_ROD_QD + ds + k] = art[A_ROD_VHAT + ds + k]; }
+    } else if (dc == 1u) {
+      let vh = art[A_ROD_VHAT + ds];
+      art[A_ROD_Q + cs] += vh * dt;
+      art[A_ROD_QD + ds] = vh;
+    }
+
+    let tw_c = A_ROD_TWIST + child * 6u;
+    let v_lin = vec3f(art[tw_c], art[tw_c + 1u], art[tw_c + 2u]);
+    let v_ang = vec3f(art[tw_c + 3u], art[tw_c + 4u], art[tw_c + 5u]);
+    vel[child * 2u] = vec4f(v_lin, 0.0);
+    vel[child * 2u + 1u] = vec4f(v_ang, 0.0);
+    max_lin = max(max_lin, length(v_lin));
+    max_ang = max(max_ang, length(v_ang));
+  }
+
+  if (ROD_SLEEP_ON == 1u) {
+    let slp_off = A_ROD_SLP + a * 2u;
+    if (max_lin < F_ROD_SLEEP_LIN && max_ang < F_ROD_SLEEP_ANG) {
+      let steps = art[slp_off] + 1.0;
+      art[slp_off] = steps;
+      if (steps >= f32(ROD_SLEEP_STEPS)) {
+        art[slp_off + 1u] = 1.0;
+      }
+    } else {
+      art[slp_off] = 0.0;
+      art[slp_off + 1u] = 0.0;
+    }
+  }
+}
+`;
+}

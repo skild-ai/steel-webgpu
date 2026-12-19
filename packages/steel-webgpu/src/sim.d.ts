@@ -1,7 +1,14 @@
 import type { LoadedScene } from './sceneTypes';
 
-export { SceneBuilder, convexHull } from './builder.js';
+export { SceneBuilder, convexHull, computePrincipalInertia } from './builder.js';
 export { fetchMesh, loadMJCF, loadURDF, loadUSDA, parseOBJ, parseSTL, parseUSDA, quatRpy } from './loaders.js';
+export { cookBrickSparseMeshSDF, sampleBrickSparseSDF, buildHullVertexAdjacency } from './sdf.js';
+export { buildClosurePlan, solveClosureBlockCPU, shouldVetoClosureSleep } from './closure.js';
+export { validatePinchBlockConfig, pinchBufferLayout, detectPinchBlocksCPU, solvePinchBlockAPGCPU } from './pinch.js';
+export {
+  JOINT_CABLE, validateCableDescriptor, compileRodTree, createRodTreeState,
+  stepRodTreeCPU, serializeCableScene, parseCableScene,
+} from './cable.js';
 
 export declare const KERNELS: readonly ['shapes', 'broad', 'args', 'narrow', 'csort', 'prepare', 'solve'];
 
@@ -83,6 +90,10 @@ export declare class Sim {
   setBodyWrench(body: number, force: ArrayLike<number>, torque: ArrayLike<number>): void;
   setBodyPose(body: number, com: ArrayLike<number>, quat: ArrayLike<number>): void;
   setBodyTwist(body: number, twist: ArrayLike<number>): void;
+  setBodyMassProperties(
+    body: number,
+    props?: { mass?: number; com?: ArrayLike<number>; inertia?: ArrayLike<number> },
+  ): ReturnType<typeof import('./builder.js').computePrincipalInertia>;
   state(): Promise<SimState>;
   read(name: string, bytes: number, offset?: number): Promise<ArrayBuffer>;
   poses(): Promise<Float32Array>;

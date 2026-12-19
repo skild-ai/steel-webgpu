@@ -2,6 +2,10 @@
 export { BUFFERS, BUFFER_NAMES, HEADER, MATH, BODY, PARAMS } from './wgsl/common.js';
 export { shapesWGSL, broadWGSL } from './wgsl/broad.js';
 export { narrowWGSL } from './wgsl/narrow.js';
+export { sdfWGSL } from './wgsl/sdf.js';
 export { prepareWGSL } from './wgsl/prepare.js';
 export { solveWGSL } from './wgsl/solve.js';
 export { csortWGSL, argsWGSL } from './wgsl/sort.js';
+export { CLOSURE_USES, CLOSURE_HELPERS, closureBuildWGSL, closureSolveWGSL, closureWGSL } from './wgsl/closure.js';
+export { pinchDetectWGSL, pinchSolveWGSL } from './wgsl/pinch.js';
+export { ROD_MATERIAL_WGSL, CABLE_COLORED_HELPERS, rodTreeForwardWGSL, rodTreeBackwardABAWGSL } from './wgsl/cable.js';

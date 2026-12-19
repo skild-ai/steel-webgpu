@@ -1,11 +1,28 @@
 // WebGPU port of SolverSteel's colored articulated contact path.
-import { BUFFER_NAMES, shapesWGSL, broadWGSL, argsWGSL, narrowWGSL, csortWGSL, prepareWGSL, solveWGSL } from './wgsl.js';
+import {
+  BUFFER_NAMES, shapesWGSL, broadWGSL, argsWGSL, narrowWGSL, csortWGSL, prepareWGSL, solveWGSL,
+  CLOSURE_USES, closureBuildWGSL, closureSolveWGSL,
+  pinchDetectWGSL, pinchSolveWGSL,
+  rodTreeForwardWGSL, rodTreeBackwardABAWGSL,
+} from './wgsl.js';
+import { computePrincipalInertia } from './builder.js';
+import { cookBrickSparseMeshSDF, sampleBrickSparseSDF, buildHullVertexAdjacency } from './sdf.js';
+import { buildClosurePlan, solveClosureBlockCPU, shouldVetoClosureSleep } from './closure.js';
+import { validatePinchBlockConfig, pinchBufferLayout, detectPinchBlocksCPU, solvePinchBlockAPGCPU } from './pinch.js';
+import {
+  JOINT_CABLE, validateCableDescriptor, compileRodTree, createRodTreeState,
+  stepRodTreeCPU, serializeCableScene, parseCableScene,
+} from './cable.js';
 
-export { SceneBuilder, convexHull } from './builder.js';
+export { SceneBuilder, convexHull, computePrincipalInertia } from './builder.js';
 export { loadURDF, loadMJCF, loadUSDA, parseUSDA, parseSTL, parseOBJ, fetchMesh, quatRpy } from './loaders.js';
+export { cookBrickSparseMeshSDF, sampleBrickSparseSDF, buildHullVertexAdjacency };
+export { buildClosurePlan, solveClosureBlockCPU, shouldVetoClosureSleep };
+export { validatePinchBlockConfig, pinchBufferLayout, detectPinchBlocksCPU, solvePinchBlockAPGCPU };
+export { JOINT_CABLE, validateCableDescriptor, compileRodTree, createRodTreeState, stepRodTreeCPU, serializeCableScene, parseCableScene };
 
 const COMBINE = ['average', 'min', 'multiply', 'max'];
-const JT = { PRISMATIC: 0, REVOLUTE: 1, BALL: 2, FIXED: 3, FREE: 4, DISTANCE: 5, D6: 6 };
+const JT = { PRISMATIC: 0, REVOLUTE: 1, BALL: 2, FIXED: 3, FREE: 4, DISTANCE: 5, D6: 6, CABLE: 7 };
 const LB = 268;
 const L_V = 147;  // link record: spatial velocity (artwgsl.js)
 const MAX_SUBSTEPS = 32;
@@ -177,11 +194,25 @@ export class Sim {
     const driven = arts.map((a) => dofs.slice(a.dofStart, a.dofStart + a.dofCount).some((d) => d.ke > 0 || d.kd > 0));
     this.draggable = bodyKind.map((k, b) => S.mouse_drag !== false && !S.bodies.kinematic?.[b] && (k === 1 || (k === 2 && links[bodyLink[b]].movable && !driven[bodyArt[b]])));
 
-    // Hulls.
+    // Hulls and MeshSDFs.
     const hullIndex = new Map();
     const hulls = [];
-    const shapes = S.shapes.filter((s) => s.hull || s.plane);
+    const sdfIndex = new Map();
+    const sdfs = [];
+    const shapes = S.shapes.filter((s) => s.hull || s.plane || (s.mesh && s.sdf));
     for (const s of shapes) {
+      if (s.mesh && s.sdf) {
+        const key = `${s.mesh.v.off}:${s.mesh.i.off}`;
+        if (!sdfIndex.has(key)) {
+          sdfIndex.set(key, sdfs.length);
+          const cooked = cookBrickSparseMeshSDF(f32(s.mesh.v), u32(s.mesh.i), {
+            resolution: s.sdf_resolution ?? 24,
+            margin: s.sdf_margin,
+          });
+          sdfs.push(cooked);
+        }
+        continue;
+      }
       if (!s.hull) continue;
       const key = s.hull.verts.off;
       if (!hullIndex.has(key)) {
@@ -189,9 +220,48 @@ export class Sim {
         hulls.push(s.hull);
       }
     }
-    const NS = shapes.length, NH = hulls.length;
+    const NS = shapes.length, NH = hulls.length, NSDF = sdfs.length;
     let nVerts = 0, nFaces = 0, nFv = 0;
     for (const h of hulls) { nVerts += h.nv; nFaces += h.nf; nFv += h.face_verts.n; }
+    // CSR hull vertex adjacency for hill-climbing narrowphase (bb7d2e8).
+    const hullAdjs = hulls.map((h) => buildHullVertexAdjacency({
+      nv: h.nv, nf: h.nf, verts: f32(h.verts), face_start: u32(h.face_start), face_verts: u32(h.face_verts),
+    }));
+    const nVadjNb = hullAdjs.reduce((n, a) => n + a.neighbors.length, 0);
+    // MeshSDF sizes.
+    const sdfDataVec4s = sdfs.reduce((n, d) => n + Math.ceil(d.packedFloats.length / 4), 0);
+    const sdfEdgeVec4s = sdfs.reduce((n, d) => n + Math.ceil(d.packedEdges.length / 4), 0);
+    const sdfTableU32s = sdfs.reduce((n, d) => n + d.packedTable.length, 0);
+    // Direct supernodal loop-closure plan (b72610b / c5c4e21 / 0d77c88).
+    const directClosureRequested = (S.solver?.direct_loop_closure ?? this.opts.solver?.direct_loop_closure ?? true) !== false;
+    const loopDescs = loops.map((j) => {
+      const t = J.type[j];
+      const world = J.parent[j] < 0;
+      const pl = world ? -1 : bodyLink[J.parent[j]], cl = bodyLink[J.child[j]];
+      const xp = J.X_p[j], xc = J.X_c[j];
+      const ax = J.axis[J.qd_start[j]] ?? [0, 0, 1];
+      return {
+        type: t === JT.REVOLUTE ? 'revolute' : t === JT.FIXED ? 'fixed' : 'spherical',
+        parentLink: pl, childLink: cl,
+        art: bodyArt[J.child[j]],
+        parentBody: J.parent[j], childBody: J.child[j],
+        parentAnchor: [xp[0], xp[1], xp[2]], childAnchor: [xc[0], xc[1], xc[2]],
+        parentQuat: [xp[3], xp[4], xp[5], xp[6]], childQuat: [xc[3], xc[4], xc[5], xc[6]],
+        parentAxis: quatRotate([xp[3], xp[4], xp[5], xp[6]], ax),
+        childAxis: quatRotate([xc[3], xc[4], xc[5], xc[6]], ax),
+      };
+    });
+    const closPlan = directClosureRequested && loopDescs.length > 0
+      ? buildClosurePlan(loopDescs, arts, {
+        rankFloor: this.opts.solver?.closure_rank_floor ?? S.solver?.closure_rank_floor,
+        cfm: this.opts.solver?.cfm ?? S.solver?.cfm ?? 1e-6,
+        warmStart: !!(this.opts.solver?.closure_warmstart ?? S.solver?.closure_warmstart),
+      })
+      : null;
+    const directClosureOn = !!(closPlan && closPlan.constants.NCLOS_BLOCKS > 0);
+    // Native cables / O(N) RodTree plan (origin/feat/native-cables).
+    const rodTree = S.cables?.length ? compileRodTree(S.cables, S.bodies, S.joints) : null;
+    const hasCables = !!rodTree;
     // Unique hull edges (v0 < v1) with their two faces, for the Gauss-map edge test.
     const hullEdges = hulls.map((h) => {
       const fs = u32(h.face_start), fv = u32(h.face_verts), faces = new Map(), edges = [];
@@ -222,6 +292,16 @@ export class Sim {
     SF.SF_LOOP = off; off += Math.max(loops.length, 1) * 5;
     SF.SF_MIMIC = off; off += Math.max(mimics.length, 1) * 2;
     SF.SF_CTRL = off; off += 1;
+    // MeshSDF static float sections.
+    SF.SF_SDF_HDR = off; off += Math.max(NSDF, 1) * 3;
+    SF.SF_SDF_DATA = off; off += Math.max(sdfDataVec4s, 1);
+    SF.SF_SDF_EDGES = off; off += Math.max(sdfEdgeVec4s, 1);
+    // Direct loop-closure static float descriptors.
+    SF.SF_CLOS = off; off += Math.max(closPlan?.sizes.statFVec4s ?? 0, 1);
+    // Native cable / RodTree static float sections.
+    const RF_BASE = off;
+    if (rodTree) off += Math.ceil(rodTree.rodStatF.length / 4);
+    else off += 1;
     const statF = new Float32Array(off * 4);
     const SU = {};
     let uoff = 0;
@@ -230,20 +310,30 @@ export class Sim {
     SU.SU_FV = uoff; uoff += nFv;
     SU.SU_HEDGE = uoff; uoff += NH * 2;
     SU.SU_EDGE = uoff; uoff += nEdges * 4;
+    SU.SU_VADJ_OFF = uoff; uoff += Math.max(nVerts * 2, 2);
+    SU.SU_VADJ_NB = uoff; uoff += Math.max(nVadjNb, 1);
+    SU.SU_SDF_HDR = uoff; uoff += Math.max(NSDF, 1) * 8;
+    SU.SU_SDF_TABLE = uoff; uoff += Math.max(sdfTableU32s, 1);
+    SU.SU_CLOS = uoff; uoff += Math.max(closPlan?.closureDescU.length ?? 0, 1);
+    SU.SU_CBLK = uoff; uoff += Math.max(closPlan?.blockDescU.length ?? 0, 1);
+    SU.SU_CORD = uoff; uoff += Math.max(closPlan?.blockOrderU.length ?? 0, 1);
+    const RU_BASE = uoff;
+    if (rodTree) uoff += rodTree.rodStatU.length;
+    else uoff += 1;
     SU.SU_ART = uoff; uoff += Math.max(NA, 1) * 4;
     SU.SU_ACON = uoff; uoff += Math.max(NA, 1);
     // Collision filter bitset over collision-shape pairs (Newton's filter list).
     SU.SU_FILTER = uoff; uoff += Math.ceil((NS * NS) / 32);
     const statU = new Uint32Array(uoff);
     const index = new Map();
-    S.shapes.forEach((sh, i) => { if (sh.hull || sh.plane) index.set(i, index.size); });
+    S.shapes.forEach((sh, i) => { if (sh.hull || sh.plane || (sh.mesh && sh.sdf)) index.set(i, index.size); });
     for (const [a0, b0] of S.filters) {
       const a = index.get(a0), b = index.get(b0);
       if (a === undefined || b === undefined) continue;
       for (const k of [a * NS + b, b * NS + a]) statU[SU.SU_FILTER + (k >> 5)] |= 1 << (k & 31);
     }
     // Newton's world and collision-group rules.
-    const cols = S.shapes.filter((sh) => sh.hull || sh.plane);
+    const cols = S.shapes.filter((sh) => sh.hull || sh.plane || (sh.mesh && sh.sdf));
     const groupsMeet = (ga, gb) => ga !== 0 && gb !== 0 && (ga > 0 ? ga === gb || gb < 0 : ga !== gb);
     for (let a = 0; a < NS; a++) {
       for (let b = a + 1; b < NS; b++) {
@@ -324,15 +414,18 @@ export class Sim {
     // Shapes.
     shapes.forEach((s, i) => {
       const o = (SF.SF_SHAPE + i * 7) * 4;
-      statF.set([s.body, s.hull ? hullIndex.get(s.hull.verts.off) : 0, s.mu, s.gap ?? 0.001], o);
+      const isMeshSdf = !!(s.mesh && s.sdf);
+      const geoIdx = isMeshSdf ? sdfIndex.get(`${s.mesh.v.off}:${s.mesh.i.off}`) : (s.hull ? hullIndex.get(s.hull.verts.off) : 0);
+      statF.set([s.body, geoIdx, s.mu, s.gap ?? 0.001], o);
       statF.set([s.xf[0], s.xf[1], s.xf[2], 0, s.xf[3], s.xf[4], s.xf[5], s.xf[6]], o + 4);
       statF.set([s.ke ?? 0, s.kd ?? 0, rgroup[i], 0], o + 20);
       statF.set([s.plane ? 4 : s.prim?.kind ?? 0, s.prim?.r ?? 0, s.prim?.h ?? 0, s.torsion_radius ?? 0], o + 12);
       statF.set([s.restitution ?? 0, s.mu_torsional ?? 0, s.mu_rolling ?? 0, s.condim ?? 3], o + 16);
-      statF.set([s.plane ? GT.PLANE : s.type, ...geoScale(s)], o + 24);
+      statF.set([s.plane ? GT.PLANE : (isMeshSdf ? (GT.MESH ?? 8) : s.type), ...geoScale(s)], o + 24);
     });
-    // Hull geometry.
-    let vOff = 0, fOff = 0, fvOff = 0, eOff = 0;
+    // Hull geometry + CSR vertex adjacency (bb7d2e8).
+    let vOff = 0, fOff = 0, fvOff = 0, eOff = 0, vadjNbOff = 0;
+    const statFU32View = new Uint32Array(statF.buffer, statF.byteOffset, statF.length);
     hulls.forEach((h, hi) => {
       statU.set([eOff, hullEdges[hi].length], SU.SU_HEDGE + hi * 2);
       hullEdges[hi].forEach((e, k) => statU.set(e, SU.SU_EDGE + (eOff + k) * 4));
@@ -345,6 +438,15 @@ export class Sim {
       }
       statF.set([(lo[0] + hiB[0]) / 2, (lo[1] + hiB[1]) / 2, (lo[2] + hiB[2]) / 2, 0,
         (hiB[0] - lo[0]) / 2, (hiB[1] - lo[1]) / 2, (hiB[2] - lo[2]) / 2, 0], (SF.SF_HAABB + hi * 2) * 4);
+      // Bitcast hill-climb seed vertex index into SF_HAABB[hi*2].w.
+      const adj = hullAdjs[hi];
+      statFU32View[(SF.SF_HAABB + hi * 2) * 4 + 3] = adj.seed >>> 0;
+      for (let i = 0; i < h.nv; i++) {
+        statU[SU.SU_VADJ_OFF + (vOff + i) * 2] = adj.ranges[i * 2] + vadjNbOff;
+        statU[SU.SU_VADJ_OFF + (vOff + i) * 2 + 1] = adj.ranges[i * 2 + 1];
+      }
+      statU.set(adj.neighbors, SU.SU_VADJ_NB + vadjNbOff);
+      vadjNbOff += adj.neighbors.length;
       statU.set([vOff, h.nv, fOff, h.nf], SU.SU_HULL + hi * 4);
       for (let f = 0; f < h.nf; f++) {
         statF.set(planes.subarray(f * 4, f * 4 + 4), (SF.SF_FPLANE + fOff + f) * 4);
@@ -353,6 +455,40 @@ export class Sim {
       statU.set(fv, SU.SU_FV + fvOff);
       vOff += h.nv; fOff += h.nf; fvOff += fv.length;
     });
+    // Pack brick-sparse narrow-band MeshSDFs (e22b909).
+    let sdfDataOffF = 0, sdfTableOff = 0, sdfEdgeOff = 0;
+    sdfs.forEach((d, si) => {
+      const ho = (SF.SF_SDF_HDR + si * 3) * 4;
+      const diag = 0.5 * Math.hypot(d.cellSize[0], d.cellSize[1], d.cellSize[2]);
+      statF.set([d.origin[0], d.origin[1], d.origin[2], d.voxelSize], ho);
+      statF.set([d.cellSize[0], d.cellSize[1], d.cellSize[2], diag], ho + 4);
+      statF.set([0.5 * d.size[0], 0.5 * d.size[1], 0.5 * d.size[2], 0], ho + 8);
+      statF.set(d.packedFloats, SF.SF_SDF_DATA * 4 + sdfDataOffF);
+      statF.set(d.packedEdges, (SF.SF_SDF_EDGES + sdfEdgeOff * 2) * 4);
+      statU.set(d.packedTable, SU.SU_SDF_TABLE + sdfTableOff);
+      statU.set([d.dims[0], d.dims[1], d.dims[2], sdfDataOffF, sdfTableOff, sdfEdgeOff, d.edgeCount, 0], SU.SU_SDF_HDR + si * 8);
+      sdfDataOffF += Math.ceil(d.packedFloats.length / 4) * 4;
+      sdfTableOff += d.packedTable.length;
+      sdfEdgeOff += d.edgeCount;
+    });
+    // Pack direct loop-closure descriptors.
+    if (closPlan) {
+      statF.set(closPlan.closureDescF, SF.SF_CLOS * 4);
+      statU.set(closPlan.closureDescU, SU.SU_CLOS);
+      statU.set(closPlan.blockDescU, SU.SU_CBLK);
+      statU.set(closPlan.blockOrderU, SU.SU_CORD);
+    }
+    // Pack RodTree static buffers.
+    const RF = rodTree
+      ? { RF_BODY: RF_BASE + rodTree.layout.RF_BODY, RF_JOINT: RF_BASE + rodTree.layout.RF_JOINT, RF_ARM: RF_BASE + rodTree.layout.RF_ARM }
+      : { RF_BODY: RF_BASE, RF_JOINT: RF_BASE, RF_ARM: RF_BASE };
+    const RU = rodTree
+      ? { RU_ART: RU_BASE + rodTree.layout.RU_ART, RU_JOINT: RU_BASE + rodTree.layout.RU_JOINT, RU_BJ: RU_BASE + rodTree.layout.RU_BJ }
+      : { RU_ART: RU_BASE, RU_JOINT: RU_BASE, RU_BJ: RU_BASE };
+    if (rodTree) {
+      statF.set(rodTree.rodStatF, RF_BASE * 4);
+      statU.set(rodTree.rodStatU, RU_BASE);
+    }
     // Articulations.
     links.forEach((l, i) => {
       const o = (SF.SF_LINK + i * 6) * 4;
@@ -366,9 +502,9 @@ export class Sim {
     dofs.forEach((d, i) => statF.set([d.armature, d.ke, d.kd, d.effort, d.lower, d.upper, d.limited, d.link,
       d.damping, d.friction, d.velLimit, d.scalar ? 1 : 0, d.axis[0], d.axis[1], d.axis[2], d.loadCoef, d.springKe, d.springRef, 0, 0], (SF.SF_DOF + i * 5) * 4));
     arts.forEach((a, i) => statU.set([a.linkStart, a.linkCount, a.dofStart, a.dofCount], SU.SU_ART + i * 4));
-    // Articulations owning a loop closure or mimic never sleep.
+    // Articulations owning a mimic never sleep; closed-loop articulations can sleep when direct closure is active (0d77c88).
     for (const m of mimics) statU[SU.SU_ACON + m.art] = 1;
-    loops.forEach((j) => { statU[SU.SU_ACON + bodyArt[J.child[j]]] = 1; });
+    if (!directClosureOn) loops.forEach((j) => { statU[SU.SU_ACON + bodyArt[J.child[j]]] = 1; });
     statF.set(f32(S.targets), SF.SF_PATH * 4);
     // Loop closures (ball or revolute) inside one articulation or to the world.
     loops.forEach((j, i) => {
@@ -418,20 +554,36 @@ export class Sim {
     }
     // Steel turns anchors off for the coupled friction modes; articulated angular rows need point friction.
     if (SV.enable_torsional_rolling_friction && (SV.friction_anchor_beta ?? 0) > 0) throw new Error('enable_torsional_rolling_friction needs friction_anchor_beta=0');
-    // contact_compliance turns anchors off (as Steel) and needs no regularization or restitution.
-    const anchorBeta = fmode > 0 || SV.enable_torsional_rolling_friction || SV.contact_compliance ? 0 : SV.friction_anchor_beta ?? 0.2;
+    // contact_compliance now allows friction_anchor_beta and warm-starting (5170ea5).
+    const compliance = !!SV.contact_compliance;
+    const anchorBeta = fmode > 0 || SV.enable_torsional_rolling_friction ? 0 : (SV.friction_anchor_beta ?? (compliance ? 0 : 0.2));
     // Angular friction rows: articulated contacts under enable_torsional_rolling_friction, free-body
     // contacts of shapes with steel:condim >= 4 (or the free_rigid_* overrides).
     const angArt = !!SV.enable_torsional_rolling_friction;
     const frMut = SV.free_rigid_torsional_friction ?? -1, frMur = SV.free_rigid_rolling_friction ?? -1;
     const angOn = angArt || frMut > 0 || frMur > 0 || S.shapes.some((s) => (s.condim ?? 3) >= 4);
     const torsOn = S.shapes.some((s) => (s.torsion_radius ?? 0) > 0);
+    const sparseTors = torsOn && SV.sparse_torsion !== false;
+    const MAXTORS = Math.min(MAXU, 256);
+    // Pinch block validation (dda8723: no silent downgrades).
+    const pinchStatus = validatePinchBlockConfig({
+      ...SV,
+      torsion: torsOn,
+      articulationCount: arts.length,
+      hasNonFreeArticulation: arts.some((a) => links[a.linkStart]?.type !== JT.FREE),
+      worldDofs: ND,
+    });
+    const pinchActive = pinchStatus.active;
+    const pinchLayout = pinchBufferLayout(4, 16, MAXC);
+    const convEps = SV.convergence_epsilon ?? 0;
+    const contactHertz = SV.contact_hertz ?? 0;
+    const sleepMotion = SV.sleep_motion_threshold ?? 0;
+    const sweepVel = !!SV.sweep_velocity_aabb;
     const PO = angOn ? 34 : 19;
     const FMO = PO + (anchorBeta > 0 || SV.contact_friction_shared_anchor ? 4 : 0);
     const TO = FMO + (fmode > 0 ? 2 : 0);
-    const EO = TO + (torsOn ? 5 : 0);
+    const EO = TO + (torsOn && !sparseTors ? 5 : 0);
     const CO = EO + (angArt ? 4 : 0);
-    const compliance = !!SV.contact_compliance;
     const nest = !!SV.nesterov_momentum;
     const MO = CO + (compliance ? 1 : 0);
     const ROWS = MO + (nest ? 2 : 0);
@@ -445,7 +597,8 @@ export class Sim {
     for (const [k, n] of [['S_HKEY', UH], ['S_HCNT', UH], ['S_SLOT2U', UH], ['S_CSLOT', MAXC], ['S_CLOCAL', MAXC],
       ['S_USIZE_TMP', MAXU], ['S_UKEY', MAXU], ['S_USIZE', MAXU], ['S_USTART', MAXU + 1], ['S_CSTART', ncolw * 32 + 2], ['S_META', 8], ['S_CORDER', MAXC], ['S_RK0', MAXC], ['S_RK1', MAXC], ['S_RK2', MAXC], ['S_KEPT', MAXC], ['S_OSTART', MAXU], ['S_LEAD', MAXC], ['S_SLOT', MAXC * 26], ['S_ROWOF', MAXC], ['S_RUNIT', MAXC], ['S_PCOL', MAXC], ['S_PORD', MAXC], ['S_UTC', MAXU], ['S_UTP', MAXU], ['S_UF', NB + NA], ['S_UFF', NB + NA],
       ['S_RCON', MAXC], ['S_WWIN', WH], ['S_UWOFF', UH], ['S_WALK', MAXC], ['S_WSLOT', MAXC + MAXDENSE],
-      ['S_RHT', RH], ['S_SHCNT', NBP * NBATCH], ['S_SHLIST', NBP], ['S_SHACC', NBP * 12]]) {
+      ['S_RHT', RH], ['S_SHCNT', NBP * NBATCH], ['S_SHLIST', NBP], ['S_SHACC', NBP * 12],
+      ['S_UTORS', sparseTors ? MAXU : 1], ['S_TMEM', sparseTors ? MAXC : 1]]) {
       Sd[k] = so; so += n;
     }
     const A = {};
@@ -453,8 +606,31 @@ export class Sim {
     const NQ = q0.length;
     const NDA = Math.max(1, ...arts.map((a) => a.dofCount));
     const DHDR = 25, DPS = DHDR + 6 * NDA;
-    for (const [k, n] of [['A_Q', NQ], ['A_QD', ND], ['A_QDH', ND], ['A_INT', ND], ['A_TGT', ND], ['A_TGTV', ND],
-      ['A_LIM', 2 * ND], ['A_DRV', ND], ['A_JFL', ND], ['A_JF', ND], ['A_BF', NB * 8], ['A_SLP', (NB + NA) * 4], ['A_FRIC', ND], ['A_HINV', ND], ['A_LINK', Math.max(NL, 1) * LB], ['A_SNAP', NB * 8 + ND], ['A_VLG', ND + NB * 6], ['A_AVL', NA], ['A_LG', ND], ['A_RL', ND], ['A_RLN', NA], ['A_ULOAD', anchorBeta > 0 ? MAXU : 0], ['A_DENSE', MAXDENSE * DPS]]) {
+    const wl = closPlan?.sizes.workLayout;
+    const aEntries = [
+      ['A_Q', NQ], ['A_QD', ND], ['A_QDH', ND], ['A_INT', ND], ['A_TGT', ND], ['A_TGTV', ND],
+      ['A_LIM', 2 * ND], ['A_DRV', ND], ['A_JFL', ND], ['A_JF', ND], ['A_BF', NB * 8], ['A_SLP', (NB + NA) * 4],
+      ['A_SLP_POSE', sleepMotion > 0 ? NB * 8 : 0],
+      ['A_FRIC', ND], ['A_HINV', ND], ['A_LINK', Math.max(NL, 1) * LB], ['A_SNAP', NB * 8 + ND], ['A_VLG', ND + NB * 6],
+      ['A_AVL', NA], ['A_LG', ND], ['A_RL', ND], ['A_RLN', NA], ['A_ULOAD', anchorBeta > 0 ? MAXU : 0],
+      ['A_TORS', sparseTors ? MAXTORS * 20 : 0],
+      ['A_DENSE', MAXDENSE * DPS],
+      ['A_CLOS_J', wl?.jFloats ?? 0], ['A_CLOS_Y', wl?.yFloats ?? 0], ['A_CLOS_RHS', wl?.rhsFloats ?? 0],
+      ['A_CLOS_LAM', wl?.lamFloats ?? 0], ['A_CLOS_VLAM', wl?.vlamFloats ?? 0], ['A_CLOS_G', wl?.gFloats ?? 0],
+      ['A_CLOS_BASIS', wl?.basisFloats ?? 0], ['A_CLOS_WARM', wl?.warmFloats ?? 0],
+      ['A_CLOS_SKIP', wl?.skipFloats ?? 0], ['A_CLOS_FACTORED', wl?.factoredFloats ?? 0],
+    ];
+    if (rodTree) {
+      aEntries.push(
+        ['A_ROD_Q', rodTree.coordCount], ['A_ROD_QD', rodTree.dofCount], ['A_ROD_VHAT', rodTree.dofCount],
+        ['A_ROD_TAU', rodTree.dofCount], ['A_ROD_MMAT', rodTree.jointCount * 36], ['A_ROD_REC', rodTree.jointCount * 148],
+        ['A_ROD_ACC', rodTree.bodyCount * 48], ['A_ROD_TWIST', rodTree.bodyCount * 6], ['A_ROD_DAHL', rodTree.jointCount * 8],
+        ['A_ROD_SLP', rodTree.articulationCount * 2], ['A_ROD_IMP', rodTree.bodyCount * 6],
+        ['A_ROD_EXTRA', rodTree.bodyCount * 12], ['A_ROD_MAXJ', rodTree.articulationCount],
+        ['A_ROD_TOUCH', rodTree.articulationCount], ['A_ROD_CLOS', Math.max(rodTree.closures.length, 1) * 16],
+      );
+    }
+    for (const [k, n] of aEntries) {
       A[k] = ao; ao += Math.max(n, 1);
     }
     this.C = {
@@ -471,15 +647,38 @@ export class Sim {
       CTI: SV.row_schedule === 'contact_then_internal' ? 1 : 0,
       SLEEP: SV.enable_sleeping ? 1 : 0, F_SLEEP_LIN: SV.sleep_linear_threshold ?? 0.05, F_SLEEP_ANG: SV.sleep_angular_threshold ?? 0.15,
       F_SLEEP_TIME: SV.sleep_quiet_time ?? 0.5,
+      SLEEP_MOTION: sleepMotion > 0 ? 1 : 0, F_SLEEP_MOTION: sleepMotion > 0 ? sleepMotion : 0.005,
+      CONV_EPS_ON: convEps > 0 ? 1 : 0, F_CONV_EPS: convEps,
+      HERTZ: contactHertz > 0 ? 1 : 0, F_CONTACT_HERTZ: contactHertz, F_CONTACT_DAMPING: SV.contact_damping_ratio ?? 1.0,
+      SAMPLE_SUBSTEPS: this.opts.substeps,
+      SPARSE_TORS: sparseTors ? 1 : 0, MAXTORS,
+      HAS_HULL_ADJ: NH > 0 ? 1 : 0, HAS_SDF: NSDF > 0 ? 1 : 0, SWEEP_VEL: sweepVel ? 1 : 0, DETECT_EVERY_SUBSTEP: 1,
+      DIRECT_CLOSURE: directClosureOn ? 1 : 0,
+      PINCH_BLOCKS: pinchActive ? 1 : 0,
+      HAS_CABLES: hasCables ? 1 : 0,
+      ...(closPlan ? closPlan.constants : {}),
+      ...(pinchActive ? pinchLayout.constants : {}),
+      ...(rodTree ? {
+        ROD_NA: rodTree.articulationCount, ROD_NJ: rodTree.jointCount, ROD_NB: rodTree.bodyCount,
+        ROD_ND: rodTree.dofCount, ROD_NC: rodTree.coordCount, ROD_NCLOS: rodTree.closures.length,
+        ROD_SLEEP_ON: SV.enable_sleeping ? 1 : 0, ROD_SLEEP_STEPS: 16,
+        F_ROD_SLEEP_LIN: SV.sleep_linear_threshold ?? 0.01, F_ROD_SLEEP_ANG: SV.sleep_angular_threshold ?? 0.05,
+        ROD_WARM_ON: this.opts.warmStart > 0 ? 1 : 0, ROD_CLOS_ON: rodTree.closures.length > 0 ? 1 : 0,
+        F_ROD_LDAMP: SV.linear_damping ?? 0, F_ROD_ADAMP: SV.angular_damping ?? 0.05, F_ROD_MASS_LOAD: 0,
+      } : {}),
       DRIVE_ROWS: SV.drive_mode === 'rows' ? 1 : 0, VEL_DRIVE_ACTIVE: SV.velocity_drive_mode === 'active' ? 1 : 0,
-      FUSE_VLIM: SV.fuse_joint_velocity_limits === false ? 0 : 1, VLIM_ON: SO.enable_joint_velocity_limits ? 1 : 0, FSTART: fpi < 0 ? 0 : iters - Math.min(fpi, iters), VELITERS: SV.velocity_iterations, AH: 4096, ANG: angOn ? 1 : 0, ANG_ART: angArt ? 1 : 0, F_FR_MUT: frMut, F_FR_MUR: frMur, JFL: dofs.some((d) => d.loadCoef > 0) ? 1 : 0, TORS: torsOn ? 1 : 0, TO, EO, PYRAMID: SV.torsional_rolling_friction_cone === 'pyramidal' ? 1 : 0, CO, COMPL: compliance ? 1 : 0, F_CREEP: SV.torsional_rolling_friction_creep_speed ?? 0, F_BP_CELL: SV.body_pair_cell_size, LONGEST_FIRST: SV.propagation_color_order === 'longest_first' ? 1 : 0, SG: this.device.features.has('subgroups') ? 1 : 0, SG32: this.device.features.has('subgroups') && this.device.adapterInfo?.subgroupMinSize === 32 && this.device.adapterInfo?.subgroupMaxSize === 32 && this.device.limits.maxComputeInvocationsPerWorkgroup >= 32 ? 1 : 0, F_VLIM_FRAC: SV.velocity_limit_activation_fraction, F_JL_GAP: Math.min(SV.joint_limit_activation_gap ?? 0.05, 1e30), F_JL_SPEED: SV.joint_limit_activation_gap == null ? 2 : 0, VLIM_FREE: S.bodies.max_linear_velocity || S.bodies.max_angular_velocity ? 1 : 0, JT_REVOLUTE: JT.REVOLUTE, JT_PRISMATIC: JT.PRISMATIC, JT_BALL: JT.BALL, JT_FREE: JT.FREE, JT_D6: JT.D6,
+      FUSE_VLIM: SV.fuse_joint_velocity_limits === false ? 0 : 1, VLIM_ON: SO.enable_joint_velocity_limits ? 1 : 0, FSTART: fpi < 0 ? 0 : iters - Math.min(fpi, iters), VELITERS: SV.velocity_iterations, AH: 4096, ANG: angOn ? 1 : 0, ANG_ART: angArt ? 1 : 0, F_FR_MUT: frMut, F_FR_MUR: frMur, JFL: dofs.some((d) => d.loadCoef > 0) ? 1 : 0, TORS: torsOn ? 1 : 0, TO, EO, PYRAMID: SV.torsional_rolling_friction_cone === 'pyramidal' ? 1 : 0, CO, COMPL: compliance ? 1 : 0, F_CREEP: SV.torsional_rolling_friction_creep_speed ?? 0, F_BP_CELL: SV.body_pair_cell_size, LONGEST_FIRST: SV.propagation_color_order === 'longest_first' ? 1 : 0, SG: this.device.features.has('subgroups') ? 1 : 0, SG32: this.device.features.has('subgroups') && this.device.adapterInfo?.subgroupMinSize === 32 && this.device.adapterInfo?.subgroupMaxSize === 32 && this.device.limits.maxComputeInvocationsPerWorkgroup >= 32 ? 1 : 0, F_VLIM_FRAC: SV.velocity_limit_activation_fraction, F_JL_GAP: Math.min(SV.joint_limit_activation_gap ?? 0.05, 1e30), F_JL_SPEED: SV.joint_limit_activation_gap == null ? 2 : 0, VLIM_FREE: S.bodies.max_linear_velocity || S.bodies.max_angular_velocity ? 1 : 0, JT_REVOLUTE: JT.REVOLUTE, JT_PRISMATIC: JT.PRISMATIC, JT_BALL: JT.BALL, JT_FREE: JT.FREE, JT_D6: JT.D6, JT_CABLE: JT.CABLE,
       FRICTION_COMBINE: COMBINE.indexOf(SO.friction_combine ?? 'average'), RESTITUTION_COMBINE: COMBINE.indexOf(SO.restitution_combine ?? 'average'),
       JM: links.some((l) => l.ndof > 3) ? 6 : 3,  // widest joint; sizes per-thread path buffers
       MAXPATH: Math.max(1, ...links.reduce((d, l) => (d.push(l.parent >= 0 ? d[l.parent] + 1 : 1), d), [])),  // deepest root path
       MAXLP: Math.max(1, ...arts.map((a) => a.linkCount)),
-      ...SF, ...SU, ...P, ...Sd, ...A,
+      ...SF, ...SU, ...RF, ...RU, ...P, ...Sd, ...A,
     };
-    this.layout = { SF, SU, P, Sd, A };
+    this.layout = { SF, SU, RF, RU, P, Sd, A };
+    this.statF = statF;
+    this.closPlan = closPlan;
+    this.pinchActive = pinchActive;
+    this.rodTree = rodTree;
 
     const dev = this.device;
     const mk = (name, size, data) => {
@@ -491,6 +690,11 @@ export class Sim {
     artInit.set(q0, A.A_Q);
     artInit.set(tq0, A.A_TGT);
     artInit.set(tqd0, A.A_TGTV);
+    if (rodTree) {
+      artInit.set(rodTree.defaultQ, A.A_ROD_Q);
+      artInit.set(rodTree.defaultQd, A.A_ROD_QD);
+      for (let a = 0; a < rodTree.articulationCount; a++) artInit[A.A_ROD_MAXJ + a] = rodTree.artJointEnd[a] - 1;
+    }
     const bodyVel = new Float32Array(NB * 8);
     S.bodies.twist?.forEach((t, b) => { if (bodyKind[b] === 1) bodyVel.set([t[0], t[1], t[2], 0, t[3], t[4], t[5], 0], b * 8); });
     // Floating-base roots: twist -> free-joint qd (joint origin velocity, angular velocity; identity joint frames).
@@ -520,28 +724,44 @@ export class Sim {
       indirect: dev.createBuffer({ label: 'indirect', size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT }),
       scratch: mk('scratch', MAXC * 16),  // contact sort keys
       craw: mk('craw', MAXC * 6 * 16),  // narrowphase contacts before the sort
+      pinchU: mk('pinchU', pinchActive ? pinchLayout.buffers.pinchU.bytes : 16),
+      pinchF: mk('pinchF', pinchActive ? pinchLayout.buffers.pinchF.bytes : 16),
     };
     this.statsSize = 64;
     this.reset();
 
     // Pipelines.
     const kernels = {
-      shapes: [shapesWGSL, ['statF', 'statU', 'poses']],
-      broad: [broadWGSL, ['statF', 'statU', 'poses', 'counters', 'pairs']],
+      shapes: [shapesWGSL, sweepVel ? ['statF', 'statU', 'poses', 'vel'] : ['statF', 'statU', 'poses']],
+      broad: [broadWGSL, sweepVel ? ['statF', 'statU', 'poses', 'vel', 'counters', 'pairs'] : ['statF', 'statU', 'poses', 'counters', 'pairs']],
       args: [argsWGSL, ['counters', 'indirect']],
       narrow: [narrowWGSL, ['statF', 'statU', 'poses', 'counters', 'pairs', 'contacts']],
       csort: [csortWGSL, ['counters', 'contacts', 'scratch', 'craw']],
       prepare: [prepareWGSL, ['statF', 'statU', 'poses', 'vel', 'counters', 'contacts', 'sched', 'rows', 'warm', 'art']],
       solve: [solveWGSL, ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'warm', 'art', 'stats']],
     };
+    if (directClosureOn) {
+      kernels.closureBuild = [closureBuildWGSL, CLOSURE_USES];
+      kernels.closureSolve = [closureSolveWGSL, CLOSURE_USES];
+    }
+    if (pinchActive) {
+      const PINCH_USES = ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'art', 'pinchU', 'pinchF'];
+      kernels.pinchDetect = [pinchDetectWGSL, PINCH_USES, 'pinch_detect'];
+      kernels.pinchSolve = [pinchSolveWGSL, PINCH_USES, 'pinch_solve'];
+    }
+    if (hasCables) {
+      const ROD_USES = ['statF', 'statU', 'poses', 'vel', 'art'];
+      kernels.rodTreeForward = [rodTreeForwardWGSL, ROD_USES];
+      kernels.rodTreeBackward = [rodTreeBackwardABAWGSL, ROD_USES];
+    }
     // Pipelines with identical source are compiled once per device and shared by later Sims.
     const cache = PIPELINES.get(dev) ?? PIPELINES.set(dev, new Map()).get(dev);
     this.paramLayout = cache.get('params') ?? cache.set('params', dev.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } }] })).get('params');
     this.pipes = {};
     const pending = [];
-    for (const [name, [gen, uses]] of Object.entries(kernels)) {
+    for (const [name, [gen, uses, entryPoint = 'main']] of Object.entries(kernels)) {
       const code = gen(this.C);
-      const key = `${name}\n${code}`;
+      const key = `${name}:${entryPoint}\n${code}`;
       let entry = cache.get(key);
       if (!entry) {
         const shaderModule = dev.createShaderModule({ label: name, code });
@@ -555,7 +775,7 @@ export class Sim {
         const desc = {
           label: name,
           layout: dev.createPipelineLayout({ bindGroupLayouts: [layout, this.paramLayout] }),
-          compute: { module: shaderModule, entryPoint: 'main' },
+          compute: { module: shaderModule, entryPoint },
         };
         entry = { module: shaderModule, layout, desc, pipeline: null, compiling: null };
         if (name === 'csort') {
@@ -664,6 +884,8 @@ export class Sim {
     if (name === 'shapes') pass.dispatchWorkgroups(Math.ceil(C.NS / 64));
     else if (name === 'broad') pass.dispatchWorkgroups(Math.ceil(C.NS / 16), Math.ceil(C.NS / 16));
     else if (name === 'narrow') pass.dispatchWorkgroupsIndirect(this.buffers.indirect, 0);
+    else if (name === 'closureBuild' || name === 'closureSolve') pass.dispatchWorkgroups(C.NCLOS_BLOCKS);
+    else if (name === 'rodTreeForward' || name === 'rodTreeBackward') pass.dispatchWorkgroups(Math.ceil(C.ROD_NA / 64));
     else pass.dispatchWorkgroups(1);
   }
 
@@ -687,7 +909,18 @@ export class Sim {
       ? { timestampWrites: { querySet: this.querySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } } : {});
     for (let s = 0; s < this.opts.substeps; s++) {
       const pg = this.nextSubstep(s);
-      for (const name of KERNELS) this.dispatch(pass, name, pg);
+      if (this.pipes.rodTreeForward) this.dispatch(pass, 'rodTreeForward', pg);
+      for (const name of KERNELS) {
+        this.dispatch(pass, name, pg);
+        if (name === 'prepare') {
+          if (this.pipes.closureBuild) this.dispatch(pass, 'closureBuild', pg);
+          if (this.pipes.closureSolve) this.dispatch(pass, 'closureSolve', pg);
+          if (this.pipes.pinchDetect) this.dispatch(pass, 'pinchDetect', pg);
+        } else if (name === 'solve') {
+          if (this.pipes.pinchSolve) this.dispatch(pass, 'pinchSolve', pg);
+        }
+      }
+      if (this.pipes.rodTreeBackward) this.dispatch(pass, 'rodTreeBackward', pg);
     }
     pass.end();
     this.advanceClock();
@@ -786,6 +1019,33 @@ export class Sim {
   // Prescribe a free (e.g. kinematic) body's twist: COM linear velocity and angular velocity, world frame.
   setBodyTwist(body, twist) {
     this.device.queue.writeBuffer(this.buffers.vel, body * 32, new Float32Array([twist[0], twist[1], twist[2], 0, twist[3], twist[4], twist[5], 0]));
+  }
+
+  // Edit a body's mass, COM, and 3x3 inertia tensor between steps (PR #52 / 833d020).
+  setBodyMassProperties(body, { mass, com, inertia } = {}) {
+    if (body < 0 || body >= this.NB) throw new Error(`body ${body} out of range [0, ${this.NB})`);
+    const B = this.scene.json.bodies;
+    const m = mass ?? B.mass[body];
+    const c = com ?? B.com[body];
+    const I = inertia ?? B.inertia[body];
+    const props = computePrincipalInertia(m, c, I);
+    const o = (this.layout.SF.SF_BODY + body * 8) * 4;
+    const kinematic = !!B.kinematic?.[body];
+    this.statF[o] = props.mass > 0 && !kinematic ? props.invMass : 0;
+    this.statF.set([props.com[0], props.com[1], props.com[2], Math.max(props.mass, 0)], o + 4);
+    for (let r = 0; r < 3; r++) {
+      this.statF[o + 8 + r * 4] = props.inertia[r * 3];
+      this.statF[o + 8 + r * 4 + 1] = props.inertia[r * 3 + 1];
+      this.statF[o + 8 + r * 4 + 2] = props.inertia[r * 3 + 2];
+      this.statF[o + 20 + r * 4] = kinematic ? 0 : props.invInertia[r * 3];
+      this.statF[o + 20 + r * 4 + 1] = kinematic ? 0 : props.invInertia[r * 3 + 1];
+      this.statF[o + 20 + r * 4 + 2] = kinematic ? 0 : props.invInertia[r * 3 + 2];
+    }
+    B.mass[body] = props.mass;
+    B.com[body] = [...props.com];
+    B.inertia[body] = [...props.inertia];
+    this.device.queue.writeBuffer(this.buffers.statF, o * 4, this.statF.subarray(o, o + 32));
+    return props;
   }
 
   // Staging buffers are pooled by size: stats and state are read several times a second.

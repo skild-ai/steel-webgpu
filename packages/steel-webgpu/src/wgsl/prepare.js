@@ -1,8 +1,35 @@
 import { ART } from '../artwgsl.js';
 import { HEADER, MATH, BODY } from './common.js';
 
+function defaultsWGSL(C, defs) {
+  let s = '';
+  for (const [k, v] of Object.entries(defs)) {
+    if (C[k] === undefined) {
+      s += k.startsWith('F_') ? `const ${k}: f32 = ${Number(v).toExponential()};\n` : `const ${k}: u32 = ${v}u;\n`;
+    }
+  }
+  return s;
+}
+
 export function prepareWGSL(C) {
-  return (C.SG ? 'enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n' : '') + HEADER(C, ['statF', 'statU', 'poses', 'vel', 'counters', 'contacts', 'sched', 'rows', 'warm', 'art']) + BODY + ART + /* wgsl */ `
+  const sleepMotion = C.SLEEP_MOTION ?? 0;
+  const sparseTors = C.SPARSE_TORS ?? 0;
+  const hertzOn = C.HERTZ ?? 0;
+  const defs = defaultsWGSL(C, {
+    HERTZ: 0,
+    F_CONTACT_HERTZ: 0,
+    F_CONTACT_DAMPING: 1,
+    SAMPLE_SUBSTEPS: 1,
+    SLEEP_MOTION: 0,
+    F_SLEEP_MOTION: 0.005,
+    A_SLP_POSE: 0,
+    SPARSE_TORS: 0,
+    MAXTORS: 1,
+    A_TORS: 0,
+    S_UTORS: 0,
+    S_TMEM: 0,
+  });
+  return (C.SG ? 'enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n' : '') + HEADER(C, ['statF', 'statU', 'poses', 'vel', 'counters', 'contacts', 'sched', 'rows', 'warm', 'art']) + defs + BODY + ART + /* wgsl */ `
 const WG: u32 = PWG;
 var<workgroup> wkey: array<u32, MAXU>;
 var<workgroup> wcol: array<u32, MAXU>;
@@ -36,6 +63,11 @@ var<workgroup> watomic_copy: u32;
 var<workgroup> wbuck: array<u32, NCOL + 1u>;
 var<workgroup> wexact: u32;
 var<workgroup> wsh: u32;
+var<workgroup> whertz: vec2f;
+var<workgroup> wbig_cnt: atomic<u32>;
+var<workgroup> wbig: array<u32, 64>;
+var<workgroup> wpatch_u: array<u32, 8>;
+var<workgroup> wpatch_f: array<f32, 16>;
 // workgroupUniformLoad of an atomic, routed through a plain u32 since WebKit rejects the atomic form.
 fn uniform_atomic_load(tid: u32, p: ptr<workgroup, atomic<u32>>) -> u32 {
   workgroupBarrier();
@@ -43,15 +75,69 @@ fn uniform_atomic_load(tid: u32, p: ptr<workgroup, atomic<u32>>) -> u32 {
   return workgroupUniformLoad(&watomic_copy);
 }
 
-// First-fit coloring of wkey[0..n) in order (0xffffffff: skip), on thread 0: the walk keeps a unit's
-// points and a body's units together, so its dependency chains are long and parallel rounds cost more
-// barriers than they save.
+// Reduced-mass bid priority (PR #111): heavier pairs (smaller reduced compliance; fixed/kinematic
+// bodies count as infinitely heavy) bid higher in steps of sqrt(2), so when a body overflows into
+// batches its load-bearing contacts keep exact colors while lighter partners share the batches.
+fn pair_heaviness(a: i32, b: i32) -> u32 {
+  var comp = 0.0;
+  if (a >= 0 && body_kind(a) != 3u && (body_flags(a) & 1u) == 0u) { comp += body_inv_mass(a); }
+  if (b >= 0 && body_kind(b) != 3u && (body_flags(b) & 1u) == 0u) { comp += body_inv_mass(b); }
+  if (comp <= 0.0) { return 63u; }
+  return u32(clamp(32.0 - floor(2.0 * log2(comp)), 1.0, 62.0));
+}
+fn pair_bid(a: i32, b: i32, idx: u32) -> u32 {
+  return (pair_heaviness(a, b) << 26u) | ((idx * 0x00f1bbcdu) & 0x03ffffffu);
+}
+fn contact_shape_pair(c: u32) -> vec2u {
+  let c4 = contacts[c * 5u + 4u];
+  return vec2u(u32(c4.z), u32(c4.w));
+}
+
+// First-fit coloring of wkey[0..n) in order (0xffffffff: skip), on thread 0.
+// When exact < NCOL (some bodies overflow into mass-splitting batches), color in descending
+// reduced-mass heaviness order and keep consecutive contacts of the same shape pair grouped as
+// one run while interleaving distinct shape pairs (PR #111).
 fn color_in_order(tid: u32, n: u32, exact: u32, base: u32) {
   workgroupBarrier();
   if (tid == 0u) {
-    for (var i = 0u; i < n; i++) {
-      let key = wkey[i];
-      if (key != 0xffffffffu) { wcol[i] = first_free_color(i32(key & 0xffffu) - 1, i32(key >> 16u) - 1, exact, base + i); }
+    if (exact >= NCOL) {
+      for (var i = 0u; i < n; i++) {
+        let key = wkey[i];
+        if (key != 0xffffffffu) { wcol[i] = first_free_color(i32(key & 0xffffu) - 1, i32(key >> 16u) - 1, exact, base + i); }
+      }
+    } else {
+      var hmask_lo = 0u;
+      var hmask_hi = 0u;
+      for (var i = 0u; i < n; i++) {
+        let key = wkey[i];
+        if (key == 0xffffffffu) { wcol[i] = 0u; continue; }
+        let a = i32(key & 0xffffu) - 1; let b = i32(key >> 16u) - 1;
+        let h = pair_heaviness(a, b);
+        wcol[i] = h;
+        if (h < 32u) { hmask_lo |= 1u << h; } else { hmask_hi |= 1u << (h - 32u); }
+      }
+      var batch_seq = 0u;
+      loop {
+        if ((hmask_lo | hmask_hi) == 0u) { break; }
+        var h = 0u;
+        if (hmask_hi != 0u) {
+          h = 32u + (31u - countLeadingZeros(hmask_hi));
+          hmask_hi &= ~(1u << (h - 32u));
+        } else {
+          h = 31u - countLeadingZeros(hmask_lo);
+          hmask_lo &= ~(1u << h);
+        }
+        var prev_sp = vec2u(0xffffffffu, 0xffffffffu);
+        for (var i = 0u; i < n; i++) {
+          let key = wkey[i];
+          if (key == 0xffffffffu || wcol[i] != h) { continue; }
+          let c = atomicLoad(&sched[S_WALK + base + i]);
+          let sp = select(vec2u(0u, 0u), contact_shape_pair(c), c < MAXC);
+          if (any(sp != prev_sp)) { batch_seq++; prev_sp = sp; }
+          let a = i32(key & 0xffffu) - 1; let b = i32(key >> 16u) - 1;
+          wcol[i] = first_free_color(a, b, exact, ((batch_seq * 0x00f1bbcdu) & 0x03ffffffu) + i);
+        }
+      }
     }
   }
   workgroupBarrier();
@@ -171,6 +257,24 @@ fn uf_find(n: u32) -> u32 {
   return r;
 }
 var<workgroup> wufchg: atomic<u32>;
+// Displacement-based sleeping helpers (sleep_motion_threshold): mass-weighted mean squared
+// displacement of a rigid body's material points between two poses.
+fn sleep_material_displacement_sq(startCom: vec3f, startRot: vec4f, endCom: vec3f, endRot: vec4f, inertia: mat3x3f, invMass: f32) -> f32 {
+  let delta = endCom - startCom;
+  let qa = vec4f(-startRot.xyz, startRot.w);
+  let qv = qa.w * endRot.xyz + endRot.w * qa.xyz + cross(qa.xyz, endRot.xyz);
+  let chord = 2.0 * qv;
+  return dot(delta, delta) + invMass * dot(chord, inertia * chord);
+}
+fn sleep_first_order_displacement_sq(linVel: vec3f, localAngVel: vec3f, dt: f32, inertia: mat3x3f, invMass: f32) -> f32 {
+  let delta = linVel * dt;
+  let rot = localAngVel * dt;
+  return dot(delta, delta) + invMass * dot(rot, inertia * rot);
+}
+fn sleep_displacement_quiet(dispSq: f32, thresholdSq: f32) -> bool {
+  return dispSq >= 0.0 && dispSq < thresholdSq;
+}
+
 // Sleep islands over contacts, in parallel: roots hook to the smaller root (atomicMin) and paths
 // are compressed until no contact joins two islands, so each island's root is its lowest node, as
 // in a serial union-find. Island flags (OR over members) land on the root: 1 supported, 2 vetoed
@@ -208,7 +312,27 @@ fn sleep_islands(tid: u32) {
     if (n < NB) {
       if (body_kind(i32(n)) != 1u) { continue; }
       if (art[A_SLP + n * 4u + 1u] < 0.5) {
-        moving = length(vel[n * 2u].xyz) > F_SLEEP_LIN || length(vel[n * 2u + 1u].xyz) > F_SLEEP_ANG;
+        let lin = vel[n * 2u].xyz;
+        let ang = vel[n * 2u + 1u].xyz;
+${sleepMotion ? `        let invMass = body_inv_mass(i32(n));
+        if (invMass > 0.0) {
+          let po = A_SLP_POSE + n * 8u;
+          let comWorld = poses[P_BODY + n * 2u].xyz;
+          let bodyRot = poses[P_BODY + n * 2u + 1u];
+          let I = body_inertia(i32(n));
+          var dispSq = 0.0;
+          if (art[po + 3u] > 0.5) {
+            let refCom = vec3f(art[po], art[po + 1u], art[po + 2u]);
+            let refRot = vec4f(art[po + 4u], art[po + 5u], art[po + 6u], art[po + 7u]);
+            dispSq = sleep_material_displacement_sq(refCom, refRot, comWorld, bodyRot, I, invMass);
+          } else {
+            dispSq = sleep_first_order_displacement_sq(lin, qinvrot(bodyRot, ang), P.dt, I, invMass);
+          }
+          let fin = dot(lin, lin) >= 0.0 && dot(ang, ang) >= 0.0;
+          moving = !fin || !sleep_displacement_quiet(dispSq, F_SLEEP_MOTION * F_SLEEP_MOTION);
+        } else {
+          moving = length(lin) > F_SLEEP_LIN || length(ang) > F_SLEEP_ANG;
+        }` : `        moving = length(lin) > F_SLEEP_LIN || length(ang) > F_SLEEP_ANG;`}
       }
       veto = P.pick_target.w > 0.5 && u32(P.pick_local.w) == n;
     } else {
@@ -217,8 +341,29 @@ fn sleep_islands(tid: u32) {
       for (var k = 0u; k < ai.y; k++) {
         let l = ai.x + k;
         let v = ldsv(lo(l) + L_V);
-        if (art[A_SLP + n * 4u + 1u] < 0.5 && (length(v.l) > F_SLEEP_LIN || length(v.a) > F_SLEEP_ANG)) { moving = true; }
-        if (P.pick_target.w > 0.5 && u32(P.pick_local.w) == u32(link_body(l))) { veto = true; }
+        let b = u32(link_body(l));
+        if (art[A_SLP + n * 4u + 1u] < 0.5) {
+${sleepMotion ? `          let invMass = body_inv_mass(i32(b));
+          if (invMass > 0.0) {
+            let po = A_SLP_POSE + b * 8u;
+            let comWorld = poses[P_BODY + b * 2u].xyz;
+            let bodyRot = poses[P_BODY + b * 2u + 1u];
+            let I = body_inertia(i32(b));
+            var dispSq = 0.0;
+            if (art[po + 3u] > 0.5) {
+              let refCom = vec3f(art[po], art[po + 1u], art[po + 2u]);
+              let refRot = vec4f(art[po + 4u], art[po + 5u], art[po + 6u], art[po + 7u]);
+              dispSq = sleep_material_displacement_sq(refCom, refRot, comWorld, bodyRot, I, invMass);
+            } else {
+              dispSq = sleep_first_order_displacement_sq(v.l, qinvrot(bodyRot, v.a), P.dt, I, invMass);
+            }
+            let fin = dot(v.l, v.l) >= 0.0 && dot(v.a, v.a) >= 0.0;
+            if (!fin || !sleep_displacement_quiet(dispSq, F_SLEEP_MOTION * F_SLEEP_MOTION)) { moving = true; }
+          } else if (length(v.l) > F_SLEEP_LIN || length(v.a) > F_SLEEP_ANG) {
+            moving = true;
+          }` : `          if (length(v.l) > F_SLEEP_LIN || length(v.a) > F_SLEEP_ANG) { moving = true; }`}
+        }
+        if (P.pick_target.w > 0.5 && u32(P.pick_local.w) == b) { veto = true; }
       }
       for (var d = ai.z; d < ai.z + ai.w; d++) { let dr = dof_drive(d); if (dr.y > 0.0 || dr.z > 0.0) { veto = true; } }
       if (art_has_constraint(n - NB)) { veto = true; }
@@ -236,6 +381,27 @@ fn sleep_islands(tid: u32) {
     var age = art[A_SLP + n * 4u];
     if ((f & 2u) != 0u || (f & 1u) == 0u) { age = 0.0; } else { age = min(age + P.dt, F_SLEEP_TIME); }
     art[A_SLP + n * 4u] = age;
+${sleepMotion ? `    if (n < NB) {
+      let po = A_SLP_POSE + n * 8u;
+      if (age == 0.0 || art[po + 3u] < 0.5) {
+        let comWorld = poses[P_BODY + n * 2u].xyz;
+        let bodyRot = poses[P_BODY + n * 2u + 1u];
+        art[po] = comWorld.x; art[po + 1u] = comWorld.y; art[po + 2u] = comWorld.z; art[po + 3u] = 1.0;
+        art[po + 4u] = bodyRot.x; art[po + 5u] = bodyRot.y; art[po + 6u] = bodyRot.z; art[po + 7u] = bodyRot.w;
+      }
+    } else {
+      let ai = art_info(n - NB);
+      for (var k = 0u; k < ai.y; k++) {
+        let b = u32(link_body(ai.x + k));
+        let po = A_SLP_POSE + b * 8u;
+        if (age == 0.0 || art[po + 3u] < 0.5) {
+          let comWorld = poses[P_BODY + b * 2u].xyz;
+          let bodyRot = poses[P_BODY + b * 2u + 1u];
+          art[po] = comWorld.x; art[po + 1u] = comWorld.y; art[po + 2u] = comWorld.z; art[po + 3u] = 1.0;
+          art[po + 4u] = bodyRot.x; art[po + 5u] = bodyRot.y; art[po + 6u] = bodyRot.z; art[po + 7u] = bodyRot.w;
+        }
+      }
+    }` : ''}
     if (age < F_SLEEP_TIME) { atomicOr(&sched[S_UFF + r], 4u); }
   }
   storageBarrier(); workgroupBarrier();
@@ -315,10 +481,12 @@ fn unit_of(p: u32, nu: u32) -> u32 {
 }
 
 // Contact torsion (steel:min_torsional_patch_radius): one spin row per articulated unit about the
-// normal of its touching coplanar cluster, budgeted by r * (mu * N - sliding). The header lives in
-// the unit's first row: (Ma lin, mu), (Ma ang, 1/K), (Mb lin, spin impulse), (Mb ang, r), (n, member).
+// normal of its touching coplanar cluster, budgeted by r * (mu * N - sliding).
+// When SPARSE_TORS == 0, the header lives in the unit's first row at TO.
+// When SPARSE_TORS == 1 (PR #97), active torsion headers live in a compact sparse table at A_TORS
+// indexed by sched[S_UTORS + sp], and per-contact membership lives in sched[S_TMEM + row].
 fn build_torsion(sp: u32) {
-  let st = atomicLoad(&sched[S_USTART + sp]);
+${sparseTors ? '  atomicStore(&sched[S_UTORS + sp], 0xffffffffu);\n' : ''}  let st = atomicLoad(&sched[S_USTART + sp]);
   let n = min(atomicLoad(&sched[S_USIZE + sp]), MAXC - min(st, MAXC));
   if (n == 0u) { return; }
   let pair = atomicLoad(&sched[S_UKEY + sp]);
@@ -327,7 +495,31 @@ fn build_torsion(sp: u32) {
   let art_u = (a >= 0 && body_kind(a) >= 2u) || (b >= 0 && body_kind(b) >= 2u);
   var seed = st;
   for (var i = st; i < st + n; i++) { if (rows[i * ROWS + 1u].w < rows[seed * ROWS + 1u].w) { seed = i; } }
-  let ns = rows[seed * ROWS].xyz; let ps = rows[seed * ROWS + TO + 4u].xyz;
+  let ns = rows[seed * ROWS].xyz;
+${sparseTors ? `  let kept = S_KEPT + atomicLoad(&sched[S_OSTART + sp]) - st;
+  let ps = contacts[atomicLoad(&sched[kept + seed]) * 5u].xyz;
+  var r = 0.0;
+  for (var i = st; i < st + n; i++) {
+    let o = i * ROWS;
+    let ci = atomicLoad(&sched[kept + i]);
+    let pi = contacts[ci * 5u].xyz;
+    let member = art_u && rows[o + 6u].w <= 0.0 && dot(rows[o].xyz, ns) >= 0.995 && abs(dot(pi - ps, ns)) <= 0.002;
+    if (member) { r = max(r, contacts[ci * 5u + 3u].w); }
+    atomicStore(&sched[S_TMEM + i], select(0u, 1u, member));
+  }
+  let mu = rows[seed * ROWS + 2u].w;
+  if (r <= 0.0 || mu <= 0.0) { return; }
+  let ts = atomicAdd(&sched[S_META + 6u], 1u);
+  if (ts >= MAXTORS) { return; }
+  atomicStore(&sched[S_UTORS + sp], ts);
+  let Ma = body_response(a, vec3f(0.0), -ns); let Mb = body_response(b, vec3f(0.0), ns);
+  let k = dot(-ns, Ma[1]) + dot(ns, Mb[1]);
+  let tb = A_TORS + ts * 20u;
+  st3(tb, Ma[0]); art[tb + 3u] = mu;
+  st3(tb + 4u, Ma[1]); art[tb + 7u] = select(0.0, 1.0 / (k + F_CFM), k > 1e-12);
+  st3(tb + 8u, Mb[0]); art[tb + 11u] = 0.0;
+  st3(tb + 12u, Mb[1]); art[tb + 15u] = r;
+  st3(tb + 16u, ns); art[tb + 19u] = f32(atomicLoad(&sched[S_TMEM + st]));` : `  let ps = rows[seed * ROWS + TO + 4u].xyz;
   var r = 0.0;
   for (var i = st; i < st + n; i++) {
     let o = i * ROWS;
@@ -344,11 +536,96 @@ fn build_torsion(sp: u32) {
   rows[L + TO + 1u] = vec4f(Ma[1], select(0.0, 1.0 / (k + F_CFM), k > 1e-12));
   rows[L + TO + 2u] = vec4f(Mb[0], 0.0);
   rows[L + TO + 3u] = vec4f(Mb[1], r);
-  rows[L + TO + 4u] = vec4f(ns, lead);
+  rows[L + TO + 4u] = vec4f(ns, lead);`}
+}
+
+// Order-preserving float <-> u32 conversion for parallel min/max reductions (PR #57).
+fn sortable_float(f: f32) -> u32 {
+  let bits = bitcast<u32>(f);
+  return bits ^ select(0x80000000u, 0xffffffffu, (bits >> 31u) != 0u);
+}
+fn unsortable_float(u: u32) -> f32 {
+  return bitcast<f32>(u ^ select(0xffffffffu, 0x80000000u, (u >> 31u) != 0u));
 }
 
 // The unshared friction coefficients of a contact's two shapes, in body-pair order.
 fn contact_shape_mu(c: u32) -> vec2f { return contacts[MAXC * 5u + c].xy; }
+
+// Seed key for patch region selection: deepest gap phi under compliance (PR #80), else rhs.
+fn patch_seed_key(i: u32) -> f32 {
+  return select(rows[i * ROWS + 1u].w, rows[i * ROWS + 6u].w, COMPL == 1u);
+}
+
+fn finalize_patch_anchor(
+  i: u32, k: u32, na: u32, a: i32, b: i32, pair: u32,
+  ca: vec3f, cb: vec3f, qa: vec4f, r: f32, loc: vec3f, load: f32,
+) {
+  let o = i * ROWS;
+  let nn = rows[o].xyz; let t1 = rows[o + 1u].xyz; let t2 = rows[o + 2u].xyz;
+  let fra = loc - ca; let frb = loc - cb;
+  var Ma: array<array<vec3f, 2>, 2>; var Mb: array<array<vec3f, 2>, 2>;
+  let dirs = array<vec3f, 2>(t1, t2);
+  for (var q = 0u; q < 2u; q++) {
+    Ma[q] = body_response(a, -dirs[q], -cross(fra, dirs[q]));
+    Mb[q] = body_response(b, dirs[q], cross(frb, dirs[q]));
+    rows[o + 11u + q * 4u] = vec4f(Ma[q][0], 0.0); rows[o + 12u + q * 4u] = vec4f(Ma[q][1], 0.0);
+    rows[o + 13u + q * 4u] = vec4f(Mb[q][0], 0.0); rows[o + 14u + q * 4u] = vec4f(Mb[q][1], 0.0);
+  }
+  var K: array<f32, 4>;
+  for (var x = 0u; x < 2u; x++) {
+    for (var y = 0u; y < 2u; y++) {
+      let d = dirs[x];
+      K[x * 2u + y] = dot(-d, Ma[y][0]) + dot(-cross(fra, d), Ma[y][1]) + dot(d, Mb[y][0]) + dot(cross(frb, d), Mb[y][1]);
+    }
+  }
+  let ks = max(K[0] + K[3], 1e-30);
+  let k00 = K[0] + 1e-6 * ks; let k01 = 0.5 * (K[1] + K[2]); let k11 = K[3] + 1e-6 * ks;
+  let det = k00 * k11 - k01 * k01;
+  rows[o + 5u] = vec4f(k11 / det, -k01 / det, k00 / det, rows[o + 5u].w);
+  rows[o + 2u] = vec4f(t2, rows[o + 2u].w / f32(na));
+  let rbase = AK + P.parity * AH;
+  var e = vec3f(0.0);
+  var imp = vec3f(0.0); var carried = false;
+  var best = 4.0 * r * r;
+  for (var kk = 0u; kk < 2u; kk++) {
+    var h = anchor_hash(pair, kk) % AH;
+    for (var probe = 0u; probe < 32u; probe++) {
+      let key = atomicLoad(&warm[rbase + h]);
+      if (key == 0u) { break; }
+      let vo = AV + (P.parity * AH + h) * AVN;
+      if (key == anchor_hash(pair, kk) && atomicLoad(&warm[vo]) == pair && atomicLoad(&warm[vo + 1u]) == kk) {
+        let ll = vec3f(bitcast<f32>(atomicLoad(&warm[vo + 2u])), bitcast<f32>(atomicLoad(&warm[vo + 3u])), bitcast<f32>(atomicLoad(&warm[vo + 4u])));
+        let el = vec3f(bitcast<f32>(atomicLoad(&warm[vo + 5u])), bitcast<f32>(atomicLoad(&warm[vo + 6u])), bitcast<f32>(atomicLoad(&warm[vo + 7u])));
+        let prev = ca + qrot(qa, ll);
+        let dl = prev - loc;
+        if (dot(dl, dl) <= best && abs(dot(dl, nn)) <= 0.05 * r) {
+          var ew = qrot(qa, el);
+          let on = qrot(qa, vec3f(bitcast<f32>(atomicLoad(&warm[vo + 11u])), bitcast<f32>(atomicLoad(&warm[vo + 12u])), bitcast<f32>(atomicLoad(&warm[vo + 13u]))));
+          let cs = dot(on, nn);
+          if (cs > 0.0) { let ax = cross(on, nn); let ce = cross(ax, ew); ew += ce + cross(ax, ce) / (1.0 + cs); }
+          ew -= nn * dot(nn, ew);
+          if (dot(ew, ew) <= 0.01 * r * r) {
+            e = ew; best = dot(dl, dl); carried = true;
+            imp = qrot(qa, vec3f(bitcast<f32>(atomicLoad(&warm[vo + 8u])), bitcast<f32>(atomicLoad(&warm[vo + 9u])), bitcast<f32>(atomicLoad(&warm[vo + 10u]))));
+          }
+        }
+        break;
+      }
+      h = (h + 1u) % AH;
+    }
+  }
+  if (P.warm_scale > 0.0) {
+    var lw = rows[o + 6u].yz;
+    if (carried) { lw = vec2f(dot(imp, t1), dot(imp, t2)) * P.warm_scale; }
+    let rad = max(rows[o + 2u].w * load, 0.0);
+    if (length(lw) > rad) { lw *= rad / length(lw); }
+    rows[o + 6u] = vec4f(rows[o + 6u].x, lw, rows[o + 6u].w);
+  }
+  rows[o + PO] = vec4f(fra, 2.0);
+  rows[o + PO + 1u] = vec4f(frb, f32(k));
+  rows[o + PO + 2u] = vec4f(e, 0.0);
+  rows[o + PO + 3u] = vec4f(qinvrot(qa, fra), bitcast<f32>(pair));
+}
 
 fn build_patch(sp: u32) {
   let st = atomicLoad(&sched[S_USTART + sp]);
@@ -361,35 +638,43 @@ fn build_patch(sp: u32) {
   if (b >= 0) { cb = poses[P_BODY + u32(b) * 2u].xyz; }
   let r = max(min(body_radius(a), body_radius(b)), 1e-4);
   var seed = st;
-  for (var i = st; i < st + n; i++) { if (rows[i * ROWS + 1u].w < rows[seed * ROWS + 1u].w) { seed = i; } }
+  var seed_v = patch_seed_key(st);
+  for (var i = st + 1u; i < st + n; i++) {
+    let v = patch_seed_key(i);
+    if (v < seed_v) { seed_v = v; seed = i; }
+  }
   let ns = rows[seed * ROWS].xyz;
   let kept = S_KEPT + atomicLoad(&sched[S_OSTART + sp]) - st;
   let mu_seed = contact_shape_mu(atomicLoad(&sched[kept + seed]));
   // Region members lose their own friction; the first anchor is the lexicographically smallest point.
   var first = seed;
+  var mcnt = 0u;
+  var load = 0.0;
   for (var i = st; i < st + n; i++) {
     let o = i * ROWS;
-    // Steel's region rule: agreeing normal and shape coefficients, coplanar with the seed and within
-    // two body radii.
     let dseed = rows[o + PO + 2u].xyz - rows[seed * ROWS + PO + 2u].xyz;
     if (dot(rows[o].xyz, ns) < 0.995 || any(contact_shape_mu(atomicLoad(&sched[kept + i])) != mu_seed)
         || abs(dot(dseed, ns)) > 0.02 * r || length(dseed) > 2.0 * r) { continue; }
     rows[o + PO].w = 0.0;
+    mcnt++;
+    load += rows[o + 6u].x;
     let p = rows[o + PO + 2u].xyz; let pf = rows[first * ROWS + PO + 2u].xyz;
     if (p.x < pf.x || (p.x == pf.x && (p.y < pf.y || (p.y == pf.y && p.z < pf.z)))) { first = i; }
   }
-  let pf = rows[first * ROWS + PO + 2u].xyz;
-  var second = first; var far = 1e-8 * r * r;
-  for (var i = st; i < st + n; i++) {
-    if (rows[i * ROWS + PO].w != 0.0) { continue; }
-    let d = rows[i * ROWS + PO + 2u].xyz - pf;
-    if (dot(d, d) > far) { far = dot(d, d); second = i; }
+  var second = first;
+  if (mcnt > 1u) {
+    let pf = rows[first * ROWS + PO + 2u].xyz;
+    var far = 1e-8 * r * r;
+    for (var i = st; i < st + n; i++) {
+      if (rows[i * ROWS + PO].w != 0.0) { continue; }
+      let d = rows[i * ROWS + PO + 2u].xyz - pf;
+      if (dot(d, d) > far) { far = dot(d, d); second = i; }
+    }
   }
   let na = select(1u, 2u, second != first);
   var loc0 = rows[first * ROWS + PO + 2u].xyz; var loc1 = rows[second * ROWS + PO + 2u].xyz;
   if (na == 2u) {
-    // Steel's placement: along the footprint's principal axis, each anchor at an axial extreme with
-    // the transverse offset and height of the members near that end (no diagonal couple on a strip).
+    let pf = rows[first * ROWS + PO + 2u].xyz;
     var t0 = cross(ns, vec3f(1.0, 0.0, 0.0));
     if (dot(t0, t0) < 1e-6) { t0 = cross(ns, vec3f(0.0, 1.0, 0.0)); }
     t0 = normalize(t0); let t1 = normalize(cross(ns, t0));
@@ -432,87 +717,185 @@ fn build_patch(sp: u32) {
       loc1 += dot(e1 - centroid, across) * across + dot(e1 - centroid, ns) * ns;
     }
   }
-  // Members keep no friction of their own; anchors keep their contact-matched warm start.
-  var load = 0.0;
   for (var i = st; i < st + n; i++) {
     if (rows[i * ROWS + PO].w != 0.0) { continue; }
-    load += rows[i * ROWS + 6u].x;
     if (i != first && !(na == 2u && i == second)) { rows[i * ROWS + 6u] = vec4f(rows[i * ROWS + 6u].x, 0.0, 0.0, rows[i * ROWS + 6u].w); }
   }
-  let rbase = AK + P.parity * AH;
   for (var k = 0u; k < na; k++) {
-    let i = select(first, second, k == 1u);
-    let o = i * ROWS;
-    let loc = select(loc0, loc1, k == 1u);
-    let nn = rows[o].xyz; let t1 = rows[o + 1u].xyz; let t2 = rows[o + 2u].xyz;
-    let fra = loc - ca; let frb = loc - cb;
-    // Tangent rows at the anchor.
-    var Ma: array<array<vec3f, 2>, 2>; var Mb: array<array<vec3f, 2>, 2>;
-    let dirs = array<vec3f, 2>(t1, t2);
-    for (var q = 0u; q < 2u; q++) {
-      Ma[q] = body_response(a, -dirs[q], -cross(fra, dirs[q]));
-      Mb[q] = body_response(b, dirs[q], cross(frb, dirs[q]));
-      rows[o + 11u + q * 4u] = vec4f(Ma[q][0], 0.0); rows[o + 12u + q * 4u] = vec4f(Ma[q][1], 0.0);
-      rows[o + 13u + q * 4u] = vec4f(Mb[q][0], 0.0); rows[o + 14u + q * 4u] = vec4f(Mb[q][1], 0.0);
-    }
-    var K: array<f32, 4>;
-    for (var x = 0u; x < 2u; x++) {
-      for (var y = 0u; y < 2u; y++) {
-        let d = dirs[x];
-        K[x * 2u + y] = dot(-d, Ma[y][0]) + dot(-cross(fra, d), Ma[y][1]) + dot(d, Mb[y][0]) + dot(cross(frb, d), Mb[y][1]);
-      }
-    }
-    let ks = max(K[0] + K[3], 1e-30);
-    let k00 = K[0] + 1e-6 * ks; let k01 = 0.5 * (K[1] + K[2]); let k11 = K[3] + 1e-6 * ks;
-    let det = k00 * k11 - k01 * k01;
-    rows[o + 5u] = vec4f(k11 / det, -k01 / det, k00 / det, rows[o + 5u].w);
-    rows[o + 2u] = vec4f(t2, rows[o + 2u].w / f32(na));
-    // Displacement carried from the matching anchor of the previous step.
-    var e = vec3f(0.0);
-    var imp = vec3f(0.0); var carried = false;
-    var best = 4.0 * r * r;
-    for (var kk = 0u; kk < 2u; kk++) {
-      var h = anchor_hash(pair, kk) % AH;
-      for (var probe = 0u; probe < 32u; probe++) {
-        let key = atomicLoad(&warm[rbase + h]);
-        if (key == 0u) { break; }
-        let vo = AV + (P.parity * AH + h) * AVN;
-        if (key == anchor_hash(pair, kk) && atomicLoad(&warm[vo]) == pair && atomicLoad(&warm[vo + 1u]) == kk) {
-          let ll = vec3f(bitcast<f32>(atomicLoad(&warm[vo + 2u])), bitcast<f32>(atomicLoad(&warm[vo + 3u])), bitcast<f32>(atomicLoad(&warm[vo + 4u])));
-          let el = vec3f(bitcast<f32>(atomicLoad(&warm[vo + 5u])), bitcast<f32>(atomicLoad(&warm[vo + 6u])), bitcast<f32>(atomicLoad(&warm[vo + 7u])));
-          let prev = ca + qrot(qa, ll);
-          let dl = prev - loc;
-          if (dot(dl, dl) <= best && abs(dot(dl, nn)) <= 0.05 * r) {
-            // Parallel transport onto the current tangent plane keeps the spring's length (Steel).
-            var ew = qrot(qa, el);
-            let on = qrot(qa, vec3f(bitcast<f32>(atomicLoad(&warm[vo + 11u])), bitcast<f32>(atomicLoad(&warm[vo + 12u])), bitcast<f32>(atomicLoad(&warm[vo + 13u]))));
-            let cs = dot(on, nn);
-            if (cs > 0.0) { let ax = cross(on, nn); let ce = cross(ax, ew); ew += ce + cross(ax, ce) / (1.0 + cs); }
-            ew -= nn * dot(nn, ew);
-            if (dot(ew, ew) <= 0.01 * r * r) {
-              e = ew; best = dot(dl, dl); carried = true;
-              imp = qrot(qa, vec3f(bitcast<f32>(atomicLoad(&warm[vo + 8u])), bitcast<f32>(atomicLoad(&warm[vo + 9u])), bitcast<f32>(atomicLoad(&warm[vo + 10u]))));
-            }
-          }
-          break;
-        }
-        h = (h + 1u) % AH;
-      }
-    }
-    // Warm start (Steel's seed_patch_impulses): the carried anchor impulse, else the contact's,
-    // projected onto the anchor's share of the region's cone.
-    if (P.warm_scale > 0.0) {
-      var lw = rows[o + 6u].yz;
-      if (carried) { lw = vec2f(dot(imp, t1), dot(imp, t2)) * P.warm_scale; }
-      let rad = max(rows[o + 2u].w * load, 0.0);
-      if (length(lw) > rad) { lw *= rad / length(lw); }
-      rows[o + 6u] = vec4f(rows[o + 6u].x, lw, rows[o + 6u].w);
-    }
-    rows[o + PO] = vec4f(fra, 2.0);
-    rows[o + PO + 1u] = vec4f(frb, f32(k));
-    rows[o + PO + 2u] = vec4f(e, 0.0);
-    rows[o + PO + 3u] = vec4f(qinvrot(qa, fra), bitcast<f32>(pair));
+    finalize_patch_anchor(select(first, second, k == 1u), k, na, a, b, pair, ca, cb, qa, r, select(loc0, loc1, k == 1u), load);
   }
+}
+
+// Cooperative workgroup-parallel patch builder for large multi-hull units (n > 32, PR #57).
+// Eliminates single-thread O(n) stalls on curved/dense patches while producing identical anchors.
+fn build_patch_cooperative(tid: u32, sp: u32) {
+  let st = atomicLoad(&sched[S_USTART + sp]);
+  let n = min(atomicLoad(&sched[S_USIZE + sp]), MAXC - min(st, MAXC));
+  if (n == 0u) { return; }
+  let pair = atomicLoad(&sched[S_UKEY + sp]);
+  let a = i32(pair & 0xffffu) - 1; let b = i32(pair >> 16u) - 1;
+  var ca = vec3f(0.0); var cb = vec3f(0.0); var qa = vec4f(0.0, 0.0, 0.0, 1.0);
+  if (a >= 0) { ca = poses[P_BODY + u32(a) * 2u].xyz; qa = poses[P_BODY + u32(a) * 2u + 1u]; }
+  if (b >= 0) { cb = poses[P_BODY + u32(b) * 2u].xyz; }
+  let r = max(min(body_radius(a), body_radius(b)), 1e-4);
+  let kept = S_KEPT + atomicLoad(&sched[S_OSTART + sp]) - st;
+  // 1. Parallel seed reduction (minimum patch_seed_key, tie-break lowest index).
+  var best_v = 1e30; var best_i = st;
+  for (var i = st + tid; i < st + n; i += WG) {
+    let v = patch_seed_key(i);
+    if (v < best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
+  }
+  wscan[tid] = sortable_float(best_v);
+  wkey[tid] = best_i;
+  workgroupBarrier();
+  for (var off = WG / 2u; off > 0u; off >>= 1u) {
+    if (tid < off) {
+      let ov = wscan[tid + off]; let oi = wkey[tid + off];
+      if (ov < wscan[tid] || (ov == wscan[tid] && oi < wkey[tid])) { wscan[tid] = ov; wkey[tid] = oi; }
+    }
+    workgroupBarrier();
+  }
+  if (tid == 0u) { wpatch_u[0] = wkey[0]; }
+  workgroupBarrier();
+  let seed = wpatch_u[0];
+  let ns = rows[seed * ROWS].xyz;
+  let ps = rows[seed * ROWS + PO + 2u].xyz;
+  let mu_seed = contact_shape_mu(atomicLoad(&sched[kept + seed]));
+  // 2. Parallel membership mark + lexicographically smallest point + load sum.
+  var loc_first = seed;
+  var loc_pf = ps;
+  var loc_cnt = 0u;
+  var loc_load = 0.0;
+  for (var i = st + tid; i < st + n; i += WG) {
+    let o = i * ROWS;
+    let p = rows[o + PO + 2u].xyz;
+    let dseed = p - ps;
+    if (dot(rows[o].xyz, ns) < 0.995 || any(contact_shape_mu(atomicLoad(&sched[kept + i])) != mu_seed)
+        || abs(dot(dseed, ns)) > 0.02 * r || length(dseed) > 2.0 * r) { continue; }
+    rows[o + PO].w = 0.0;
+    loc_cnt++;
+    loc_load += rows[o + 6u].x;
+    if (p.x < loc_pf.x || (p.x == loc_pf.x && (p.y < loc_pf.y || (p.y == loc_pf.y && p.z < loc_pf.z)))) {
+      loc_first = i; loc_pf = p;
+    }
+  }
+  wkey[tid] = loc_first;
+  wscan[tid] = loc_cnt;
+  wcol[tid] = bitcast<u32>(loc_load);
+  workgroupBarrier();
+  for (var off = WG / 2u; off > 0u; off >>= 1u) {
+    if (tid < off) {
+      wscan[tid] += wscan[tid + off];
+      wcol[tid] = bitcast<u32>(bitcast<f32>(wcol[tid]) + bitcast<f32>(wcol[tid + off]));
+      let oi = wkey[tid + off];
+      let op = rows[oi * ROWS + PO + 2u].xyz;
+      let cp = rows[wkey[tid] * ROWS + PO + 2u].xyz;
+      if (op.x < cp.x || (op.x == cp.x && (op.y < cp.y || (op.y == cp.y && op.z < cp.z)))) { wkey[tid] = oi; }
+    }
+    workgroupBarrier();
+  }
+  if (tid == 0u) {
+    wpatch_u[1] = wkey[0];
+    wpatch_u[2] = wscan[0];
+    wpatch_f[0] = bitcast<f32>(wcol[0]);
+  }
+  workgroupBarrier();
+  var first = wpatch_u[1];
+  let mcnt = wpatch_u[2];
+  let load = wpatch_f[0];
+  let pf = rows[first * ROWS + PO + 2u].xyz;
+  // 3. Parallel farthest-point reduction (skipped when mcnt <= 1).
+  var second = first;
+  if (mcnt > 1u) {
+    var far = 1e-8 * r * r;
+    var loc_sec = first;
+    for (var i = st + tid; i < st + n; i += WG) {
+      if (rows[i * ROWS + PO].w != 0.0) { continue; }
+      let d = rows[i * ROWS + PO + 2u].xyz - pf;
+      let dd = dot(d, d);
+      if (dd > far || (dd == far && i < loc_sec)) { far = dd; loc_sec = i; }
+    }
+    wscan[tid] = sortable_float(far);
+    wkey[tid] = loc_sec;
+    workgroupBarrier();
+    for (var off = WG / 2u; off > 0u; off >>= 1u) {
+      if (tid < off) {
+        let ov = wscan[tid + off]; let oi = wkey[tid + off];
+        if (ov > wscan[tid] || (ov == wscan[tid] && oi < wkey[tid])) { wscan[tid] = ov; wkey[tid] = oi; }
+      }
+      workgroupBarrier();
+    }
+    if (tid == 0u) { wpatch_u[3] = wkey[0]; }
+    workgroupBarrier();
+    second = wpatch_u[3];
+  }
+  let na = select(1u, 2u, second != first);
+  var loc0 = rows[first * ROWS + PO + 2u].xyz; var loc1 = rows[second * ROWS + PO + 2u].xyz;
+  if (na == 2u) {
+    if (tid == 0u) {
+      var t0 = cross(ns, vec3f(1.0, 0.0, 0.0));
+      if (dot(t0, t0) < 1e-6) { t0 = cross(ns, vec3f(0.0, 1.0, 0.0)); }
+      t0 = normalize(t0); let t1 = normalize(cross(ns, t0));
+      var sx = 0.0; var sy = 0.0; var sxx = 0.0; var sxy = 0.0; var syy = 0.0; var cen = vec3f(0.0); var cnt = 0.0;
+      for (var i = st; i < st + n; i++) {
+        if (rows[i * ROWS + PO].w != 0.0) { continue; }
+        let pc = rows[i * ROWS + PO + 2u].xyz; let d = pc - pf;
+        let x = dot(d, t0); let y = dot(d, t1);
+        sx += x; sy += y; sxx += x * x; sxy += x * y; syy += y * y; cen += pc; cnt += 1.0;
+      }
+      let xx = sxx - sx * sx / cnt; let xy = sxy - sx * sy / cnt; let yy = syy - sy * sy / cnt;
+      let spread = sqrt((xx - yy) * (xx - yy) + 4.0 * xy * xy);
+      if (spread > 1e-6 * (xx + yy)) {
+        let big = 0.5 * (xx + yy + spread);
+        var a2 = vec2f(xy, big - xx);
+        if (xx >= yy) { a2 = vec2f(big - yy, xy); }
+        a2 = normalize(a2);
+        let ax = a2.x * t0 + a2.y * t1;
+        var lo = 1e30; var hi = -1e30;
+        for (var i = st; i < st + n; i++) {
+          if (rows[i * ROWS + PO].w != 0.0) { continue; }
+          let pr = dot(rows[i * ROWS + PO + 2u].xyz - pf, ax);
+          if (pr < lo) { lo = pr; first = i; }
+          if (pr > hi) { hi = pr; second = i; }
+        }
+        let centroid = cen / cnt;
+        loc0 = centroid + dot(rows[first * ROWS + PO + 2u].xyz - centroid, ax) * ax;
+        loc1 = centroid + dot(rows[second * ROWS + PO + 2u].xyz - centroid, ax) * ax;
+        let across = normalize(cross(ns, ax));
+        let tol = max(1e-5 * r, 0.05 * (hi - lo));
+        var e0 = vec3f(0.0); var e1 = vec3f(0.0); var c0 = 0.0; var c1 = 0.0;
+        for (var i = st; i < st + n; i++) {
+          if (rows[i * ROWS + PO].w != 0.0) { continue; }
+          let pc = rows[i * ROWS + PO + 2u].xyz; let pr = dot(pc - pf, ax);
+          if (pr <= lo + tol) { e0 += pc; c0 += 1.0; }
+          if (pr >= hi - tol) { e1 += pc; c1 += 1.0; }
+        }
+        e0 /= max(c0, 1.0); e1 /= max(c1, 1.0);
+        loc0 += dot(e0 - centroid, across) * across + dot(e0 - centroid, ns) * ns;
+        loc1 += dot(e1 - centroid, across) * across + dot(e1 - centroid, ns) * ns;
+      }
+      wpatch_u[1] = first; wpatch_u[3] = second;
+      wpatch_f[1] = loc0.x; wpatch_f[2] = loc0.y; wpatch_f[3] = loc0.z;
+      wpatch_f[4] = loc1.x; wpatch_f[5] = loc1.y; wpatch_f[6] = loc1.z;
+    }
+    workgroupBarrier();
+    first = wpatch_u[1]; second = wpatch_u[3];
+    loc0 = vec3f(wpatch_f[1], wpatch_f[2], wpatch_f[3]);
+    loc1 = vec3f(wpatch_f[4], wpatch_f[5], wpatch_f[6]);
+  }
+  // 5. Parallel warm-start clear on non-anchor region members.
+  for (var i = st + tid; i < st + n; i += WG) {
+    if (rows[i * ROWS + PO].w != 0.0) { continue; }
+    if (i != first && !(na == 2u && i == second)) {
+      rows[i * ROWS + 6u] = vec4f(rows[i * ROWS + 6u].x, 0.0, 0.0, rows[i * ROWS + 6u].w);
+    }
+  }
+  storageBarrier(); workgroupBarrier();
+  // 6. Build the 1 or 2 anchors in parallel across threads 0..na-1.
+  if (tid < na) {
+    finalize_patch_anchor(select(first, second, tid == 1u), tid, na, a, b, pair, ca, cb, qa, r, select(loc0, loc1, tid == 1u), load);
+  }
+  storageBarrier(); workgroupBarrier();
 }
 
 const UNIT_HEAD: u32 = 1u;
@@ -575,6 +958,37 @@ fn row_weight(phi: f32) -> f32 {
   return 1.0 / (1.0 + P.reg);
 }
 
+// Critically-damped contact_hertz weights (origin/feat/contact-hertz): maps physical contact
+// frequency [Hz] to (contact_beta, closed_weight) capped by Nyquist, shared-sample, and PGS
+// slow-mode stability bounds. Falls back to (P.beta, row_weight(0.0)) when HERTZ == 0 or hertz <= 0.
+fn contact_hertz_weights(hertz: f32, dt: f32, iterations: u32) -> vec2f {
+  if (HERTZ == 0u || hertz <= 0.0 || dt <= 0.0 || iterations == 0u) {
+    return vec2f(P.beta, row_weight(0.0));
+  }
+  let pi = 3.141592653589793;
+  let samples = f32(max(SAMPLE_SUBSTEPS, 1u));
+  var lo = 0.0;
+  var hi = min(min(pi, 4.0 * pi / samples), 2.0 * pi * hertz * dt);
+  let damping = 2.0 * max(F_CONTACT_DAMPING, 0.0);
+  let relax = f32(VELITERS);
+  var x = hi;
+  for (var it = 0u; it < 30u; it++) {
+    let a = x * (damping + x);
+    let w = a / (1.0 + a);
+    let retained = pow(w, f32(iterations));
+    if (x * x * retained <= a * (1.0 - retained) + relax) {
+      lo = x;
+      if (lo == hi) { break; }
+    } else {
+      hi = x;
+    }
+    x = 0.5 * (lo + hi);
+  }
+  if (lo <= 0.0) { return vec2f(0.0, 0.0); }
+  let a = lo * (damping + lo);
+  return vec2f(lo / (damping + lo), a / (1.0 + a));
+}
+
 @compute @workgroup_size(PWG)
 fn main(@builtin(local_invocation_index) tid: u32) {
   // Phase 0: clear unit hash and the warm table being written this substep; drive commands.
@@ -585,7 +999,12 @@ fn main(@builtin(local_invocation_index) tid: u32) {
   for (var i = tid; i < NBP; i += WG) { atomicStore(&wlinkhit[i], 0u); }
   for (var i = tid; i < NBP * NCOLW; i += WG) { wmask[i] = 0u; }
   for (var i = tid; i < NCOL + 2u; i += WG) { atomicStore(&wcount[i], 0u); }
-  if (tid == 0u) { atomicStore(&sched[S_META + 3u], 0u); }
+  if (tid == 0u) {
+    atomicStore(&sched[S_META + 3u], 0u);
+    atomicStore(&sched[S_META + 6u], 0u);
+    whertz = ${hertzOn ? 'contact_hertz_weights(F_CONTACT_HERTZ, P.dt, P.iterations)' : 'vec2f(P.beta, row_weight(0.0))'};
+  }
+  let hertz_w = workgroupUniformLoad(&whertz);
   if (SLEEP == 1u) { sleep_islands(tid); }
   storageBarrier(); workgroupBarrier();
   // Baked targets (60 Hz samples), interpolated at every substep so the drives see a smooth path at any substep
@@ -957,7 +1376,7 @@ fn main(@builtin(local_invocation_index) tid: u32) {
       var exact = NCOL;
       if (largest > NBATCH && NCOL > NBATCH) {
         let limit = NCOL - NBATCH;
-        let outliers = max(carrying / 50u, 1u);
+        let outliers = max(carrying / 50u, select(0u, 1u, largest > limit));
         var palette = min(largest, limit);
         var bodies_over = 0u;
         for (var k = NCOL; k >= 1u; k--) {
@@ -1090,7 +1509,7 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     if (EXTRA == 1u) {
       rows[o + PO] = vec4f(fa, 1.0); rows[o + PO + 1u] = vec4f(fb, 0.0); rows[o + PO + 2u] = vec4f(p, 0.0);
     }
-    if (TORS == 1u) { rows[o + TO + 3u] = vec4f(0.0, 0.0, 0.0, contacts[c * 5u + 3u].w); rows[o + TO + 4u] = vec4f(p, 0.0); }
+    if (TORS == 1u && SPARSE_TORS == 0u) { rows[o + TO + 3u] = vec4f(0.0, 0.0, 0.0, contacts[c * 5u + 3u].w); rows[o + TO + 4u] = vec4f(p, 0.0); }
     if (FMODE > 0u) {
       rows[o + FMO] = vec4f(K[0], 0.5 * (K[1] + K[3]), 0.5 * (K[2] + K[6]), 0.0);
       rows[o + FMO + 1u] = vec4f(K[4], 0.5 * (K[5] + K[7]), K[8], 0.0);
@@ -1102,7 +1521,7 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     var k00 = K[4] + 1e-6 * kscale + F_CFM; let k01 = 0.5 * (K[5] + K[7]); var k11 = K[8] + 1e-6 * kscale + F_CFM;
     let det = k00 * k11 - k01 * k01;
     var rhs = 0.0;
-    if (phi < 0.0) { rhs = max(P.beta * phi / P.dt, -depen_cap(a, b)); } else { rhs = F_SPEC * phi / P.dt; }
+    if (phi < 0.0) { rhs = max(hertz_w.x * phi / P.dt, -depen_cap(a, b)); } else { rhs = F_SPEC * phi / P.dt; }
     // Restitution from the pre-step closing speed; a firing row targets the rebound and stays rigid.
     let e = contacts[c * 5u + 3u].x;
     var bounce = false;
@@ -1152,7 +1571,7 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     rows[o + 4u] = vec4f(rb, f32(key >> 16u));
     // Steel regularizes a split row against its unsplit diagonal, so the split changes the step
     // and not the fixed point: w' = w d / (w d + (1 - w) d_unsplit).
-    var wrow = row_weight(phi);
+    var wrow = select(1.0, hertz_w.y, phi <= 0.0);
     if (wrow < 1.0 && ((a >= 0 && body_kind(a) == 2u) || (b >= 0 && body_kind(b) == 2u) || ma_s > 1.0 || mb_s > 1.0)) {
       let ua = body_response_unsplit(a, -n, -cross(ra, n)); let ub = body_response_unsplit(b, n, cross(rb, n));
       let du = dot(-n, ua[0]) + dot(-cross(ra, n), ua[1]) + dot(n, ub[0]) + dot(cross(rb, n), ub[1]);
@@ -1218,9 +1637,22 @@ fn main(@builtin(local_invocation_index) tid: u32) {
   }
   if (PATCH == 1u) {
     storageBarrier(); workgroupBarrier();
+    if (tid == 0u) { atomicStore(&wbig_cnt, 0u); }
+    workgroupBarrier();
     for (var sp = tid; sp < nu; sp += WG) {
       if (nsh_c > 0u && atomicLoad(&sched[S_UTC + sp]) > exact_c) { continue; }
-      build_patch(sp);
+      let n = min(atomicLoad(&sched[S_USIZE + sp]), MAXC - min(atomicLoad(&sched[S_USTART + sp]), MAXC));
+      if (n > 32u && WG <= MAXU) {
+        let idx_big = atomicAdd(&wbig_cnt, 1u);
+        if (idx_big < 64u) { wbig[idx_big] = sp; } else { build_patch(sp); }
+      } else {
+        build_patch(sp);
+      }
+    }
+    storageBarrier();
+    let nbig = min(uniform_atomic_load(tid, &wbig_cnt), 64u);
+    for (var bi = 0u; bi < nbig; bi++) {
+      build_patch_cooperative(tid, wbig[bi]);
     }
   }
   storageBarrier(); workgroupBarrier();
@@ -1322,7 +1754,7 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     let k00 = K[4] + 1e-6 * kscale + F_CFM; let k01 = 0.5 * (K[5] + K[7]); let k11 = K[8] + 1e-6 * kscale + F_CFM;
     let det = k00 * k11 - k01 * k01;
     var rhs = 0.0;
-    if (phi < 0.0) { rhs = max(P.beta * phi / P.dt, -depen_cap(a, b)); } else { rhs = F_SPEC * phi / P.dt; }
+    if (phi < 0.0) { rhs = max(hertz_w.x * phi / P.dt, -depen_cap(a, b)); } else { rhs = F_SPEC * phi / P.dt; }
     let e = contacts[c * 5u + 3u].x;
     var bounce = false;
     if (e > 0.0) {
@@ -1330,6 +1762,17 @@ fn main(@builtin(local_invocation_index) tid: u32) {
       for (var k = 0u; k < ai.w; k++) { vn0 += J[k] * art[A_QD + ai.z + k]; }
       bounce = restitution_fires(e, phi, vn0);
       if (bounce) { rhs = e * vn0; }
+    }
+    var gam = 0.0;
+    if (COMPL == 1u) {
+      let kc = contacts[c * 5u + 4u];
+      if (kc.x > 0.0) {
+        let ce = select(0.0, kc.y, phi <= 0.0);
+        let den = P.dt * kc.x + ce;
+        gam = 1.0 / (P.dt * den);
+        rhs = kc.x * phi / den;
+        if (effn > 0.0) { effn = 1.0 / (1.0 / effn + gam); }
+      }
     }
     var ln = 0.0; var lf = vec3f(0.0);
     var h = key % WH;
@@ -1352,7 +1795,8 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     art[o + 9u] = ln; art[o + 10u] = lt.x; art[o + 11u] = lt.y;
     st3(o + 12u, t1); st3(o + 15u, t2); st3(o + 18u, n);
     art[o + 21u] = 0.0;
-    art[o + 24u] = select(row_weight(phi), 1.0, bounce);
+    art[o + 23u] = gam;
+    art[o + 24u] = select(select(1.0, hertz_w.y, phi <= 0.0), 1.0, bounce);
     art[o + 22u] = select(phi, 1e30, bounce);
   }
   // Loop closures (Steel's connect rows): three point rows at the anchors' midpoint, plus two
