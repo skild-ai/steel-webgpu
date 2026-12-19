@@ -1,0 +1,1553 @@
+import { ART } from '../artwgsl.js';
+import { HEADER, MATH, BODY } from './common.js';
+
+export function solveWGSL(C) {
+  return (C.SG ? 'enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n' : '') + HEADER(C, ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'warm', 'art', 'stats']) + BODY + ART + /* wgsl */ `
+const WG: u32 = 256u;
+const VEL_Q: f32 = 2.384185791015625e-7;
+var<workgroup> tw: array<vec4f, NBP2>;   // (v, w) per body
+var<workgroup> imp: array<vec4f, NBP2>;  // accumulated (f, t) per link body
+var<workgroup> aqd: array<f32, NDP>;
+var<workgroup> wn: vec2u;
+var<workgroup> wexact: u32;
+var<workgroup> wsh: u32;
+var<workgroup> wcs: array<u32, NCOL + 2u>;
+
+fn skew(r: vec3f) -> mat3x3f {
+  return mat3x3f(vec3f(0.0, r.z, -r.y), vec3f(-r.z, 0.0, r.x), vec3f(r.y, -r.x, 0.0));
+}
+
+// Mouse spring: a damped point spring, applied as the impulse that gives the grab
+// point exactly the spring's velocity change (point effective mass, so light
+// bodies grabbed far from their COM stay stable).
+fn pick_impulse(b: u32, v: vec3f, w: vec3f) -> array<vec3f, 2> {
+  let c = poses[P_BODY + b * 2u].xyz; let q = poses[P_BODY + b * 2u + 1u];
+  let R = qmat(q);
+  let Iinv = R * body_inv_inertia(i32(b)) * transpose(R);
+  let im = body_inv_mass(i32(b));
+  let r = qrot(q, P.pick_local.xyz);
+  let vp = v + cross(w, r);
+  let wn = 2.0 * 3.14159265 * 5.0;
+  var dv = (wn * wn * (P.pick_target.xyz - (c + r)) - 2.0 * wn * vp) * P.dt;
+  let lim = 60.0 * P.dt;  // at most ~6 g of pull
+  if (length(dv) > lim) { dv *= lim / length(dv); }
+  let S = skew(r);
+  let K = mat3x3f(vec3f(im, 0.0, 0.0), vec3f(0.0, im, 0.0), vec3f(0.0, 0.0, im)) - S * Iinv * S;
+  let j = inverse3(K) * dv;
+  return array<vec3f, 2>(v + j * im, w + Iinv * cross(r, j));
+}
+
+fn inverse3(m: mat3x3f) -> mat3x3f {
+  let a = m[0]; let b = m[1]; let c = m[2];
+  let r0 = cross(b, c); let r1 = cross(c, a); let r2 = cross(a, b);
+  let det = dot(a, r0);
+  return transpose(mat3x3f(r0, r1, r2)) * (1.0 / det);
+}
+
+// Steel's free rigid body gyroscopic update: energy-preserving Cayley microsteps
+// (A - S) w = (A + S) u in the body frame; u carries the external torque.
+fn gyroscopic_velocity(inertia: mat3x3f, u0: vec3f, dt: f32) -> vec3f {
+  let a = inertia * (1.0 / max(inertia[0][0], max(inertia[1][1], inertia[2][2])));
+  let inv = inverse3(a);
+  let speed = sqrt(max(dot(u0, a * u0) * (inv[0][0] + inv[1][1] + inv[2][2]), 0.0));
+  let n = u32(clamp(ceil(2.0 * abs(dt) * speed), 1.0, 32.0));
+  let h = dt / f32(n);
+  var w = u0;
+  for (var m = 0u; m < n; m++) {
+    let u = w;
+    let energy = dot(u, a * u);
+    for (var it = 0u; it < 8u; it++) {
+      let S = (0.5 * h) * skew(a * (0.5 * (u + w)));
+      let c = inverse3(a - S) * ((a + S) * u);
+      let d = c - w;
+      w = c;
+      if (dot(d, a * d) <= 1e-12 * energy) { break; }
+    }
+  }
+  return w;
+}
+
+
+// Steel's coupled contact solves (friction_mode bisection, bisection_desaxce, coulomb_newton):
+// u = live (normal, t1, t2) velocities, G the 3x3 Delassus block (nn, nt1, nt2 | t1t1, t1t2, t2t2).
+fn tangent_step(ut: vec2f, g1: vec4f) -> vec2f {
+  let det = g1.x * g1.z - g1.y * g1.y;
+  if (abs(det) <= 1e-20) { return vec2f(0.0); }
+  return vec2f(-ut.x * g1.z + ut.y * g1.y, ut.x * g1.y - ut.y * g1.x) / det;
+}
+fn clip_cone(t: vec2f, lim: f32) -> vec2f {
+  let m = length(t);
+  if (m > lim && m > 1e-20) { return t * (lim / m); }
+  return t;
+}
+// A singular block (a link with fewer than two tangential mobilities) keeps the normal impulse and
+// takes the fixed_normal pair on its disk. Rounding leaves a locked tangent a tiny response, so the
+// singularity test is relative to the tangent trace.
+fn fixed_normal_pair(ut0: vec2f, g1: vec4f, mu: f32, lam: vec3f) -> vec3f {
+  return vec3f(lam.x, friction_pair_solve(g1.x, g1.y, g1.z, ut0.x, ut0.y, lam.y, lam.z, max(mu * lam.x, 0.0), 1.0));
+}
+fn contact_block(mode: u32, un: f32, ut0: vec2f, g0: vec4f, g1: vec4f, vtarget0: f32, mu: f32, lam: vec3f) -> vec3f {
+  let gnn = g0.x; let gnt = g0.yz;
+  let trace = g1.x + g1.z;
+  if (g1.x * g1.z - g1.y * g1.y <= 1e-6 * trace * trace) { return fixed_normal_pair(ut0, g1, mu, lam); }
+  if (gnn < 1e-20) { return lam; }
+  let lt = lam.yz;
+  var vt_n = vtarget0;
+  if (mode == 2u) { vt_n += mu * length(ut0); }
+  if (mode == 3u) {
+    let un_f = un - (gnn * lam.x + dot(gnt, lt));
+    let ut_f = ut0 - vec2f(gnt.x * lam.x + g1.x * lt.x + g1.y * lt.y, gnt.y * lam.x + g1.y * lt.x + g1.z * lt.y);
+    if (un_f >= vt_n) { return vec3f(0.0); }
+    let bN = un_f - vt_n;
+    let A00 = g1.x - gnt.x * gnt.x / gnn; let A01 = g1.y - gnt.x * gnt.y / gnn; let A11 = g1.z - gnt.y * gnt.y / gnn;
+    if (A00 * A11 - A01 * A01 <= 1e-6 * trace * trace) { return fixed_normal_pair(ut0, g1, mu, lam); }
+    let c = ut_f - (bN / gnn) * gnt;
+    let id0 = 1.0 / (A00 * A11 - A01 * A01);
+    var s = vec2f(A11 * c.x - A01 * c.y, A00 * c.y - A01 * c.x) * id0;
+    let phi0 = length(s) - mu * (dot(gnt, s) - bN) / gnn;
+    if (phi0 > 0.0) {
+      var hi = 1.0;
+      for (var e = 0u; e < 30u; e++) {
+        let a = A00 + hi; let d = A11 + hi; let idt = 1.0 / (a * d - A01 * A01);
+        let sh = vec2f(d * c.x - A01 * c.y, a * c.y - A01 * c.x) * idt;
+        if (length(sh) - mu * (dot(gnt, sh) - bN) / gnn < 0.0) { break; }
+        hi *= 2.0;
+      }
+      var lo = 0.0; var x = 0.5 * hi;
+      let tol = 1e-6 + 1e-6 * phi0;
+      for (var k = 0u; k < 50u; k++) {
+        let a = A00 + x; let d = A11 + x; let idt = 1.0 / (a * d - A01 * A01);
+        let sx = vec2f(d * c.x - A01 * c.y, a * c.y - A01 * c.x) * idt;
+        let tx = vec2f(d * sx.x - A01 * sx.y, a * sx.y - A01 * sx.x) * idt;
+        let ns = length(sx);
+        let fx = ns - mu * (dot(gnt, sx) - bN) / gnn;
+        let dfx = -dot(sx, tx) / ns + mu * dot(gnt, tx) / gnn;
+        s = sx;
+        if (abs(fx) < tol || abs(hi - lo) < 1e-6 * (1.0 + hi)) { break; }
+        if (fx > 0.0) { lo = x; } else { hi = x; }
+        var xn = 0.5 * (lo + hi);
+        if (dfx != 0.0) { let xt = x - fx / dfx; if (xt > lo && xt < hi) { xn = xt; } }
+        x = xn;
+      }
+    }
+    let rt = -s;
+    // The finite search can end just below zero load; the exact root is non-negative.
+    let ln = max(-(dot(gnt, rt) + bN) / gnn, 0.0);
+    // The root search stops within a tolerance and leaves a residual tangent at mu = 0.
+    let lim = max(mu * ln, 0.0);
+    let m = length(rt);
+    return vec3f(ln, select(rt, rt * (lim / m), m > lim));
+  }
+  // Bisection on the normal impulse with the tangent pair re-solved and clipped at each trial.
+  let u0 = un - gnn * lam.x - dot(gnt, lt);
+  if (u0 >= vt_n) { return vec3f(0.0); }
+  var lo = 0.0;
+  var hi = max(max(2.0 * lam.x, (vt_n - un) / gnn + lam.x), 1.0);
+  var flo = u0 - vt_n; var fhi = -1.0;
+  for (var k = 0u; k < 20u; k++) {
+    let mid = 0.5 * (lo + hi);
+    let dn = mid - lam.x;
+    let tr = clip_cone(lt + tangent_step(ut0 + gnt * dn, g1), mu * mid);
+    let u = un + gnn * dn + dot(gnt, tr - lt);
+    if (u < vt_n) { lo = mid; flo = u - vt_n; } else { hi = mid; fhi = u - vt_n; }
+  }
+  var ln = 0.5 * (lo + hi);
+  if (fhi >= 0.0) { ln = lo - flo * (hi - lo) / (fhi - flo); }
+  let tf = clip_cone(lt + tangent_step(ut0 + gnt * (ln - lam.x), g1), mu * ln);
+  return vec3f(ln, tf);
+}
+
+
+// Steel's joint torsional/rolling cone for articulated contacts (PropagationAngularFrictionBlock):
+// rows (t1, t2, spin, roll1, roll2) minimize their quadratic over the cone in coefficient-normalized
+// impulses y = lambda / mu: the elliptic ball by a More-Sorensen trust region (proximal fallback),
+// the pyramidal set by an accelerated projected gradient for the face, then weighted trust regions.
+// The answer is relaxed by omega and line-searched from the current impulses moved into the cone.
+fn cone_norm(y: array<f32, 5>) -> f32 {
+  if (PYRAMID == 1u) { return length(vec2f(y[0], y[1])) + abs(y[2]) + length(vec2f(y[3], y[4])); }
+  var s = 0.0;
+  for (var k = 0u; k < 5u; k++) { s += y[k] * y[k]; }
+  return sqrt(s);
+}
+
+// Projection onto the cone; for the pyramid sum_g w_g |y_g| <= load over (t1, t2), (spin), (roll1, roll2).
+fn cone_project(y: ptr<function, array<f32, 5>>, w: vec3f, load: f32) {
+  if (PYRAMID == 0u) {
+    let n = cone_norm(*y);
+    if (n > load) { for (var k = 0u; k < 5u; k++) { (*y)[k] *= load / n; } }
+    return;
+  }
+  let nm = vec3f(length(vec2f((*y)[0], (*y)[1])), abs((*y)[2]), length(vec2f((*y)[3], (*y)[4])));
+  if (dot(w, nm) <= load) { return; }
+  var ord = vec3u(0u, 1u, 2u);
+  for (var a = 0u; a < 2u; a++) {
+    for (var b = a + 1u; b < 3u; b++) {
+      if (nm[ord[b]] * w[ord[a]] > nm[ord[a]] * w[ord[b]]) { let t = ord[a]; ord[a] = ord[b]; ord[b] = t; }
+    }
+  }
+  var theta = 0.0; var lin = 0.0; var quad = 0.0;
+  for (var a = 0u; a < 3u; a++) {
+    let g = ord[a];
+    lin += w[g] * nm[g]; quad += w[g] * w[g];
+    theta = max(theta, (lin - load) / quad);
+  }
+  var total = 0.0;
+  for (var g = 0u; g < 3u; g++) {
+    let sc = select(0.0, max(nm[g] - theta * w[g], 0.0) / nm[g], nm[g] > 0.0);
+    if (g == 0u) { (*y)[0] *= sc; (*y)[1] *= sc; } else if (g == 1u) { (*y)[2] *= sc; } else { (*y)[3] *= sc; (*y)[4] *= sc; }
+    total += w[g] * nm[g] * sc;
+  }
+  if (total > load) { for (var k = 0u; k < 5u; k++) { (*y)[k] *= load / total; } }
+}
+
+fn live5(H: array<f32, 25>, act: array<bool, 5>, k: u32) -> bool { return act[k] && H[k * 5u + k] > 0.0; }
+
+// Cholesky of H + alpha I over the live rows; fails when a pivot keeps under 1e-6 of its diagonal.
+struct Fac { L: array<f32, 25>, ok: bool };
+fn factor5(H: array<f32, 25>, act: array<bool, 5>, alpha: f32) -> Fac {
+  var f: Fac;
+  f.ok = true;
+  for (var k = 0u; k < 5u; k++) {
+    for (var l = 0u; l <= k; l++) {
+      var v = select(0.0, H[k * 5u + l], live5(H, act, k) && live5(H, act, l));
+      if (k == l) { v = select(1.0, v + alpha, live5(H, act, k)); }
+      for (var m = 0u; m < l; m++) { v -= f.L[k * 5u + m] * f.L[l * 5u + m]; }
+      if (k == l) {
+        if (!(v > 1e-6 * select(1.0, H[k * 5u + k] + alpha, live5(H, act, k)))) { f.ok = false; return f; }
+        f.L[k * 5u + k] = sqrt(v);
+      } else {
+        f.L[k * 5u + l] = v / f.L[l * 5u + l];
+      }
+    }
+  }
+  return f;
+}
+fn lower5(L: array<f32, 25>, x0: array<f32, 5>) -> array<f32, 5> {
+  var x = x0;
+  for (var k = 0u; k < 5u; k++) {
+    for (var m = 0u; m < k; m++) { x[k] -= L[k * 5u + m] * x[m]; }
+    x[k] /= L[k * 5u + k];
+  }
+  return x;
+}
+fn upper5(L: array<f32, 25>, x0: array<f32, 5>) -> array<f32, 5> {
+  var x = x0;
+  for (var kk = 0u; kk < 5u; kk++) {
+    let k = 4u - kk;
+    for (var m = k + 1u; m < 5u; m++) { x[k] -= L[m * 5u + k] * x[m]; }
+    x[k] /= L[k * 5u + k];
+  }
+  return x;
+}
+fn cone_norm2(y: array<f32, 5>) -> f32 {
+  var s = 0.0;
+  for (var k = 0u; k < 5u; k++) { s += y[k] * y[k]; }
+  return sqrt(s);
+}
+
+// y = -(H + alpha I)^-1 c with alpha by Newton on 1/|y(alpha)| inside a bracket. ok when it met the
+// 1e-5 boundary residual or found an interior minimizer.
+struct Ball { y: array<f32, 5>, ok: bool, interior: bool };
+fn cholesky_ball(H: array<f32, 25>, c: array<f32, 5>, act: array<bool, 5>, load: f32) -> Ball {
+  var r: Ball;
+  var b: array<f32, 5>;
+  var cn = 0.0;
+  for (var k = 0u; k < 5u; k++) { b[k] = select(0.0, c[k], live5(H, act, k)); cn += b[k] * b[k]; r.y[k] = 0.0; }
+  cn = sqrt(cn);
+  r.interior = !(cn > 0.0);
+  r.ok = true;
+  if (!(load > 0.0 && cn > 0.0)) { return r; }
+  r.ok = false;
+  var lo = 0.0; var hi = cn / load; var alpha = 0.0;
+  for (var it = 0u; it < 40u; it++) {
+    var nx = -1.0;
+    let f = factor5(H, act, alpha);
+    if (f.ok) {
+      var nb: array<f32, 5>;
+      for (var k = 0u; k < 5u; k++) { nb[k] = -b[k]; }
+      r.y = upper5(f.L, lower5(f.L, nb));
+      let n = cone_norm2(r.y);
+      if (alpha == 0.0 && n <= load) { r.interior = true; r.ok = true; return r; }
+      if (abs(n - load) <= 1e-5 * load) { r.ok = true; break; }
+      if (n < load) { hi = alpha; } else { lo = alpha; }
+      let w = lower5(f.L, r.y);
+      var wn = 0.0;
+      for (var k = 0u; k < 5u; k++) { wn += w[k] * w[k]; }
+      nx = alpha + n * n / wn * (n - load) / load;
+    } else {
+      lo = alpha;
+    }
+    if (hi - lo <= 1e-4 * hi) { break; }
+    alpha = select(select(1e-3 * hi, sqrt(lo * hi), lo > 0.0), nx, nx > lo && nx < hi);
+  }
+  let n = cone_norm2(r.y);
+  if (n > load) { for (var k = 0u; k < 5u; k++) { r.y[k] *= load / n; } }
+  return r;
+}
+
+// Minimize 0.5 y'Hy + c'y over |y| <= load (interior set when the minimizer is inside). When dependent
+// rows defeat Cholesky, a proximal term 0.5 rho (y - center/scale)' diag(H) (y - center/scale) with rho
+// raised tenfold until the ball solve converges.
+fn trust_region(H: array<f32, 25>, c: array<f32, 5>, act: array<bool, 5>, load: f32,
+                center: array<f32, 5>, scale: array<f32, 5>) -> Ball {
+  let first = cholesky_ball(H, c, act, load);
+  if (first.ok) { return first; }
+  var ce: array<f32, 5>;
+  for (var k = 0u; k < 5u; k++) { ce[k] = select(0.0, center[k] / scale[k], act[k] && scale[k] > 0.0); }
+  var rho = 1e-5;
+  for (var it = 0u; it < 7u; it++) {
+    var K = H; var g: array<f32, 5>;
+    for (var k = 0u; k < 5u; k++) {
+      let wt = select(0.0, rho * H[k * 5u + k], live5(H, act, k));
+      K[k * 5u + k] += wt;
+      g[k] = c[k] - wt * ce[k];
+    }
+    rho *= 10.0;
+    let t = cholesky_ball(K, g, act, load);
+    if (!t.ok) { continue; }
+    var fin = true;
+    for (var k = 0u; k < 5u; k++) { fin = fin && abs(t.y[k]) < 3.0e38; }
+    if (fin) { return t; }
+  }
+  return first;
+}
+
+// Face of the pyramidal minimizer: accelerated projected gradient from y0 in group-scaled coordinates.
+fn pyr_descend(H: array<f32, 25>, c: array<f32, 5>, act: array<bool, 5>, load: f32, y0: array<f32, 5>) -> array<f32, 5> {
+  var s: array<f32, 5>; var w = vec3f(1.0);
+  for (var g = 0u; g < 3u; g++) {
+    let f = select(select(3u, 2u, g == 1u), 0u, g == 0u); let n = select(2u, 1u, g == 1u);
+    var cv = 0.0;
+    for (var k = f; k < f + n; k++) { cv = max(cv, select(0.0, H[k * 5u + k], act[k])); }
+    let sc = select(1.0, sqrt(cv), cv > 0.0);
+    w[g] = 1.0 / sc;
+    for (var k = f; k < f + n; k++) { s[k] = sc; }
+  }
+  var Hu: array<f32, 25>; var cu: array<f32, 5>; var u: array<f32, 5>; var z: array<f32, 5>;
+  var lip = 0.0;
+  for (var k = 0u; k < 5u; k++) {
+    var rs = 0.0;
+    for (var l = 0u; l < 5u; l++) { Hu[k * 5u + l] = H[k * 5u + l] / (s[k] * s[l]); rs += abs(Hu[k * 5u + l]); }
+    lip = max(lip, select(0.0, rs, act[k]));
+    cu[k] = c[k] / s[k]; u[k] = y0[k] * s[k];
+  }
+  cone_project(&u, w, load);
+  z = u;
+  var mom = 1.0;
+  for (var it = 0u; it < 64u && lip > 0.0; it++) {
+    var nx: array<f32, 5>;
+    for (var k = 0u; k < 5u; k++) {
+      var gr = cu[k];
+      for (var l = 0u; l < 5u; l++) { gr += Hu[k * 5u + l] * z[l]; }
+      nx[k] = select(0.0, z[k] - gr / lip, act[k]);
+    }
+    cone_project(&nx, w, load);
+    let r0 = length(vec2f(nx[0] - z[0], nx[1] - z[1])) * w[0];
+    let r1 = abs(nx[2] - z[2]) * w[1];
+    let r2 = length(vec2f(nx[3] - z[3], nx[4] - z[4])) * w[2];
+    let res = max(r0, max(r1, r2));
+    var asc = 0.0;
+    for (var k = 0u; k < 5u; k++) { asc += (z[k] - nx[k]) * (nx[k] - u[k]); }
+    if (asc > 0.0) { mom = 1.0; }
+    let nm = 0.5 * (1.0 + sqrt(1.0 + 4.0 * mom * mom));
+    let bl = (mom - 1.0) / nm;
+    for (var k = 0u; k < 5u; k++) { z[k] = nx[k] + bl * (nx[k] - u[k]); u[k] = nx[k]; }
+    mom = nm;
+    if (res <= 1e-5 * load) { break; }
+  }
+  var y: array<f32, 5>;
+  for (var k = 0u; k < 5u; k++) { y[k] = u[k] / s[k]; }
+  return y;
+}
+
+// One block visit: H0, g0 the rows' response and current velocity residual, mu the row coefficients,
+// lam the current impulses, load the normal impulse. Returns the new impulses.
+fn ell_block(H0: array<f32, 25>, g0: array<f32, 5>, mu_in: array<f32, 5>, lam: array<f32, 5>, load_in: f32) -> array<f32, 5> {
+  let load = max(load_in, 0.0);
+  var mu: array<f32, 5>;
+  var H = H0; var gr = g0;
+  var big = 0.0;
+  for (var k = 0u; k < 5u; k++) { mu[k] = max(mu_in[k], 0.0); big = max(big, H[k * 5u + k]); }
+  var act: array<bool, 5>; var comp: array<f32, 5>;
+  for (var k = 0u; k < 5u; k++) {
+    act[k] = mu[k] > 0.0 && H[k * 5u + k] > 1e-12 * big;
+    comp[k] = select(0.0, F_CREEP / (mu[k] * mu[k] * load), k >= 2u && act[k] && load > 0.0);
+    H[k * 5u + k] += comp[k]; gr[k] += comp[k] * lam[k];
+  }
+  var y0: array<f32, 5>; var c: array<f32, 5>; var y: array<f32, 5>;
+  for (var k = 0u; k < 5u; k++) {
+    y0[k] = select(0.0, lam[k] / mu[k], act[k]);
+    gr[k] = select(0.0, gr[k] * mu[k], act[k]);
+    for (var l = 0u; l < 5u; l++) { H[k * 5u + l] *= mu[k] * mu[l]; }
+  }
+  for (var k = 0u; k < 5u; k++) {
+    var v = gr[k];
+    for (var l = 0u; l < 5u; l++) { v -= H[k * 5u + l] * y0[l]; }
+    c[k] = select(0.0, v, act[k]);
+  }
+  let tr = trust_region(H, c, act, load, lam, mu_in);
+  y = tr.y;
+  let stick = tr.interior && cone_norm(y) <= load;
+  if (!stick) {
+    if (PYRAMID == 1u) {
+      // On the face, sum_g |y_g| <= load is sum_g |y_g|^2 / t_g <= load^2 at t_g = |y_g| / sum |y|;
+      // alternating the weighted trust region with that t converges to the optimum.
+      y = pyr_descend(H, c, act, load, y0);
+      for (var it = 0u; it < 8u; it++) {
+        let nm = vec3f(length(vec2f(y[0], y[1])), abs(y[2]), length(vec2f(y[3], y[4])));
+        let tot = nm.x + nm.y + nm.z;
+        if (!(tot > 0.0)) { break; }
+        let rg = sqrt(nm / tot);
+        let r = array<f32, 5>(rg.x, rg.x, rg.y, rg.z, rg.z);
+        var cr: array<f32, 5>; var Hu: array<f32, 25>;
+        for (var k = 0u; k < 5u; k++) { cr[k] = r[k] * c[k]; for (var l = 0u; l < 5u; l++) { Hu[k * 5u + l] = r[k] * r[l] * H[k * 5u + l]; } }
+        y = trust_region(Hu, cr, act, load, y, r).y;
+        for (var k = 0u; k < 5u; k++) { y[k] *= r[k]; }
+      }
+    }
+    cone_project(&y, vec3f(1.0), load);
+  }
+  // Relax by omega, then line-search from the current impulses moved into the cone.
+  var stp: array<f32, 5>; var shift: array<f32, 5>;
+  for (var k = 0u; k < 5u; k++) { stp[k] = lam[k] + F_OMEGA * (mu[k] * y[k] - lam[k]); }
+  if (F_OMEGA != 1.0) {
+    for (var k = 0u; k < 5u; k++) { y[k] = select(0.0, stp[k] / mu_in[k], act[k]); }
+    cone_project(&y, vec3f(1.0), load);
+    for (var k = 0u; k < 5u; k++) { stp[k] = mu[k] * y[k]; }
+  }
+  for (var k = 0u; k < 5u; k++) { y[k] = select(0.0, lam[k] / mu_in[k], act[k]); }
+  cone_project(&y, vec3f(1.0), load);
+  for (var k = 0u; k < 5u; k++) { let b = mu[k] * y[k]; shift[k] = b - lam[k]; stp[k] -= b; }
+  var slope = 0.0; var curv = 0.0;
+  for (var k = 0u; k < 5u; k++) {
+    var hs = 0.0; var hp = 0.0;
+    for (var l = 0u; l < 5u; l++) { hs += H0[k * 5u + l] * shift[l]; hp += H0[k * 5u + l] * stp[l]; }
+    slope += stp[k] * (g0[k] + hs + comp[k] * (lam[k] + shift[k]));
+    curv += stp[k] * (hp + comp[k] * stp[k]);
+  }
+  let t = select(0.0, select(1.0, -slope / curv, curv > -slope), slope < 0.0);
+  var out: array<f32, 5>;
+  for (var k = 0u; k < 5u; k++) { out[k] = lam[k] + shift[k] + select(0.0, t * stp[k], t > 0.0); }
+  return out;
+}
+
+var<private> vpass: bool;  // velocity pass: rows without position bias or regularization
+
+fn snap_tw(b: i32) -> array<vec3f, 2> {
+  if (b < 0) { return array<vec3f, 2>(vec3f(0.0), vec3f(0.0)); }
+  let o = A_SNAP + u32(b) * 8u;
+  return array<vec3f, 2>(ld3(o), ld3(o + 4u));
+}
+
+fn load_tw(b: i32) -> array<vec3f, 2> {
+  if (b < 0) { return array<vec3f, 2>(vec3f(0.0), vec3f(0.0)); }
+  return array<vec3f, 2>(tw[u32(b) * 2u].xyz, tw[u32(b) * 2u + 1u].xyz);
+}
+
+fn add_imp(b: i32, f: vec3f, t: vec3f) {
+  if (b < 0) { return; }
+  if (body_kind(b) != 2u) { return; }
+  imp[u32(b) * 2u] += vec4f(f, 0.0);
+  imp[u32(b) * 2u + 1u] += vec4f(t, 0.0);
+}
+
+fn acc_shared(b: u32, field: u32, v: vec3f, q: f32) {
+  let base = S_SHACC + b * 12u + field;
+  atomicAdd(&sched[base], bitcast<u32>(i32(round(v.x / q))));
+  atomicAdd(&sched[base + 1u], bitcast<u32>(i32(round(v.y / q))));
+  atomicAdd(&sched[base + 2u], bitcast<u32>(i32(round(v.z / q))));
+}
+
+fn add_imp_s(b: i32, m: u32, f: vec3f, t: vec3f) {
+  if (b < 0 || body_kind(b) != 2u) { return; }
+  if (m <= 1u) { add_imp(b, f, t); return; }
+  let mass = max(1.0 / max(body_inv_mass(b), 1e-12), 1e-6);
+  acc_shared(u32(b), 6u, f, mass * VEL_Q);
+  acc_shared(u32(b), 9u, t, mass * max(body_radius(b), 1e-3) * VEL_Q);
+}
+
+fn batch_mult(b: i32, col: u32) -> u32 {
+  if (b < 0 || col < wexact || col >= NCOL) { return 1u; }
+  return max(atomicLoad(&sched[S_SHCNT + u32(b) * NBATCH + (col - wexact)]), 1u);
+}
+
+fn fold_shared(tid: u32, nsh: u32) {
+  for (var i = tid; i < nsh; i += WG) {
+    let b = atomicLoad(&sched[S_SHLIST + i]);
+    let base = S_SHACC + b * 12u;
+    let dv = vec3f(f32(bitcast<i32>(atomicExchange(&sched[base], 0u))), f32(bitcast<i32>(atomicExchange(&sched[base + 1u], 0u))), f32(bitcast<i32>(atomicExchange(&sched[base + 2u], 0u)))) * VEL_Q;
+    let dw = vec3f(f32(bitcast<i32>(atomicExchange(&sched[base + 3u], 0u))), f32(bitcast<i32>(atomicExchange(&sched[base + 4u], 0u))), f32(bitcast<i32>(atomicExchange(&sched[base + 5u], 0u)))) * VEL_Q;
+    tw[b * 2u] += vec4f(dv, 0.0);
+    tw[b * 2u + 1u] += vec4f(dw, 0.0);
+    if (body_kind(i32(b)) == 2u) {
+      let mass = max(1.0 / max(body_inv_mass(i32(b)), 1e-12), 1e-6);
+      let qf = mass * VEL_Q;
+      let qt = mass * max(body_radius(i32(b)), 1e-3) * VEL_Q;
+      let df = vec3f(f32(bitcast<i32>(atomicExchange(&sched[base + 6u], 0u))), f32(bitcast<i32>(atomicExchange(&sched[base + 7u], 0u))), f32(bitcast<i32>(atomicExchange(&sched[base + 8u], 0u)))) * qf;
+      let dt = vec3f(f32(bitcast<i32>(atomicExchange(&sched[base + 9u], 0u))), f32(bitcast<i32>(atomicExchange(&sched[base + 10u], 0u))), f32(bitcast<i32>(atomicExchange(&sched[base + 11u], 0u)))) * qt;
+      imp[b * 2u] += vec4f(df, 0.0);
+      imp[b * 2u + 1u] += vec4f(dt, 0.0);
+    }
+  }
+  storageBarrier(); workgroupBarrier();
+}
+
+// Steel's friction pair update on its 2x2 block [a c; c d] with residuals r and disk radius: the
+// sticking step, else the disk-constrained minimizer (trust region in the scaled eigenbasis, not a
+// radial clip, so an anisotropic pair keeps maximum dissipation), relaxed by omega and projected
+// back onto the disk.
+fn friction_pair_solve(a0: f32, c0: f32, d0: f32, r0: f32, r1: f32, old0: f32, old1: f32, radius: f32, omega: f32) -> vec2f {
+  if (radius <= 0.0) { return vec2f(0.0); }
+  let scale = max(max(a0, d0), 1e-20);
+  let a = a0 / scale; let c = c0 / scale; let d = d0 / scale;
+  let largest = 0.5 * (a + d + sqrt((a - d) * (a - d) + 4.0 * c * c));
+  let smallest = select(0.0, max((a * d - c * c) / largest, 0.0), largest > 0.0);
+  var vx = c; var vy = largest - a;
+  if (a >= d) { vx = largest - d; vy = c; }
+  let vn = sqrt(vx * vx + vy * vy);
+  if (vn > 0.0) { vx /= vn; vy /= vn; } else { vx = 1.0; vy = 0.0; }
+  let r0r = (vx * r0 + vy * r1) / scale;
+  let r1r = (-vy * r0 + vx * r1) / scale;
+  var res = vec2f(old0, old1);
+  var sticking = false;
+  if (largest > 0.0 && (smallest > 0.0 || r1r == 0.0)) {
+    let dx = r0r / largest;
+    let dy = select(0.0, r1r / smallest, smallest > 0.0);
+    res = vec2f(old0 - (vx * dx - vy * dy), old1 - (vy * dx + vx * dy));
+    sticking = length(res) <= radius;
+  }
+  if (!sticking) {
+    let on = length(vec2f(old0, old1)); let rn = length(vec2f(r0, r1));
+    if (on > 0.0 && on <= radius && radius - on <= 2e-7 * radius && r0 * old0 + r1 * old1 <= 0.0
+        && abs(r0 * old1 - r1 * old0) <= 2e-7 * on * rn) {
+      return vec2f(old0, old1);
+    }
+    let ox = vx * old0 + vy * old1; let oy = -vy * old0 + vx * old1;
+    let b0 = largest * ox - r0r; let b1 = smallest * oy - r1r;
+    var x = 0.0; var y = 0.0;
+    var hi = sqrt(b0 * b0 + b1 * b1) / radius;
+    if (hi > 0.0) {
+      var lo = max(max(hi - largest, abs(b1) / radius - smallest), 0.0);
+      var alpha = lo;
+      var done = false;
+      for (var it = 0u; it < 8u; it++) {
+        let i0 = 1.0 / (largest + alpha);
+        let i1 = select(0.0, 1.0 / (smallest + alpha), smallest + alpha > 0.0);
+        let tx = ox - (r0r + alpha * ox) * i0; let ty = oy - (r1r + alpha * oy) * i1;
+        let nrm = sqrt(tx * tx + ty * ty);
+        if (abs(nrm - radius) <= 2e-7 * radius || (alpha == 0.0 && nrm <= radius)) { x = tx; y = ty; done = true; break; }
+        if (nrm > radius) { lo = alpha; } else { hi = alpha; }
+        let slope = tx * tx * i0 + ty * ty * i1;
+        var cand = alpha;
+        if (slope > 0.0) { cand = alpha + (nrm / radius - 1.0) * nrm * nrm / slope; }
+        alpha = select(0.5 * (lo + hi), cand, cand > lo && cand < hi);
+      }
+      if (!done) {
+        for (var it = 0u; it < 24u; it++) {
+          alpha = 0.5 * (lo + hi);
+          if (length(vec2f(b0 / (largest + alpha), b1 / (smallest + alpha))) > radius) { lo = alpha; } else { hi = alpha; }
+        }
+        x = b0 / (largest + hi); y = b1 / (smallest + hi);
+      }
+    }
+    res = vec2f(old0 + vx * (x - ox) - vy * (y - oy), old1 + vy * (x - ox) + vx * (y - oy));
+  }
+  let relaxed = vec2f(old0, old1) + omega * (res - vec2f(old0, old1));
+  let m = length(relaxed);
+  return select(relaxed, relaxed * (radius / m), m > radius);
+}
+
+// mode 0: apply warm impulses only; mode 1: solve.
+// One contact point (row) of body-pair unit us.
+// Per-unit sum of the patch rows' normal impulses (the friction anchors' pooled load). A unit's rows
+// share both bodies, so they never run concurrently and plain updates suffice.
+fn unit_load(us: u32) -> f32 { return art[A_ULOAD + us]; }
+fn add_unit_load(us: u32, d: f32) { art[A_ULOAD + us] += d; }
+fn sum_unit_loads(tid: u32, nu: u32) {
+  for (var us = tid; us < nu; us += WG) {
+    let s0 = atomicLoad(&sched[S_USTART + us]);
+    var load = 0.0;
+    for (var m = s0; m < s0 + atomicLoad(&sched[S_USIZE + us]); m++) { if (rows[m * ROWS + PO].w != 1.0) { load += rows[m * ROWS + 6u].x; } }
+    art[A_ULOAD + us] = load;
+  }
+}
+
+` + [false, true].map((batched) => {
+  const impA = batched ? 'add_imp_s(a, ma,' : 'add_imp(a,';
+  const impB = batched ? 'add_imp_s(b, mb,' : 'add_imp(b,';
+  return /* wgsl */ `
+fn ${batched ? 'solve_slot_batch(u: u32, mode: u32, it: u32, col: u32)' : 'solve_slot(u: u32, mode: u32, it: u32)'} {
+  let sl = rows[MAXC * ROWS + 2u * u]; let sr = rows[MAXC * ROWS + 2u * u + 1u];
+  ${batched ? 'solve_unit_batch(u32(sl.y), u32(sl.x), i32(sl.z), i32(sl.w), u32(sr.x), u32(sr.y), mode, it, col);' : 'solve_unit(u32(sl.y), u32(sl.x), i32(sl.z), i32(sl.w), u32(sr.x), u32(sr.y), mode, it);'}
+}
+
+fn ${batched ? 'solve_unit_batch(us: u32, row: u32, a: i32, b: i32, s0: u32, s1: u32, mode: u32, it: u32, col: u32)' : 'solve_unit(us: u32, row: u32, a: i32, b: i32, s0: u32, s1: u32, mode: u32, it: u32)'} {
+${batched ? '  let ma = batch_mult(a, col); let mb = batch_mult(b, col);\n' : ''}  var ta = load_tw(a); var tb = load_tw(b);
+${batched ? '  let start_a = ta; let start_b = tb;\n' : ''}  let art_u = (a >= 0 && body_kind(a) >= 2u) || (b >= 0 && body_kind(b) >= 2u);
+  for (var i = row; i < row + 1u; i++) {
+    let o = i * ROWS;
+    let r0 = rows[o]; let r1 = rows[o + 1u]; let r2 = rows[o + 2u];
+    let ra = rows[o + 3u].xyz; let rb = rows[o + 4u].xyz;
+    let n = r0.xyz; let t1 = r1.xyz; let t2 = r2.xyz;
+    var lam = rows[o + 6u];
+    var dn = 0.0; var dt1 = 0.0; var dt2 = 0.0;
+    if (mode == 0u) {
+      dn = lam.x; dt1 = lam.y; dt2 = lam.z;
+    } else {
+      let vrel = (tb[0] + cross(tb[1], rb)) - (ta[0] + cross(ta[1], ra));
+      let jv = dot(n, vrel);
+      let w = select(rows[o + 5u].w, 1.0, vpass);
+      var res = jv + r1.w;
+      if (COMPL == 1u) { res += rows[o + CO].x * lam.x; }
+      let nl = max(lam.x + F_OMEGA * (-res * r0.w * w - (1.0 - w) * lam.x), 0.0);
+      dn = nl - lam.x;
+      lam.x = nl;
+      // Apply the normal change before friction.
+      ta[0] += rows[o + 7u].xyz * dn; ta[1] += rows[o + 8u].xyz * dn;
+      tb[0] += rows[o + 9u].xyz * dn; tb[1] += rows[o + 10u].xyz * dn;
+      ${impA} -n * dn, -cross(ra, n * dn));
+      ${impB} n * dn, cross(rb, n * dn));
+      lam.x = nl;
+      // Friction: at the contact, or at a patch anchor with the region's pooled load and its
+      // displacement bias; region members without an anchor carry none.
+      var fra = ra; var frb = rb; var lim = r2.w * nl; var bias = vec2f(0.0);
+      var role = 1.0;
+      var pooled = nl;
+      if (EXTRA == 1u) {
+        role = rows[o + PO].w;
+        if (PATCH == 1u && role != 1.0) { add_unit_load(us, dn); }
+        fra = rows[o + PO].xyz; frb = rows[o + PO + 1u].xyz;
+        if (PATCH == 1u && role == 2.0) {
+          let load = unit_load(us);
+          lim = r2.w * load;
+          pooled = load;
+          let e = rows[o + PO + 2u].xyz;
+          bias = select(F_ANCHOR_BETA * vec2f(dot(t1, e), dot(t2, e)) / P.dt, vec2f(0.0), vpass);
+          rows[o + PO + 2u].w = lim;
+        }
+      }
+      // contact_friction_position_iterations: friction starts at iteration FSTART.
+      if (it < FSTART) { lam.y = 0.0; lam.z = 0.0; }
+      let ell = ANG_ART == 1u && ANG == 1u && art_u && (rows[o + 19u].x > 0.0 || rows[o + 19u].y > 0.0);
+      if (FMODE > 0u && it >= FSTART) {
+        // Coupled (normal, t1, t2) re-solve; overwrites all three impulses.
+        let vn = (tb[0] + cross(tb[1], rb)) - (ta[0] + cross(ta[1], ra));
+        let vt = (tb[0] + cross(tb[1], frb)) - (ta[0] + cross(ta[1], fra));
+        let nlam = contact_block(FMODE, dot(n, vn), vec2f(dot(t1, vt), dot(t2, vt)), rows[o + FMO], rows[o + FMO + 1u], -r1.w, r2.w, lam.xyz);
+        let d = nlam - lam.xyz;
+        if (PATCH == 1u && role != 1.0) { add_unit_load(us, d.x); }
+        ta[0] += rows[o + 7u].xyz * d.x + rows[o + 11u].xyz * d.y + rows[o + 15u].xyz * d.z;
+        ta[1] += rows[o + 8u].xyz * d.x + rows[o + 12u].xyz * d.y + rows[o + 16u].xyz * d.z;
+        tb[0] += rows[o + 9u].xyz * d.x + rows[o + 13u].xyz * d.y + rows[o + 17u].xyz * d.z;
+        tb[1] += rows[o + 10u].xyz * d.x + rows[o + 14u].xyz * d.y + rows[o + 18u].xyz * d.z;
+        let fn_ = n * d.x; let ft = t1 * d.y + t2 * d.z;
+        ${impA} -fn_ - ft, -cross(ra, fn_) - cross(fra, ft));
+        ${impB} fn_ + ft, cross(rb, fn_) + cross(frb, ft));
+        lam = vec4f(nlam, lam.w);
+      } else if (role != 0.0 && it >= FSTART) {
+        let vr2 = (tb[0] + cross(tb[1], frb)) - (ta[0] + cross(ta[1], fra));
+        let ki = rows[o + 5u];
+        let v1 = dot(t1, vr2) + bias.x; let v2 = dot(t2, vr2) + bias.y;
+        let kd = ki.x * ki.z - ki.y * ki.y;
+        let lt = friction_pair_solve(ki.z / kd, -ki.y / kd, ki.x / kd, v1, v2, lam.y, lam.z, lim, F_OMEGA);
+        dt1 = lt.x - lam.y; dt2 = lt.y - lam.z;
+        lam.y = lt.x; lam.z = lt.y;
+        ta[0] += rows[o + 11u].xyz * dt1 + rows[o + 15u].xyz * dt2;
+        ta[1] += rows[o + 12u].xyz * dt1 + rows[o + 16u].xyz * dt2;
+        tb[0] += rows[o + 13u].xyz * dt1 + rows[o + 17u].xyz * dt2;
+        tb[1] += rows[o + 14u].xyz * dt1 + rows[o + 18u].xyz * dt2;
+        let f = t1 * dt1 + t2 * dt2;
+        ${impA} -f, -cross(fra, f));
+        ${impB} f, cross(frb, f));
+      }
+      if (ell && it >= FSTART) {
+        // Articulated torsional/rolling: after the sliding pair, Steel's block over sliding, spin and rolling.
+        var H: array<f32, 25>;
+        var idx = 0u;
+        for (var x = 0u; x < 5u; x++) {
+          for (var y2 = x; y2 < 5u; y2++) {
+            let hv_ = rows[o + EO + idx / 4u][idx % 4u];
+            H[x * 5u + y2] = hv_; H[y2 * 5u + x] = hv_;
+            idx++;
+          }
+        }
+        let vt = (tb[0] + cross(tb[1], frb)) - (ta[0] + cross(ta[1], fra));
+        let wr = tb[1] - ta[1];
+        let la0 = rows[o + 21u];
+        let g = array<f32, 5>(dot(t1, vt), dot(t2, vt), dot(n, wr), dot(t1, wr), dot(t2, wr));
+        let mu5 = array<f32, 5>(r2.w, r2.w, rows[o + 19u].x, rows[o + 19u].y, rows[o + 19u].y);
+        let l5 = array<f32, 5>(lam.y, lam.z, la0.x, la0.y, la0.z);
+        let nl5 = ell_block(H, g, mu5, l5, pooled);
+        var d: array<f32, 5>;
+        for (var k = 0u; k < 5u; k++) { d[k] = nl5[k] - l5[k]; }
+        ta[0] += rows[o + 11u].xyz * d[0] + rows[o + 15u].xyz * d[1] + rows[o + 22u].xyz * d[2] + rows[o + 26u].xyz * d[3] + rows[o + 30u].xyz * d[4];
+        ta[1] += rows[o + 12u].xyz * d[0] + rows[o + 16u].xyz * d[1] + rows[o + 23u].xyz * d[2] + rows[o + 27u].xyz * d[3] + rows[o + 31u].xyz * d[4];
+        tb[0] += rows[o + 13u].xyz * d[0] + rows[o + 17u].xyz * d[1] + rows[o + 24u].xyz * d[2] + rows[o + 28u].xyz * d[3] + rows[o + 32u].xyz * d[4];
+        tb[1] += rows[o + 14u].xyz * d[0] + rows[o + 18u].xyz * d[1] + rows[o + 25u].xyz * d[2] + rows[o + 29u].xyz * d[3] + rows[o + 33u].xyz * d[4];
+        let f = t1 * d[0] + t2 * d[1];
+        let tq = n * d[2] + t1 * d[3] + t2 * d[4];
+        ${impA} -f, -cross(fra, f) - tq);
+        ${impB} f, cross(frb, f) + tq);
+        lam.y = nl5[0]; lam.z = nl5[1];
+        rows[o + 21u] = vec4f(nl5[2], nl5[3], nl5[4], 0.0);
+      }
+      rows[o + 6u] = lam;
+      if (ANG == 1u) {
+        // Spin within mu_t * N, rolling within a disk of mu_r * N; under friction patches only the
+        // region's first anchor carries them, with the pooled load.
+        let g = rows[o + 19u];
+        let aon = !ell && (PATCH == 0u || role == 1.0 || (role == 2.0 && rows[o + PO + 1u].w == 0.0));
+        let nl = pooled;
+        if (aon && (g.x > 0.0 || g.y > 0.0)) {
+          var la = rows[o + 21u];
+          let wrel = tb[1] - ta[1];
+          let ns = clamp(la.x - dot(n, wrel) * g.z, -g.x * nl, g.x * nl);
+          let ds = ns - la.x;
+          ta[0] += rows[o + 22u].xyz * ds; ta[1] += rows[o + 23u].xyz * ds;
+          tb[0] += rows[o + 24u].xyz * ds; tb[1] += rows[o + 25u].xyz * ds;
+          let w2 = tb[1] - ta[1];
+          let ri = rows[o + 20u];
+          let u1 = dot(t1, w2); let u2 = dot(t2, w2);
+          var lr = vec2f(la.y, la.z) - vec2f(ri.x * u1 + ri.y * u2, ri.y * u1 + ri.z * u2);
+          let rl = g.y * nl;
+          if (length(lr) > rl) { lr *= rl / max(length(lr), 1e-12); }
+          let d1 = lr.x - la.y; let d2 = lr.y - la.z;
+          ta[0] += rows[o + 26u].xyz * d1 + rows[o + 30u].xyz * d2; ta[1] += rows[o + 27u].xyz * d1 + rows[o + 31u].xyz * d2;
+          tb[0] += rows[o + 28u].xyz * d1 + rows[o + 32u].xyz * d2; tb[1] += rows[o + 29u].xyz * d1 + rows[o + 33u].xyz * d2;
+          rows[o + 21u] = vec4f(ns, lr, 0.0);
+          let tq = n * ds + t1 * d1 + t2 * d2;
+          ${impA} vec3f(0.0), -tq);
+          ${impB} vec3f(0.0), tq);
+        }
+      }
+      continue;
+    }
+    for (var r = 0u; r < 3u; r++) {
+      let d = select(select(dt2, dt1, r == 1u), dn, r == 0u);
+      ta[0] += rows[o + 7u + r * 4u].xyz * d; ta[1] += rows[o + 8u + r * 4u].xyz * d;
+      tb[0] += rows[o + 9u + r * 4u].xyz * d; tb[1] += rows[o + 10u + r * 4u].xyz * d;
+    }
+    var fra = ra; var frb = rb;
+    if (EXTRA == 1u) { fra = rows[o + PO].xyz; frb = rows[o + PO + 1u].xyz; }
+    let fn_ = n * dn; let ft = t1 * dt1 + t2 * dt2;
+    ${impA} -fn_ - ft, -cross(ra, fn_) - cross(fra, ft));
+    ${impB} fn_ + ft, cross(rb, fn_) + cross(frb, ft));
+  }
+${batched ? '' : `  if (TORS == 1u && mode == 1u && row == atomicLoad(&sched[S_UTP + us]) && rows[s0 * ROWS + TO].w > 0.0) {
+    // Contact torsion: sliding and spin share the group's Coulomb budget mu * N.
+    let L = s0 * ROWS;
+    let mu = rows[L + TO].w;
+    var load = 0.0; var slide = 0.0;
+    for (var m = s0; m < s1; m++) {
+      let om = m * ROWS;
+      if (rows[om + TO + 4u].w < 0.5) { continue; }
+      let lm = rows[om + 6u];
+      load += max(lm.x, 0.0);
+      if (EXTRA == 0u || rows[om + PO].w != 0.0) { slide += length(lm.yz); }
+    }
+    let budget = mu * load;
+    if (slide > budget && slide > 0.0) {
+      // Later normals lowered the load: project the members' tangent pairs onto it.
+      let scale = budget / slide;
+      for (var m = s0; m < s1; m++) {
+        let om = m * ROWS;
+        if (rows[om + TO + 4u].w < 0.5 || (EXTRA == 1u && rows[om + PO].w == 0.0)) { continue; }
+        let lm = rows[om + 6u];
+        let d1 = lm.y * (scale - 1.0); let d2 = lm.z * (scale - 1.0);
+        ta[0] += rows[om + 11u].xyz * d1 + rows[om + 15u].xyz * d2; ta[1] += rows[om + 12u].xyz * d1 + rows[om + 16u].xyz * d2;
+        tb[0] += rows[om + 13u].xyz * d1 + rows[om + 17u].xyz * d2; tb[1] += rows[om + 14u].xyz * d1 + rows[om + 18u].xyz * d2;
+        var fa = rows[om + 3u].xyz; var fb = rows[om + 4u].xyz;
+        if (EXTRA == 1u) { fa = rows[om + PO].xyz; fb = rows[om + PO + 1u].xyz; }
+        let f = rows[om + 1u].xyz * d1 + rows[om + 2u].xyz * d2;
+        add_imp(a, -f, -cross(fa, f)); add_imp(b, f, cross(fb, f));
+        rows[om + 6u] = vec4f(lm.x, lm.y * scale, lm.z * scale, lm.w);
+      }
+      slide = budget;
+    }
+    var bound = rows[L + TO + 3u].w * max(budget - slide, 0.0);
+    if (it < FSTART) { bound = 0.0; }
+    let ng = rows[L + TO + 4u].xyz;
+    let ls = rows[L + TO + 2u].w;
+    let nls = clamp(ls - F_OMEGA * dot(ng, tb[1] - ta[1]) * rows[L + TO + 1u].w, -bound, bound);
+    let ds = nls - ls;
+    if (ds != 0.0) {
+      ta[0] += rows[L + TO].xyz * ds; ta[1] += rows[L + TO + 1u].xyz * ds;
+      tb[0] += rows[L + TO + 2u].xyz * ds; tb[1] += rows[L + TO + 3u].xyz * ds;
+      rows[L + TO + 2u].w = nls;
+      add_imp(a, vec3f(0.0), -ng * ds); add_imp(b, vec3f(0.0), ng * ds);
+    }
+  }`}
+${batched ? `  if (a >= 0) {
+    if (ma > 1u) {
+      let inv = 1.0 / f32(ma);
+      acc_shared(u32(a), 0u, (ta[0] - start_a[0]) * inv, VEL_Q);
+      acc_shared(u32(a), 3u, (ta[1] - start_a[1]) * inv, VEL_Q);
+    } else {
+      tw[u32(a) * 2u] = vec4f(ta[0], 0.0); tw[u32(a) * 2u + 1u] = vec4f(ta[1], 0.0);
+    }
+  }
+  if (b >= 0) {
+    if (mb > 1u) {
+      let inv = 1.0 / f32(mb);
+      acc_shared(u32(b), 0u, (tb[0] - start_b[0]) * inv, VEL_Q);
+      acc_shared(u32(b), 3u, (tb[1] - start_b[1]) * inv, VEL_Q);
+    } else {
+      tw[u32(b) * 2u] = vec4f(tb[0], 0.0); tw[u32(b) * 2u + 1u] = vec4f(tb[1], 0.0);
+    }
+  }` : `  if (a >= 0) { tw[u32(a) * 2u] = vec4f(ta[0], 0.0); tw[u32(a) * 2u + 1u] = vec4f(ta[1], 0.0); }
+  if (b >= 0) { tw[u32(b) * 2u] = vec4f(tb[0], 0.0); tw[u32(b) * 2u + 1u] = vec4f(tb[1], 0.0); }`}
+}
+`;
+}).join('') + /* wgsl */ `
+
+fn set_link_twist(l: u32, v: SV) {
+  let b = u32(link_body(l));
+  tw[b * 2u] = vec4f(v.l, 0.0);
+  tw[b * 2u + 1u] = vec4f(v.a, 0.0);
+}
+
+// Link spatial velocities and COM twists from aqd.
+fn art_twists(a: u32) {
+  let ai = art_info(a);
+  for (var k = 0u; k < ai.y; k++) {
+    let l = ai.x + k;
+    let par = link_parent(l);
+    var v = sv0();
+    if (par >= 0) { v = mshift(ldsv(lo(u32(par)) + L_V), link_r(l)); }
+    for (var r = 0u; r < link_ndof(l); r++) { v = sadd(v, sscale(ldS(l, r), aqd[link_dof(l) + r])); }
+    stsv(lo(l) + L_V, v);
+    set_link_twist(l, v);
+  }
+}
+
+// Spatial impulses in L_P and generalized impulses in L_TAU -> aqd and link twists (both cleared).
+fn art_apply(a: u32) {
+  let ai = art_info(a);
+  for (var kk = 0u; kk < ai.y; kk++) {
+    let l = ai.x + ai.y - 1u - kk; let L = lo(l);
+    let n = link_ndof(l);
+    let p = ldsv(L + L_P);
+    var u: array<f32, 6>;
+    for (var r = 0u; r < n; r++) {
+      u[r] = art[L + L_TAU + r] - sdot(ldS(l, r), p);
+      art[L + L_UU + r] = u[r];
+    }
+    let par = link_parent(l);
+    if (par >= 0) {
+      var pp = p;
+      for (var r = 0u; r < n; r++) {
+        var du = 0.0;
+        for (var c = 0u; c < n; c++) { du += ldDI(l, r, c) * u[c]; }
+        pp = sadd(pp, sscale(ldU(l, r), du));
+      }
+      let P0 = lo(u32(par)) + L_P;
+      stsv(P0, sadd(ldsv(P0), fshift(pp, link_r(l))));
+    }
+  }
+  for (var k = 0u; k < ai.y; k++) {
+    let l = ai.x + k; let L = lo(l);
+    let par = link_parent(l);
+    var dv = sv0();
+    if (par >= 0) { dv = mshift(ldsv(lo(u32(par)) + L_DV), link_r(l)); }
+    let n = link_ndof(l);
+    var dq: array<f32, 6>;
+    for (var r = 0u; r < n; r++) {
+      dq[r] = 0.0;
+      for (var c = 0u; c < n; c++) { dq[r] += ldDI(l, r, c) * (art[L + L_UU + c] - sdot(ldU(l, c), dv)); }
+    }
+    for (var r = 0u; r < n; r++) {
+      dv = sadd(dv, sscale(ldS(l, r), dq[r]));
+      aqd[link_dof(l) + r] += dq[r];
+    }
+    stsv(L + L_DV, dv);
+    let v = sadd(ldsv(L + L_V), dv);
+    stsv(L + L_V, v);
+    set_link_twist(l, v);
+    stsv(L + L_P, sv0());
+    for (var r = 0u; r < JM; r++) { art[L + L_TAU + r] = 0.0; }
+  }
+}
+
+// Dense same-articulation rows: exact Gauss-Seidel on qd (mode 0 applies warm impulses),
+// one 32-lane subgroup per articulation; lane k owns dofs k, k+32, ... so lanes never
+// touch each other's aqd entries.
+// Without subgroups lane 0 runs the articulation's rows alone (k0 0, stride 1); other lanes return.
+fn lane_sum(x: f32) -> f32 { return ${C.SG ? 'subgroupAdd(x)' : 'x'}; }
+fn art_dense(a: u32, mode: u32, lane: u32, it: u32, ph: u32) -> bool {
+  if (SG == 0u && lane != 0u) { return false; }
+  let k0 = select(0u, lane, SG == 1u); let ks = select(1u, 32u, SG == 1u);
+  let nd = min(atomicLoad(&sched[S_META + 3u]), MAXDENSE);
+  let ai = art_info(a);
+  var touched = false;
+  for (var i = 0u; i < nd; i++) {
+    let o = A_DENSE + i * DPS;
+    if (u32(art[o]) != a) { continue; }
+    touched = true;
+    let jo = o + DHDR; let yo = o + DHDR + 3u * NDA;
+    let lam = vec3f(art[o + 9u], art[o + 10u], art[o + 11u]);
+    if ((art[o + 21u] > 0.5) == (ph == 1u) && ph != 0u) { continue; }
+    if (art[o + 21u] > 0.5) {
+      // Bilateral rows (loop closures, mimics): unclamped, one at a time.
+      if (mode == 0u) { continue; }
+      var nlam = lam;
+      for (var r = 0u; r < u32(art[o + 21u]); r++) {
+        var part = 0.0;
+        for (var k = k0; k < ai.w; k += ks) { part += art[jo + r * NDA + k] * aqd[ai.z + k]; }
+        let jv = lane_sum(part);
+        let rhs = select(select(select(art[o + 23u], art[o + 22u], r == 1u), art[o + 4u], r == 0u), 0.0, vpass);
+        let dl = -F_OMEGA * (jv + rhs) * art[o + 5u + r];
+        nlam[r] += dl;
+        for (var k = k0; k < ai.w; k += ks) { aqd[ai.z + k] += art[yo + r * NDA + k] * dl; }
+      }
+      if (lane == 0u) { art[o + 9u] = nlam.x; art[o + 10u] = nlam.y; art[o + 11u] = nlam.z; }
+      continue;
+    }
+    if (mode == 0u) {
+      for (var k = k0; k < ai.w; k += ks) {
+        aqd[ai.z + k] += art[yo + k] * lam.x + art[yo + NDA + k] * lam.y + art[yo + 2u * NDA + k] * lam.z;
+      }
+      continue;
+    }
+    var part = 0.0;
+    for (var k = k0; k < ai.w; k += ks) { part += art[jo + k] * aqd[ai.z + k]; }
+    let jv = lane_sum(part);
+    let w = select(art[o + 24u], 1.0, vpass);
+    let nl = max(lam.x + F_OMEGA * (-(jv + art[o + 4u]) * art[o + 5u] * w - (1.0 - w) * lam.x), 0.0);
+    let dn = nl - lam.x;
+    var p1 = 0.0; var p2 = 0.0;
+    for (var k = k0; k < ai.w; k += ks) {
+      aqd[ai.z + k] += art[yo + k] * dn;
+      p1 += art[jo + NDA + k] * aqd[ai.z + k];
+      p2 += art[jo + 2u * NDA + k] * aqd[ai.z + k];
+    }
+    let v1 = lane_sum(p1); let v2 = lane_sum(p2);
+    let lim = select(art[o + 3u] * nl, 0.0, it < FSTART);
+    let kd = art[o + 6u] * art[o + 8u] - art[o + 7u] * art[o + 7u];
+    let lt = friction_pair_solve(art[o + 8u] / kd, -art[o + 7u] / kd, art[o + 6u] / kd, v1, v2, lam.y, lam.z, lim, F_OMEGA);
+    let d1 = lt.x - lam.y; let d2 = lt.y - lam.z;
+    for (var k = k0; k < ai.w; k += ks) {
+      aqd[ai.z + k] += art[yo + NDA + k] * d1 + art[yo + 2u * NDA + k] * d2;
+    }
+    if (lane == 0u) { art[o + 9u] = nl; art[o + 10u] = lt.x; art[o + 11u] = lt.y; }
+  }
+  return touched;
+}
+
+// Dense rows for every articulation (one subgroup each), then twists of the articulations they moved.
+// Eight 32-lane subgroups take the articulations in rounds.
+fn dense_phase(tid: u32, mode: u32, it: u32, ph: u32) {
+  for (var base = 0u; base < NA; base += WG / 32u) {
+    let a = base + tid / 32u;
+    var touched = false;
+    if (a < NA) { touched = art_dense(a, mode, tid % 32u, it, ph); }
+    workgroupBarrier();
+    if (tid % 32u == 0u && a < NA && touched) { art_twists(a); }
+    workgroupBarrier();
+  }
+}
+
+// Exact articulation update from the contact impulses accumulated on its links.
+fn art_contact_impulses(a: u32) {
+  let ai = art_info(a);
+  var hit = false;
+  for (var k = 0u; k < ai.y; k++) {
+    let l = ai.x + k;
+    let b = u32(link_body(l));
+    let f = imp[b * 2u].xyz; let t = imp[b * 2u + 1u].xyz;
+    if (any(f != vec3f(0.0)) || any(t != vec3f(0.0))) {
+      hit = true;
+      stsv(lo(l) + L_P, SV(-t, -f));  // bias convention: -f_ext
+      imp[b * 2u] = vec4f(0.0); imp[b * 2u + 1u] = vec4f(0.0);
+    }
+  }
+  if (hit) { art_apply(a); }
+}
+
+// Joint friction, limit and velocity-limit rows after a sweep (contacts were propagated per color).
+fn art_dof_impulse(a: u32, l: u32, r: u32, dl: f32) {
+  art[lo(l) + L_TAU + r] = dl;
+  art_apply(a);
+}
+
+// rows: drive, joint friction and limit rows, over the dofs listed in prepare; vlim: velocity limits
+// (Steel solves them last).
+fn art_propagate(a: u32, vlim: bool, rows: bool) {
+  let ai = art_info(a);
+  if (rows) {
+    let n = u32(art[A_RLN + a]);
+    for (var i = 0u; i < n; i++) {
+      let d = u32(art[A_RL + ai.z + i]); let l = u32(dof_limit(d).w);
+      art_dof_rows(a, l, d - link_dof(l), d, false, true);
+    }
+  }
+  if (!(vlim && VLIM_ON == 1u && art[A_AVL + a] > 0.5)) { return; }
+  for (var k = 0u; k < ai.y; k++) {
+    let l = ai.x + k;
+    let t = link_type(l);
+    if (t != JT_REVOLUTE && t != JT_PRISMATIC && t != JT_D6) { continue; }
+    for (var r = 0u; r < link_ndof(l); r++) { art_dof_rows(a, l, r, link_dof(l) + r, true, false); }
+  }
+}
+fn art_dof_rows(a: u32, l: u32, r: u32, d: u32, vlim: bool, rows: bool) {
+  let hinv = max(art[A_HINV + d], 1e-12);
+  let pv = dof_passive(d);
+  let dr = dof_drive(d);
+  let driven = rows && DRIVE_ROWS == 1u && (dr.y > 0.0 || dr.z > 0.0);
+  // drive_mode="rows": Steel's PhysX-style drive row, cold-started each step, no relaxation.
+  if (driven && !(vpass && VEL_DRIVE_ACTIVE == 0u)) {
+    let q = art[A_Q + link_qs(l) + r];
+    var pd = 0.0;
+    if (vpass) { pd = P.dt * art[A_SNAP + NB * 8u + d]; }
+    let ca = P.dt * (P.dt * dr.y + dr.z);
+    let x = 1.0 / (1.0 + ca * hinv);
+    let bias = x * P.dt * dr.z * art[A_TGTV + d] + dr.y * x * P.dt * (art[A_TGT + d] - q - pd);
+    let mx = select(1e20, dr.w * P.dt, dr.w > 0.0);
+    let lam = art[A_DRV + d];
+    let nl = clamp(lam * (1.0 - x) - x * ca * aqd[d] + bias, -mx, mx);
+    if (nl != lam) { art[A_DRV + d] = nl; art_dof_impulse(a, l, r, nl - lam); }
+  }
+  // Joint friction: a velocity row with |impulse| <= friction * dt (plus the load term).
+  var fr = pv.y;
+  if (JFL == 1u) { fr += art[A_JFL + d]; }
+  if (rows && fr > 0.0) {
+    let lam = art[A_FRIC + d];
+    let nl = clamp(lam - F_OMEGA * aqd[d] / hinv, -fr * P.dt, fr * P.dt);
+    if (nl != lam) { art[A_FRIC + d] = nl; art_dof_impulse(a, l, r, nl - lam); }
+  }
+  let lim = dof_limit(d);
+  if (rows && art[A_LG + d] > 0.5) {
+    let q = art[A_Q + link_qs(l) + r];
+    for (var side = 0u; side < 2u; side++) {
+      let sg = select(-1.0, 1.0, side == 0u);       // +1 lower bound, -1 upper bound
+      let gap = select(lim.y - q, q - lim.x, side == 0u);
+      let lam = art[A_LIM + 2u * d + side];
+      var rhs = gap / P.dt;
+      if (gap < 0.0) { rhs = select(max(P.beta * gap / P.dt, -P.max_depen), 0.0, vpass); }
+      let nl = max(lam - F_OMEGA * (sg * aqd[d] + rhs) / hinv, 0.0);
+      if (nl == lam) { continue; }
+      art[A_LIM + 2u * d + side] = nl;
+      art_dof_impulse(a, l, r, sg * (nl - lam));
+    }
+  }
+  // Velocity limit (Steel's phase 5): a stateless push back onto |qd| <= limit, no bias. A driven
+  // dof with the fused clamp gets the same push without dedicated rows.
+  if (vlim && pv.z >= 0.0 && art[A_VLG + d] > 0.5) {
+    let over = aqd[d] - clamp(aqd[d], -pv.z, pv.z);
+    if (over != 0.0) { art_dof_impulse(a, l, r, -over / hinv); }
+  }
+}
+
+// Displacement of world point x under body b's pose increment this substep: the SE(3) logarithm
+// evaluated at x (Steel's _pose_motion; zero at a fixed pivot, no chord error when rolling).
+fn body_motion(b: i32, x: vec3f) -> vec3f {
+  if (b < 0) { return vec3f(0.0); }
+  let p0 = poses[P_PREV + u32(b) * 2u].xyz; let q0 = poses[P_PREV + u32(b) * 2u + 1u];
+  let p1 = poses[P_BODY + u32(b) * 2u].xyz; let q1 = poses[P_BODY + u32(b) * 2u + 1u];
+  var r = qmul(q1, qconj(q0));
+  if (r.w < 0.0) { r = -r; }
+  let sn = length(r.xyz);
+  var ang = 2.0 * r.xyz;
+  let tr = p1 - p0;
+  var lin = tr;
+  if (sn > 1e-6) {
+    let half = atan2(sn, r.w); let axis = r.xyz / sn;
+    ang = 2.0 * half * axis;
+    let sc = half * r.w / sn;
+    lin = sc * tr + (1.0 - sc) * dot(axis, tr) * axis;
+  }
+  return lin + cross(ang, x - 0.5 * (p0 + p1));
+}
+
+// ph (row_schedule): 0 every row, 1 contact rows only, 2 joint-internal rows only.
+// Steel's nesterov_momentum (MuJoCo's PGS acceleration), on the contact rows of the colored
+// sweep: impulses are extrapolated by beta along the previous sweep's change and each row's
+// represented change e = y - lam goes to the velocities through its own response, as a sweep
+// update would. rows[o + MO] holds lam at the last extrapolation, rows[o + MO + 1] holds e.
+var<workgroup> wred: array<f32, WG>;
+var<workgroup> wmom: vec2f;  // (k, beta)
+
+fn momentum_unit(us: u32, row: u32, beta: f32, init: bool, col: u32) {
+  let o = row * ROWS;
+  let lam = rows[o + 6u];
+  if (init) { rows[o + MO] = vec4f(lam.xyz, 0.0); rows[o + MO + 1u] = vec4f(0.0); return; }
+  let y = lam.xyz + beta * (lam.xyz - rows[o + MO].xyz);
+  let e = y - lam.xyz;
+  rows[o + MO] = vec4f(lam.xyz, 0.0); rows[o + MO + 1u] = vec4f(e, 0.0);
+  if (all(e == vec3f(0.0))) { return; }
+  rows[o + 6u] = vec4f(y, lam.w);
+  let key = atomicLoad(&sched[S_UKEY + us]);
+  let a = i32(key & 0xffffu) - 1; let b = i32(key >> 16u) - 1;
+  let ma = batch_mult(a, col); let mb = batch_mult(b, col);
+  var ta = load_tw(a); var tb = load_tw(b);
+  let start_a = ta; let start_b = tb;
+  ta[0] += rows[o + 7u].xyz * e.x + rows[o + 11u].xyz * e.y + rows[o + 15u].xyz * e.z;
+  ta[1] += rows[o + 8u].xyz * e.x + rows[o + 12u].xyz * e.y + rows[o + 16u].xyz * e.z;
+  tb[0] += rows[o + 9u].xyz * e.x + rows[o + 13u].xyz * e.y + rows[o + 17u].xyz * e.z;
+  tb[1] += rows[o + 10u].xyz * e.x + rows[o + 14u].xyz * e.y + rows[o + 18u].xyz * e.z;
+  let ra = rows[o + 3u].xyz; let rb = rows[o + 4u].xyz;
+  var fa = ra; var fb = rb;
+  if (EXTRA == 1u) { fa = rows[o + PO].xyz; fb = rows[o + PO + 1u].xyz; }
+  let fn_ = rows[o].xyz * e.x; let ft = rows[o + 1u].xyz * e.y + rows[o + 2u].xyz * e.z;
+  add_imp_s(a, ma, -fn_ - ft, -cross(ra, fn_) - cross(fa, ft));
+  add_imp_s(b, mb, fn_ + ft, cross(rb, fn_) + cross(fb, ft));
+  if (a >= 0) {
+    if (ma > 1u) {
+      let inv = 1.0 / f32(ma);
+      acc_shared(u32(a), 0u, (ta[0] - start_a[0]) * inv, VEL_Q);
+      acc_shared(u32(a), 3u, (ta[1] - start_a[1]) * inv, VEL_Q);
+    } else {
+      tw[u32(a) * 2u] = vec4f(ta[0], 0.0); tw[u32(a) * 2u + 1u] = vec4f(ta[1], 0.0);
+    }
+  }
+  if (b >= 0) {
+    if (mb > 1u) {
+      let inv = 1.0 / f32(mb);
+      acc_shared(u32(b), 0u, (tb[0] - start_b[0]) * inv, VEL_Q);
+      acc_shared(u32(b), 3u, (tb[1] - start_b[1]) * inv, VEL_Q);
+    } else {
+      tw[u32(b) * 2u] = vec4f(tb[0], 0.0); tw[u32(b) * 2u + 1u] = vec4f(tb[1], 0.0);
+    }
+  }
+}
+
+// One momentum step at the start of a position sweep: O'Donoghue-Candes restart when the last
+// sweep's correction opposed its extrapolation, or when friction switches on.
+fn momentum_step(tid: u32, ncol: u32, it: u32) {
+  let nrows = wcs[NCOL + 1u];
+  if (it > 0u) {
+    var dot_ = 0.0;
+    for (var u = tid; u < nrows; u += WG) {
+      let o = atomicLoad(&sched[S_PORD + u]) * ROWS;
+      let e = rows[o + MO + 1u].xyz;
+      dot_ += dot(rows[o + 6u].xyz - rows[o + MO].xyz - e, e);
+    }
+    wred[tid] = dot_;
+    workgroupBarrier();
+    if (tid == 0u) {
+      var total = 0.0;
+      for (var i = 0u; i < WG; i++) { total += wred[i]; }
+      let k = select(wmom.x + 1.0, 0.0, total < 0.0 || it == FSTART);
+      wmom = vec2f(k, select(0.0, (k - 1.0) / (k + 2.0), k > 1.0));
+    }
+  } else if (tid == 0u) { wmom = vec2f(0.0); }
+  let beta = workgroupUniformLoad(&wmom).y;
+  let exact_c = workgroupUniformLoad(&wexact);
+  let nsh_c = workgroupUniformLoad(&wsh);
+  for (var c = 0u; c < NCOL; c++) {
+    if (c >= ncol) { break; }
+    for (var u = wcs[c] + tid; u < wcs[c + 1u]; u += WG) { let row = atomicLoad(&sched[S_PORD + u]); momentum_unit(atomicLoad(&sched[S_RUNIT + row]), row, beta, it == 0u, c); }
+    workgroupBarrier();
+    if (c >= exact_c && nsh_c > 0u) { storageBarrier(); fold_shared(tid, nsh_c); }
+  }
+  if (tid == 0u) {
+    for (var u = wcs[NCOL]; u < wcs[NCOL + 1u]; u++) { let row = atomicLoad(&sched[S_PORD + u]); momentum_unit(atomicLoad(&sched[S_RUNIT + row]), row, beta, it == 0u, NCOL); }
+  }
+  workgroupBarrier();
+  if (tid < NA) { art_contact_impulses(tid); art_propagate(tid, true, false); }
+  workgroupBarrier();
+}
+
+fn sweep(tid: u32, mode: u32, ncol0: u32, it: u32, ph: u32) {
+  let ncol = select(ncol0, 0u, ph == 2u);
+  // Steel's interleaved schedule: internal rows, dense rows, contacts, then velocity limits.
+  if (tid < NA && ph != 1u) { art_propagate(tid, false, true); }
+  if (PATCH == 1u && mode == 1u) { sum_unit_loads(tid, workgroupUniformLoad(&wn).x); storageBarrier(); }
+  workgroupBarrier();
+  dense_phase(tid, 1u, it, ph);
+  let exact_c = workgroupUniformLoad(&wexact);
+  let nsh_c = workgroupUniformLoad(&wsh);
+  for (var c = 0u; c < NCOL; c++) {
+    if (c >= ncol) { break; }
+    let s = wcs[c]; let e = wcs[c + 1u];
+    if (c < exact_c) {
+      for (var u = s + tid; u < e; u += WG) { solve_slot(u, mode, it); }
+      workgroupBarrier();
+    } else {
+      for (var u = s + tid; u < e; u += WG) { solve_slot_batch(u, mode, it, c); }
+      workgroupBarrier();
+      if (nsh_c > 0u) { storageBarrier(); fold_shared(tid, nsh_c); }
+      if (TORS == 1u && mode == 1u) {
+        if (tid == 0u) {
+          for (var u = s; u < e; u++) {
+            let sl = rows[MAXC * ROWS + 2u * u]; let sr = rows[MAXC * ROWS + 2u * u + 1u];
+            let us = u32(sl.y); let row = u32(sl.x); let s0 = u32(sr.x); let s1 = u32(sr.y);
+            if (row != atomicLoad(&sched[S_UTP + us]) || rows[s0 * ROWS + TO].w <= 0.0) { continue; }
+            let a = i32(sl.z); let b = i32(sl.w);
+            var ta = load_tw(a); var tb = load_tw(b);
+            let L = s0 * ROWS;
+            let mu = rows[L + TO].w;
+            var load = 0.0; var slide = 0.0;
+            for (var m = s0; m < s1; m++) {
+              let om = m * ROWS;
+              if (rows[om + TO + 4u].w < 0.5) { continue; }
+              let lm = rows[om + 6u];
+              load += max(lm.x, 0.0);
+              if (EXTRA == 0u || rows[om + PO].w != 0.0) { slide += length(lm.yz); }
+            }
+            let budget = mu * load;
+            if (slide > budget && slide > 0.0) {
+              let scale = budget / slide;
+              for (var m = s0; m < s1; m++) {
+                let om = m * ROWS;
+                if (rows[om + TO + 4u].w < 0.5 || (EXTRA == 1u && rows[om + PO].w == 0.0)) { continue; }
+                let lm = rows[om + 6u];
+                let d1 = lm.y * (scale - 1.0); let d2 = lm.z * (scale - 1.0);
+                ta[0] += rows[om + 11u].xyz * d1 + rows[om + 15u].xyz * d2; ta[1] += rows[om + 12u].xyz * d1 + rows[om + 16u].xyz * d2;
+                tb[0] += rows[om + 13u].xyz * d1 + rows[om + 17u].xyz * d2; tb[1] += rows[om + 14u].xyz * d1 + rows[om + 18u].xyz * d2;
+                var fa = rows[om + 3u].xyz; var fb = rows[om + 4u].xyz;
+                if (EXTRA == 1u) { fa = rows[om + PO].xyz; fb = rows[om + PO + 1u].xyz; }
+                let f = rows[om + 1u].xyz * d1 + rows[om + 2u].xyz * d2;
+                add_imp(a, -f, -cross(fa, f)); add_imp(b, f, cross(fb, f));
+                rows[om + 6u] = vec4f(lm.x, lm.y * scale, lm.z * scale, lm.w);
+              }
+              slide = budget;
+            }
+            var bound = rows[L + TO + 3u].w * max(budget - slide, 0.0);
+            if (it < FSTART) { bound = 0.0; }
+            let ng = rows[L + TO + 4u].xyz;
+            let ls = rows[L + TO + 2u].w;
+            let nls = clamp(ls - F_OMEGA * dot(ng, tb[1] - ta[1]) * rows[L + TO + 1u].w, -bound, bound);
+            let ds = nls - ls;
+            if (ds != 0.0) {
+              ta[0] += rows[L + TO].xyz * ds; ta[1] += rows[L + TO + 1u].xyz * ds;
+              tb[0] += rows[L + TO + 2u].xyz * ds; tb[1] += rows[L + TO + 3u].xyz * ds;
+              rows[L + TO + 2u].w = nls;
+              add_imp(a, vec3f(0.0), -ng * ds); add_imp(b, vec3f(0.0), ng * ds);
+            }
+            if (a >= 0) { tw[u32(a) * 2u] = vec4f(ta[0], 0.0); tw[u32(a) * 2u + 1u] = vec4f(ta[1], 0.0); }
+            if (b >= 0) { tw[u32(b) * 2u] = vec4f(tb[0], 0.0); tw[u32(b) * 2u + 1u] = vec4f(tb[1], 0.0); }
+          }
+        }
+        storageBarrier(); workgroupBarrier();
+      }
+    }
+  }
+  // Overflow color: serial, the next slot's record loading while this row solves.
+  if (tid == 0u && ph != 2u) {
+    let u0 = wcs[NCOL]; let f0 = min(u0, MAXC - 1u);
+    var sl = rows[MAXC * ROWS + 2u * f0]; var sr = rows[MAXC * ROWS + 2u * f0 + 1u];
+    for (var u = u0; u < wcs[NCOL + 1u]; u++) {
+      let un = min(u + 1u, MAXC - 1u);
+      let nl = rows[MAXC * ROWS + 2u * un]; let nr = rows[MAXC * ROWS + 2u * un + 1u];
+      solve_unit(u32(sl.y), u32(sl.x), i32(sl.z), i32(sl.w), u32(sr.x), u32(sr.y), mode, it);
+      sl = nl; sr = nr;
+    }
+  }
+  workgroupBarrier();
+  if (tid < NA) { art_contact_impulses(tid); if (ph != 1u) { art_propagate(tid, true, false); } }
+  workgroupBarrier();
+  // Free-body velocity limits (Steel's rigid velocity-limit rows): a per-axis box on v and w,
+  // pushed back through the body response, stateless.
+  for (var b = tid; b < NB; b += WG) {
+    if (body_kind(i32(b)) != 1u || (body_flags(i32(b)) & 1u) != 0u) { continue; }
+    let lim = body_limits(i32(b));
+    let g = A_VLG + ND + b * 6u;
+    if (lim.y > 0.0) {
+      var v = tw[b * 2u].xyz;
+      for (var k = 0u; k < 3u; k++) { if (art[g + k] > 0.5) { v[k] = clamp(v[k], -lim.y, lim.y); } }
+      tw[b * 2u] = vec4f(v, 0.0);
+    }
+    if (lim.z > 0.0) {
+      var w = tw[b * 2u + 1u].xyz;
+      for (var k = 0u; k < 3u; k++) {
+        let over = w[k] - clamp(w[k], -lim.z, lim.z);
+        if (over == 0.0 || art[g + 3u + k] < 0.5) { continue; }
+        var e = vec3f(0.0); e[k] = 1.0;
+        let R = qmat(poses[P_BODY + b * 2u + 1u]);
+        let iw = R * (body_inv_inertia(i32(b)) * (transpose(R) * e));
+        w -= iw * (over / iw[k]);
+      }
+      tw[b * 2u + 1u] = vec4f(w, 0.0);
+    }
+  }
+  workgroupBarrier();
+}
+
+// Warm-start value of row i: normal impulse, then the tangent impulse as a world vector.
+fn warm_row_value(i: u32, nc: u32) -> vec4f {
+  if (i < nc) {
+    let o = i * ROWS;
+    let lam = rows[o + 6u];
+    return vec4f(lam.x, rows[o + 1u].xyz * lam.y + rows[o + 2u].xyz * lam.z);
+  }
+  let o = A_DENSE + (i - nc) * DPS;
+  return vec4f(art[o + 9u], ld3(o + 12u) * art[o + 10u] + ld3(o + 15u) * art[o + 11u]);
+}
+// Order of the rows sharing a key: by the normal impulse's bits (non-negative floats order as u32), + 1.
+fn warm_row_rank(i: u32, nc: u32) -> u32 { return min(bitcast<u32>(max(warm_row_value(i, nc).x, 0.0)), 0xfffffffeu) + 1u; }
+// Warm-start key of row i: contact rows first, then dense rows (0xffffffff for a row that stores none).
+fn warm_row_key(i: u32, nc: u32) -> u32 {
+  if (i < nc) { let o = i * ROWS; return u32(rows[o + 3u].w) | (u32(rows[o + 4u].w) << 16u); }
+  let o = A_DENSE + (i - nc) * DPS;
+  if (art[o + 21u] > 0.5) { return 0xffffffffu; }
+  return u32(art[o + 1u]) | (u32(art[o + 2u]) << 16u);
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_index) tid: u32) {
+  if (tid == 0u) {
+    wn = vec2u(atomicLoad(&sched[S_META]), min(atomicLoad(&sched[S_META + 1u]), NCOL));
+    wexact = atomicLoad(&sched[S_META + 4u]);
+    wsh = atomicLoad(&sched[S_META + 5u]);
+  }
+  for (var i = tid; i < NCOL + 2u; i += WG) { wcs[i] = atomicLoad(&sched[S_CSTART + i]); }
+  for (var i = tid; i < ND; i += WG) { aqd[i] = art[A_QDH + i]; }
+  if (SLEEP == 1u) {
+    for (var a = tid; a < NA; a += WG) {
+      if (!node_asleep(i32(NB + a))) { continue; }
+      let ai = art_info(a);
+      for (var d = ai.z; d < ai.z + ai.w; d++) { aqd[d] = 0.0; }
+    }
+  }
+  for (var b = tid; b < NB; b += WG) {
+    let kind = body_kind(i32(b));
+    imp[b * 2u] = vec4f(0.0); imp[b * 2u + 1u] = vec4f(0.0);
+    if (kind == 1u) {
+      // Kinematic bodies keep their prescribed twist; gravity skips them and disable_gravity bodies.
+      let fl = body_flags(i32(b));
+      var v = vel[b * 2u].xyz + select(P.gravity.xyz * P.dt, vec3f(0.0), node_asleep(i32(b)) || fl != 0u);
+      var w = vel[b * 2u + 1u].xyz;
+      // Applied wrench (State.body_f): force and torque at the COM, world frame.
+      let bfo = A_BF + b * 8u;
+      if ((fl & 1u) == 0u && (any(ld3(bfo) != vec3f(0.0)) || any(ld3(bfo + 4u) != vec3f(0.0)))) {
+        let R = qmat(poses[P_BODY + b * 2u + 1u]);
+        v += ld3(bfo) * body_inv_mass(i32(b)) * P.dt;
+        w += R * (body_inv_inertia(i32(b)) * (transpose(R) * ld3(bfo + 4u))) * P.dt;
+      }
+      let I = body_inertia(i32(b));
+      let iso = I[0][0] == I[1][1] && I[1][1] == I[2][2] && I[0][1] == 0.0 && I[0][2] == 0.0 && I[1][2] == 0.0;
+      if ((fl & 1u) == 0u && !iso && any(w != vec3f(0.0))) {
+        let R = qmat(poses[P_BODY + b * 2u + 1u]);
+        w = R * gyroscopic_velocity(I, transpose(R) * w, P.dt);
+      }
+      if (P.pick_target.w > 0.5 && u32(P.pick_local.w) == b) {
+        let pw = pick_impulse(b, v, w);
+        v = pw[0]; w = pw[1];
+      }
+      tw[b * 2u] = vec4f(v, 0.0);
+      tw[b * 2u + 1u] = vec4f(w, 0.0);
+    }
+  }
+  for (var i = tid; i < 2u * ND; i += WG) { art[A_LIM + i] = 0.0; }
+  for (var i = tid; i < ND; i += WG) { art[A_FRIC + i] = 0.0; art[A_DRV + i] = 0.0; }
+  // Slot table: each scheduled row with its unit and bodies, one load per row in the sweeps.
+  let nslot = min(atomicLoad(&sched[S_CSTART + NCOL + 1u]), MAXC);
+  for (var u = tid; u < nslot; u += WG) {
+    let row = atomicLoad(&sched[S_PORD + u]); let us = atomicLoad(&sched[S_RUNIT + row]);
+    let key = atomicLoad(&sched[S_UKEY + us]);
+    let s0 = atomicLoad(&sched[S_USTART + us]);
+    rows[MAXC * ROWS + 2u * u] = vec4f(f32(row), f32(us), f32(i32(key & 0xffffu) - 1), f32(i32(key >> 16u) - 1));
+    rows[MAXC * ROWS + 2u * u + 1u] = vec4f(f32(s0), f32(s0 + atomicLoad(&sched[S_USIZE + us])), 0.0, 0.0);
+  }
+  storageBarrier(); workgroupBarrier();
+  if (tid < NA) { art_twists(tid); }
+  workgroupBarrier();
+  dense_phase(tid, 0u, 0u, 0u);
+  let ws = workgroupUniformLoad(&wn);
+  sweep(tid, 0u, ws.y, 0u, 0u);
+  if (CTI == 1u) {
+    // row_schedule="contact_then_internal": all contact iterations, then the joint-internal rows.
+    for (var it = 0u; it < P.iterations; it++) { if (NEST == 1u) { momentum_step(tid, ws.y, it); } sweep(tid, 1u, ws.y, it, 1u); }
+    for (var it = 0u; it < P.iterations; it++) { sweep(tid, 1u, ws.y, it, 2u); }
+  } else {
+    for (var it = 0u; it < P.iterations; it++) { if (NEST == 1u) { momentum_step(tid, ws.y, it); } sweep(tid, 1u, ws.y, it, 0u); }
+  }
+  // Velocity pass (velocity_iterations): positions integrate with the velocities reached here;
+  // further bias-free sweeps from the accumulated impulses set the output velocities.
+  if (VELITERS > 0u) {
+    for (var b = tid; b < NB; b += WG) {
+      st3(A_SNAP + b * 8u, tw[b * 2u].xyz); st3(A_SNAP + b * 8u + 4u, tw[b * 2u + 1u].xyz);
+    }
+    for (var i = tid; i < ND; i += WG) { art[A_SNAP + NB * 8u + i] = aqd[i]; }
+    // Contact rhs without bias: 0, or a speculative gap still open at the snapshot velocity.
+    for (var us = tid; us < ws.x; us += WG) {
+      let key = atomicLoad(&sched[S_UKEY + us]);
+      let a = i32(key & 0xffffu) - 1; let b = i32(key >> 16u) - 1;
+      let ta = load_tw(a); let tb = load_tw(b);
+      let s0 = atomicLoad(&sched[S_USTART + us]);
+      for (var i = s0; i < s0 + atomicLoad(&sched[S_USIZE + us]); i++) {
+        let o = i * ROWS;
+        let phi = rows[o + 6u].w;
+        if (phi >= 1e29) { continue; }
+        let n = rows[o].xyz;
+        let jv = dot(n, (tb[0] + cross(tb[1], rows[o + 4u].xyz)) - (ta[0] + cross(ta[1], rows[o + 3u].xyz)));
+        rows[o + 1u].w = select(0.0, phi / P.dt, phi > 0.0 && phi + P.dt * jv > 1e-6);
+      }
+    }
+    let nd = min(atomicLoad(&sched[S_META + 3u]), MAXDENSE);
+    for (var i = tid; i < nd; i += WG) {
+      let o = A_DENSE + i * DPS;
+      if (art[o + 21u] > 0.5 || art[o + 22u] >= 1e29) { continue; }
+      let ai = art_info(u32(art[o]));
+      var jv = 0.0;
+      for (var k = 0u; k < ai.w; k++) { jv += art[o + DHDR + k] * aqd[ai.z + k]; }
+      let phi = art[o + 22u];
+      art[o + 4u] = select(0.0, phi / P.dt, phi > 0.0 && phi + P.dt * jv > 1e-6);
+    }
+    storageBarrier(); workgroupBarrier();
+    vpass = true;
+    for (var it = 0u; it < VELITERS; it++) { sweep(tid, 1u, ws.y, P.iterations + it, 0u); }
+    vpass = false;
+  }
+  // Store impulses for the next substep's warm start. Rows sharing a key keep the largest normal impulse
+  // (a value, not a row position), so the table repeats run to run.
+  let nc = atomicLoad(&sched[S_USTART + ws.x]);
+  let ndense = min(atomicLoad(&sched[S_META + 3u]), MAXDENSE);
+  let wbase = (1u - P.parity) * WH;
+  // S_WWIN was cleared with this table in prepare.
+  for (var i = tid; i < nc + ndense; i += WG) {
+    let key = warm_row_key(i, nc);
+    atomicStore(&sched[S_WSLOT + i], 0xffffffffu);
+    if (key == 0xffffffffu) { continue; }
+    var h = key % WH;
+    for (var probe = 0u; probe < 32u; probe++) {
+      let r = atomicCompareExchangeWeak(&warm[wbase + h], 0u, key);
+      if (r.exchanged || r.old_value == key) { atomicMax(&sched[S_WWIN + h], warm_row_rank(i, nc)); atomicStore(&sched[S_WSLOT + i], h); break; }
+      if (r.old_value == 0u) { continue; }
+      h = (h + 1u) % WH;
+    }
+  }
+  storageBarrier(); workgroupBarrier();
+  for (var i = tid; i < nc + ndense; i += WG) {
+    let key = warm_row_key(i, nc);
+    if (key == 0xffffffffu) { continue; }
+    let h = atomicLoad(&sched[S_WSLOT + i]);
+    if (h >= WH || atomicLoad(&warm[wbase + h]) != key || atomicLoad(&sched[S_WWIN + h]) != warm_row_rank(i, nc)) { continue; }
+    let v = warm_row_value(i, nc);
+    let vo = 2u * WH + (wbase + h) * 4u;
+    atomicStore(&warm[vo], bitcast<u32>(v.x));
+    atomicStore(&warm[vo + 1u], bitcast<u32>(v.y));
+    atomicStore(&warm[vo + 2u], bitcast<u32>(v.z));
+    atomicStore(&warm[vo + 3u], bitcast<u32>(v.w));
+  }
+  // Integrate (anchors need the start poses afterwards).
+  if (PATCH == 1u) {
+    for (var b = tid; b < NB * 2u; b += WG) { poses[P_PREV + b] = poses[P_BODY + b]; }
+    storageBarrier(); workgroupBarrier();
+  }
+  for (var b = tid; b < NB; b += WG) {
+    if (body_kind(i32(b)) != 1u) { continue; }
+    var v = tw[b * 2u].xyz; var w = tw[b * 2u + 1u].xyz;
+    let damp = select(1.0 - body_limits(i32(b)).x * P.dt, 1.0, (body_flags(i32(b)) & 1u) != 0u);
+    vel[b * 2u] = vec4f(v, 0.0); vel[b * 2u + 1u] = vec4f(w * damp, 0.0);
+    if (VELITERS > 0u) { let s = snap_tw(i32(b)); v = s[0]; w = s[1]; }
+    if (node_asleep(i32(b))) { vel[b * 2u] = vec4f(0.0); vel[b * 2u + 1u] = vec4f(0.0); continue; }
+    let c = poses[P_BODY + b * 2u].xyz + v * P.dt;
+    var q = poses[P_BODY + b * 2u + 1u];
+    q = normalize(q + 0.5 * P.dt * qmul(vec4f(w, 0.0), q));
+    poses[P_BODY + b * 2u] = vec4f(c, 0.0);
+    poses[P_BODY + b * 2u + 1u] = q;
+  }
+  for (var i = tid; i < ND; i += WG) {
+    art[A_QD + i] = aqd[i];
+    if (VELITERS > 0u) { aqd[i] = art[A_SNAP + NB * 8u + i]; }
+  }
+  // Floating-base roots: Steel's angular damping on the stored angular velocity.
+  for (var l = tid; l < NL; l += WG) {
+    if (link_type(l) != JT_FREE || link_parent(l) >= 0) { continue; }
+    let k = 1.0 - body_limits(link_body(l)).x * P.dt;
+    let d = link_dof(l);
+    art[A_QD + d + 3u] *= k; art[A_QD + d + 4u] *= k; art[A_QD + d + 5u] *= k;
+  }
+  workgroupBarrier();
+  if (tid < NA) {
+    let ai = art_info(tid);
+    for (var k = 0u; k < ai.y; k++) {
+      let l = ai.x + k;
+      let qs = link_qs(l); let d = link_dof(l);
+      let t = link_type(l);
+      if (t == JT_REVOLUTE || t == JT_PRISMATIC || t == JT_D6) {
+        for (var r = 0u; r < link_ndof(l); r++) { art[A_Q + qs + r] += aqd[d + r] * P.dt; }
+      }
+      if (t == JT_BALL) {
+        let w = vec3f(aqd[d], aqd[d + 1u], aqd[d + 2u]);
+        var q = vec4f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u], art[A_Q + qs + 3u]);
+        q = normalize(q + 0.5 * P.dt * qmul(vec4f(w, 0.0), q));
+        art[A_Q + qs] = q.x; art[A_Q + qs + 1u] = q.y; art[A_Q + qs + 2u] = q.z; art[A_Q + qs + 3u] = q.w;
+      }
+      if (t == JT_FREE) {
+        for (var c = 0u; c < 3u; c++) { art[A_Q + qs + c] += aqd[d + c] * P.dt; }
+        let w = vec3f(aqd[d + 3u], aqd[d + 4u], aqd[d + 5u]);
+        var q = vec4f(art[A_Q + qs + 3u], art[A_Q + qs + 4u], art[A_Q + qs + 5u], art[A_Q + qs + 6u]);
+        q = normalize(q + 0.5 * P.dt * qmul(vec4f(w, 0.0), q));
+        art[A_Q + qs + 3u] = q.x; art[A_Q + qs + 4u] = q.y; art[A_Q + qs + 5u] = q.z; art[A_Q + qs + 6u] = q.w;
+      }
+    }
+    art_fk(tid);
+    for (var k = 0u; k < ai.y; k++) {
+      let l = ai.x + k;
+      let b = u32(link_body(l));
+      poses[P_BODY + b * 2u] = vec4f(ld3(lo(l) + L_COM), 0.0);
+      poses[P_BODY + b * 2u + 1u] = link_rot(l);
+    }
+  }
+  // Friction anchors: advance each displacement by the pair's relative pose motion at the anchor
+  // (Steel's SE(3) screw form, which also sees integration drift) and keep it for the next step,
+  // unless the region lost its load or the anchor is sliding at the friction limit.
+  if (PATCH == 1u) {
+    storageBarrier(); workgroupBarrier();
+    let ab = AK + (1u - P.parity) * AH;
+    for (var i = tid; i < nc; i += WG) {
+      let o = i * ROWS;
+      if (rows[o + PO].w != 2.0) { continue; }
+      let pair = bitcast<u32>(rows[o + PO + 3u].w);
+      let a = i32(pair & 0xffffu) - 1; let b = i32(pair >> 16u) - 1;
+      let fra = rows[o + PO].xyz; let frb = rows[o + PO + 1u].xyz;
+      let k = u32(rows[o + PO + 1u].w);
+      let ex = rows[o + PO + 2u];
+      let lim = ex.w;
+      if (lim <= 0.0) { continue; }
+      let n = rows[o].xyz; let t1 = rows[o + 1u].xyz; let t2 = rows[o + 2u].xyz;
+      var ta = load_tw(a); var tb = load_tw(b);
+      if (VELITERS > 0u) { ta = snap_tw(a); tb = snap_tw(b); }
+      let vrel = (tb[0] + cross(tb[1], frb)) - (ta[0] + cross(ta[1], fra));
+      let lam = rows[o + 6u];
+      let lt = t1 * lam.y + t2 * lam.z;
+      let r = max(min(body_radius(a), body_radius(b)), 1e-4);
+      if (length(lt) >= (1.0 - 1e-5) * lim && dot(vrel, lt) < -lim * 1e-5 * r / P.dt) { continue; }
+      var qa = vec4f(0.0, 0.0, 0.0, 1.0); var ca = vec3f(0.0);
+      if (a >= 0) { qa = poses[P_BODY + u32(a) * 2u + 1u]; ca = poses[P_BODY + u32(a) * 2u].xyz; }
+      let ll = rows[o + PO + 3u].xyz;
+      let x = ca + qrot(qa, ll);
+      var e = ex.xyz + body_motion(b, x) - body_motion(a, x);
+      e -= n * dot(n, e);
+      let el = qinvrot(qa, e);
+      let hk = anchor_hash(pair, k);
+      var h = hk % AH;
+      for (var probe = 0u; probe < 32u; probe++) {
+        let res = atomicCompareExchangeWeak(&warm[ab + h], 0u, hk);
+        if (res.exchanged) {
+          let vo = AV + ((1u - P.parity) * AH + h) * AVN;
+          let il = qinvrot(qa, lt); let nl_ = qinvrot(qa, n);
+          atomicStore(&warm[vo + 11u], bitcast<u32>(nl_.x)); atomicStore(&warm[vo + 12u], bitcast<u32>(nl_.y)); atomicStore(&warm[vo + 13u], bitcast<u32>(nl_.z));
+          atomicStore(&warm[vo + 8u], bitcast<u32>(il.x)); atomicStore(&warm[vo + 9u], bitcast<u32>(il.y)); atomicStore(&warm[vo + 10u], bitcast<u32>(il.z));
+          atomicStore(&warm[vo], pair); atomicStore(&warm[vo + 1u], k);
+          atomicStore(&warm[vo + 2u], bitcast<u32>(ll.x)); atomicStore(&warm[vo + 3u], bitcast<u32>(ll.y)); atomicStore(&warm[vo + 4u], bitcast<u32>(ll.z));
+          atomicStore(&warm[vo + 5u], bitcast<u32>(el.x)); atomicStore(&warm[vo + 6u], bitcast<u32>(el.y)); atomicStore(&warm[vo + 7u], bitcast<u32>(el.z));
+          break;
+        }
+        if (res.old_value == 0u) { continue; }
+        h = (h + 1u) % AH;
+      }
+    }
+  }
+  if (tid == 0u) {
+    atomicMax(&stats[1], atomicLoad(&counters[1]));
+    atomicMax(&stats[2], wn.y);
+    atomicMax(&stats[3], wn.x);
+    atomicMax(&stats[4], atomicLoad(&counters[0]));
+    atomicStore(&stats[5], atomicLoad(&counters[1]));
+    atomicStore(&stats[6], wn.y);
+    atomicStore(&stats[8], atomicLoad(&sched[S_META + 5u]));
+    atomicMax(&stats[7], atomicLoad(&sched[S_META + 3u]));
+    atomicStore(&counters[0], 0u);
+    atomicStore(&counters[1], 0u);
+  }
+}
+`;
+}
+
+// Canonical contact order, independent of which narrowphase workgroup emitted first: the narrowphase
+// writes craw, and the contacts land in contacts sorted by (body pair, feature key, point bits), so units,
+// colors and sweeps repeat run to run. Two dispatches: SB-key blocks sort in workgroup memory, then each
+// key's final slot is its block rank plus its rank in every other block (binary search).
