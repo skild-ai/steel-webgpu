@@ -23,6 +23,10 @@ export interface SimOptions {
   warmStart?: number;
   /** Solver block overrides, e.g. `{ enable_sleeping: true }`. */
   solver?: Record<string, unknown>;
+  /** Enable GPU forward tape recording and `sim.backward()` implicit adjoint pass. */
+  differentiable?: boolean;
+  /** Maximum substeps stored in the GPU tape when `differentiable` is true (default 64). */
+  maxTapeSteps?: number;
 }
 
 /** A body being pulled toward a world point by the mouse spring. */
@@ -94,6 +98,17 @@ export declare class Sim {
     body: number,
     props?: { mass?: number; com?: ArrayLike<number>; inertia?: ArrayLike<number> },
   ): ReturnType<typeof import('./builder.js').computePrincipalInertia>;
+  backward(
+    terminalGrad?: { dBodyQd?: ArrayLike<number>; dJointQd?: ArrayLike<number> },
+    opts?: { steps?: number; regularization?: number },
+  ): Promise<{
+    steps: number;
+    dBodyQd: Float32Array;
+    dJointQd: Float32Array;
+    dJointForce: Float32Array;
+    dTargetQ: Float32Array;
+    dTargetQd: Float32Array;
+  }>;
   state(): Promise<SimState>;
   read(name: string, bytes: number, offset?: number): Promise<ArrayBuffer>;
   poses(): Promise<Float32Array>;

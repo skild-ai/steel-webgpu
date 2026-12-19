@@ -627,6 +627,56 @@ function capsuleInertia(mass, radius, length) {
  * - Mixed `JOINT_CABLE` (3-DOF inextensible / 6-DOF extensible), `JT_REVOLUTE`, `JT_PRISMATIC`, `JT_BALL`, `JT_FIXED`, `JT_FREE`.
  */
 export function compileRodTree(cables = [], bodies = [], joints = []) {
+  // Normalize SceneBuilder's per-joint CableJointJson[] into chain descriptors automatically.
+  if (Array.isArray(cables) && cables.length > 0 && cables[0] && cables[0].child !== undefined && !cables[0].points && !cables[0].segmentLengths) {
+    const bodyPos = (b) => {
+      if (b < 0 || !bodies?.q?.[b]) return [0, 0, 0];
+      const q = bodies.q[b];
+      return [q[0], q[1], q[2]];
+    };
+    const byParent = new Map();
+    const childSet = new Set();
+    for (const cj of cables) {
+      if (!byParent.has(cj.parent)) byParent.set(cj.parent, []);
+      byParent.get(cj.parent).push(cj);
+      childSet.add(cj.child);
+    }
+    const chains = [];
+    for (const cj of cables) {
+      if (childSet.has(cj.parent)) continue;
+      // Walk chain from root parent
+      const pts = [bodyPos(cj.parent)];
+      const segLens = [];
+      let cur = cj;
+      while (cur) {
+        pts.push(bodyPos(cur.child));
+        const len = cur.rest_length > 1e-6 ? cur.rest_length : Math.hypot(
+          pts[pts.length - 1][0] - pts[pts.length - 2][0],
+          pts[pts.length - 1][1] - pts[pts.length - 2][1],
+          pts[pts.length - 1][2] - pts[pts.length - 2][2],
+        );
+        segLens.push(Math.max(len, 0.05));
+        const nexts = byParent.get(cur.child);
+        cur = nexts?.[0] ?? null;
+      }
+      chains.push({
+        points: pts,
+        segmentLengths: segLens,
+        extensible: !!cj.extensible,
+        bendStiffness: cj.bend_stiffness ?? 0,
+        bendDamping: cj.bend_damping ?? 0,
+        twistStiffness: cj.twist_stiffness ?? 0,
+        twistDamping: cj.twist_damping ?? 0,
+        stretchStiffness: cj.stretch_stiffness ?? 0,
+        stretchDamping: cj.stretch_damping ?? 0,
+        rootFixed: cj.parent < 0 || Boolean(bodies?.kinematic?.[cj.parent]),
+      });
+    }
+    cables = chains;
+    bodies = [];
+    joints = [];
+  }
+
   const rawBodies = [];
   const rawJoints = [];
   const closures = [];

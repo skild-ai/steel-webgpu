@@ -24,6 +24,7 @@ export function prepareWGSL(C) {
     F_SLEEP_MOTION: 0.005,
     A_SLP_POSE: 0,
     SPARSE_TORS: 0,
+    DIRECT_CLOSURE: 0,
     MAXTORS: 1,
     A_TORS: 0,
     S_UTORS: 0,
@@ -1716,7 +1717,9 @@ fn main(@builtin(local_invocation_index) tid: u32) {
   // Phase 7: dense rows for same-articulation contacts, in contact order, then loop closures and
   // mimics: fixed slots, so the dense sweep order repeats run to run.
   var nloop_rows = 0u;
-  for (var k = 0u; k < NLOOP; k++) { nloop_rows += select(1u, 2u, statF[SF_LOOP + k * 5u].w > 0.5); }
+  if (DIRECT_CLOSURE == 0u) {
+    for (var k = 0u; k < NLOOP; k++) { nloop_rows += select(1u, 2u, statF[SF_LOOP + k * 5u].w > 0.5); }
+  }
   if (tid == 0u) { atomicStore(&sched[S_META + 3u], ndc + nloop_rows + NMIMIC); }
   for (var c = c_lo; c < c_hi; c++) {
     if (atomicLoad(&sched[S_CSLOT + c]) != 0xffffffffu || atomicLoad(&sched[S_CLOCAL + c]) == 0u) { continue; }
@@ -1805,8 +1808,8 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     art[o + 24u] = select(select(1.0, hertz_w.y, phi <= 0.0), 1.0, bounce);
     art[o + 22u] = select(phi, 1e30, bounce);
   }
-  // Loop closures (Steel's connect rows): three point rows at the anchors' midpoint, plus two
-  // hinge-alignment rows for a revolute closure. A world parent contributes no dofs.
+  // Loop closures (Steel's connect rows): skipped when DIRECT_CLOSURE == 1u (handled by closureBuild/closureSolve).
+  if (DIRECT_CLOSURE == 0u) {
   for (var i = tid; i < NLOOP; i += WG) {
     let L0 = statF[SF_LOOP + i * 5u];
     let pl = i32(L0.x); let cl = u32(L0.y); let art_id = u32(L0.z);
@@ -1841,6 +1844,7 @@ fn main(@builtin(local_invocation_index) tid: u32) {
       let err = cross(ap, ac);
       put_bilateral(A_DENSE + (slot + 1u) * DPS, art_id, &Ja, 2u, P.beta * vec3f(dot(e1, err), dot(e2, err), 0.0) / P.dt);
     }
+  }
   }
   // Mimic rows: qd_follower - c1 * qd_leader, Baumgarte on q_follower - c1 * q_leader - c0.
   for (var i = tid; i < NMIMIC; i += WG) {

@@ -100,7 +100,7 @@ export function tapeCaptureWGSL(C0 = {}) {
   const C = mergeTapeConstants(C0);
 
   return (
-    HEADER(C, ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'art']) +
+    HEADER(C, ['statF', 'poses', 'vel', 'sched', 'rows', 'art']) +
     BODY +
     TAPE_BINDINGS +
     TAPE_HELPERS +

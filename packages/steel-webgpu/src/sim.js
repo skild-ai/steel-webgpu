@@ -4,6 +4,7 @@ import {
   CLOSURE_USES, closureBuildWGSL, closureSolveWGSL,
   pinchDetectWGSL, pinchSolveWGSL,
   rodTreeForwardWGSL, rodTreeBackwardABAWGSL,
+  tapeCaptureWGSL, backwardAdjointWGSL,
 } from './wgsl.js';
 import { computePrincipalInertia } from './builder.js';
 import { cookBrickSparseMeshSDF, sampleBrickSparseSDF, buildHullVertexAdjacency } from './sdf.js';
@@ -13,6 +14,7 @@ import {
   JOINT_CABLE, validateCableDescriptor, compileRodTree, createRodTreeState,
   stepRodTreeCPU, serializeCableScene, parseCableScene,
 } from './cable.js';
+import { tapeBufferLayout } from './backward.js';
 
 export { SceneBuilder, convexHull, computePrincipalInertia } from './builder.js';
 export { loadURDF, loadMJCF, loadUSDA, parseUSDA, parseSTL, parseOBJ, fetchMesh, quatRpy } from './loaders.js';
@@ -107,6 +109,7 @@ export class Sim {
     this.posePool = [];
     this.readPool = new Map();
     this.queryBuf?.destroy(); this.querySet?.destroy();
+    this.tapeCtrlBuf?.destroy();
   }
 
   build() {
@@ -132,12 +135,14 @@ export class Sim {
     for (const [art, js] of artJoints) {
       if (art < 0) { loops.push(...js); continue; }
       if (js.length === 1 && (J.type[js[0]] === JT.FREE || J.type[js[0]] === JT.DISTANCE)) continue;
+      if (js.every((j) => J.type[j] === JT.CABLE)) continue;
       const a = arts.length;
       const linkStart = links.length, dofStart = dofs.length;
       const localLink = new Map();
       for (const j of js) {
         // Steel steps DISTANCE joints as FREE ones (their distance limits are not enforced there).
         const t = J.type[j] === JT.DISTANCE ? JT.FREE : J.type[j];
+        if (t === JT.CABLE) continue;
         const b = J.child[j];
         const l = links.length;
         localLink.set(b, l);
@@ -576,6 +581,13 @@ export class Sim {
     const pinchActive = pinchStatus.active;
     const pinchLayout = pinchBufferLayout(4, 16, MAXC);
     const convEps = SV.convergence_epsilon ?? 0;
+    // Differentiable GPU tape & implicit adjoint (2afa45a / 282031a / 6d9f689).
+    const diffOn = !!this.opts.differentiable;
+    const maxTapeSteps = this.opts.maxTapeSteps ?? 64;
+    const tapeLayout = diffOn ? tapeBufferLayout(maxTapeSteps, MAXC, Math.max(ND, 1), Math.max(NB, 1)) : null;
+    this.differentiable = diffOn;
+    this.tapeLayout = tapeLayout;
+    this.tapeSteps = 0;
     const contactHertz = SV.contact_hertz ?? 0;
     const sleepMotion = SV.sleep_motion_threshold ?? 0;
     const sweepVel = !!SV.sweep_velocity_aabb;
@@ -658,6 +670,7 @@ export class Sim {
       HAS_CABLES: hasCables ? 1 : 0,
       ...(closPlan ? closPlan.constants : {}),
       ...(pinchActive ? pinchLayout.constants : {}),
+      ...(tapeLayout ? tapeLayout.constants : {}),
       ...(rodTree ? {
         ROD_NA: rodTree.articulationCount, ROD_NJ: rodTree.jointCount, ROD_NB: rodTree.bodyCount,
         ROD_ND: rodTree.dofCount, ROD_NC: rodTree.coordCount, ROD_NCLOS: rodTree.closures.length,
@@ -750,9 +763,10 @@ export class Sim {
       kernels.pinchSolve = [pinchSolveWGSL, PINCH_USES, 'pinch_solve'];
     }
     if (hasCables) {
-      const ROD_USES = ['statF', 'statU', 'poses', 'vel', 'art'];
-      kernels.rodTreeForward = [rodTreeForwardWGSL, ROD_USES];
-      kernels.rodTreeBackward = [rodTreeBackwardABAWGSL, ROD_USES];
+      const ROD_FWD_USES = ['statF', 'statU', 'poses', 'vel', 'art'];
+      const ROD_BWD_USES = ['statF', 'statU', 'poses', 'vel', 'warm', 'art'];
+      kernels.rodTreeForward = [rodTreeForwardWGSL, ROD_FWD_USES];
+      kernels.rodTreeBackward = [rodTreeBackwardABAWGSL, ROD_BWD_USES];
     }
     // Pipelines with identical source are compiled once per device and shared by later Sims.
     const cache = PIPELINES.get(dev) ?? PIPELINES.set(dev, new Map()).get(dev);
@@ -815,6 +829,87 @@ export class Sim {
         this.pipes[name].pipeline = entry.pipeline;
       }
     }
+    // Differentiable GPU tape & adjoint buffers + pipelines (@group(2)).
+    if (diffOn && tapeLayout) {
+      const mkTape = (name, size) => dev.createBuffer({ label: name, size: Math.max(16, Math.ceil(size / 16) * 16), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
+      this.buffers.tapeF = mkTape('tapeF', tapeLayout.sizes.tapeFBytes);
+      this.buffers.tapeU = mkTape('tapeU', tapeLayout.sizes.tapeUBytes);
+      this.buffers.adjointF = mkTape('adjointF', tapeLayout.sizes.adjointFBytes);
+      this.tapeCtrlBuf = dev.createBuffer({ label: 'tapeCtrl', size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      const tapeUses = ['statF', 'poses', 'vel', 'sched', 'rows', 'art'];
+      const adjUses = ['statF', 'statU', 'art'];
+      const mkG0Layout = (uses) => dev.createBindGroupLayout({
+        entries: uses.map((u) => ({
+          binding: BUFFER_NAMES.indexOf(u),
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: u === 'statF' || u === 'statU' ? 'read-only-storage' : 'storage' },
+        })),
+      });
+      const tapeGroup0Layout = mkG0Layout(tapeUses);
+      const adjGroup0Layout = mkG0Layout(adjUses);
+      const tapeGroup2Layout = dev.createBindGroupLayout({
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        ],
+      });
+      const adjGroup2Layout = dev.createBindGroupLayout({
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+          { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        ],
+      });
+      const tapeGroup0 = dev.createBindGroup({
+        layout: tapeGroup0Layout,
+        entries: tapeUses.map((u) => ({ binding: BUFFER_NAMES.indexOf(u), resource: { buffer: this.buffers[u] } })),
+      });
+      const adjGroup0 = dev.createBindGroup({
+        layout: adjGroup0Layout,
+        entries: adjUses.map((u) => ({ binding: BUFFER_NAMES.indexOf(u), resource: { buffer: this.buffers[u] } })),
+      });
+      const tapeGroup2 = dev.createBindGroup({
+        layout: tapeGroup2Layout,
+        entries: [
+          { binding: 0, resource: { buffer: this.buffers.tapeF } },
+          { binding: 1, resource: { buffer: this.buffers.tapeU } },
+          { binding: 3, resource: { buffer: this.tapeCtrlBuf } },
+        ],
+      });
+      const adjGroup2 = dev.createBindGroup({
+        layout: adjGroup2Layout,
+        entries: [
+          { binding: 0, resource: { buffer: this.buffers.tapeF } },
+          { binding: 1, resource: { buffer: this.buffers.tapeU } },
+          { binding: 2, resource: { buffer: this.buffers.adjointF } },
+          { binding: 3, resource: { buffer: this.tapeCtrlBuf } },
+        ],
+      });
+      const capMod = dev.createShaderModule({ label: 'tapeCapture', code: tapeCaptureWGSL(this.C) });
+      const capPL = dev.createPipelineLayout({ bindGroupLayouts: [tapeGroup0Layout, this.paramLayout, tapeGroup2Layout] });
+      const adjMod = dev.createShaderModule({ label: 'backwardAdjoint', code: backwardAdjointWGSL(this.C) });
+      const adjPL = dev.createPipelineLayout({ bindGroupLayouts: [adjGroup0Layout, this.paramLayout, adjGroup2Layout] });
+      const mkPipe = (mod, layout, entryPoint) => {
+        const desc = { label: entryPoint, layout, compute: { module: mod, entryPoint } };
+        if (this.opts.asyncCompile) {
+          const holder = { pipeline: null };
+          pending.push(dev.createComputePipelineAsync(desc).then((p) => { holder.pipeline = p; }));
+          return holder;
+        }
+        return { pipeline: dev.createComputePipeline(desc) };
+      };
+      this.diffPipes = {
+        group0: tapeGroup0, adjGroup0, tapeGroup2, adjGroup2,
+        capBodies: mkPipe(capMod, capPL, 'tape_capture_bodies'),
+        capDofs: mkPipe(capMod, capPL, 'tape_capture_dofs'),
+        capRows: mkPipe(capMod, capPL, 'tape_capture_rows'),
+        classify: mkPipe(adjMod, adjPL, 'backward_classify_rows'),
+        solveAdj: mkPipe(adjMod, adjPL, 'backward_solve_adjoint'),
+        pullDofs: mkPipe(adjMod, adjPL, 'backward_pullback_dofs'),
+      };
+    }
     this.ready = Promise.all(pending).then(() => this);
     // Two frames of substeps in flight: a frame never reuses a uniform before the GPU reads it.
     this.params = [];
@@ -843,6 +938,7 @@ export class Sim {
     q.writeBuffer(this.buffers.counters, 0, new Uint32Array(16));
     q.writeBuffer(this.buffers.stats, 0, new Uint32Array(16));
     this.phase = 0; this.time = 0; this.frame = 0; this.substepCount = 0;
+    this.tapeSteps = 0;
     this.pick = null;
   }
 
@@ -916,11 +1012,37 @@ export class Sim {
           if (this.pipes.closureBuild) this.dispatch(pass, 'closureBuild', pg);
           if (this.pipes.closureSolve) this.dispatch(pass, 'closureSolve', pg);
           if (this.pipes.pinchDetect) this.dispatch(pass, 'pinchDetect', pg);
-        } else if (name === 'solve') {
           if (this.pipes.pinchSolve) this.dispatch(pass, 'pinchSolve', pg);
         }
       }
       if (this.pipes.rodTreeBackward) this.dispatch(pass, 'rodTreeBackward', pg);
+      if (this.differentiable && this.diffPipes && this.tapeSteps < this.tapeLayout.constants.TAPE_MAX_STEPS) {
+        const dt = 1 / this.scene.json.fps / this.opts.substeps;
+        const ctrlAb = new ArrayBuffer(32);
+        const cu = new Uint32Array(ctrlAb), cf = new Float32Array(ctrlAb);
+        cu[0] = this.tapeSteps;
+        cu[1] = this.C.MAXC;
+        cu[2] = this.NB;
+        cu[3] = this.ND;
+        cf[4] = dt;
+        cf[5] = this.solver.contact_compliance ? 0 : this.opts.regularization;
+        cu[6] = 0;
+        cu[7] = 0;
+        this.device.queue.writeBuffer(this.tapeCtrlBuf, 0, ctrlAb);
+        const dp = this.diffPipes;
+        pass.setBindGroup(0, dp.group0);
+        pass.setBindGroup(1, pg);
+        pass.setBindGroup(2, dp.tapeGroup2);
+        pass.setPipeline(dp.capBodies.pipeline);
+        pass.dispatchWorkgroups(Math.ceil(Math.max(this.NB, 1) / 64));
+        if (this.ND > 0) {
+          pass.setPipeline(dp.capDofs.pipeline);
+          pass.dispatchWorkgroups(Math.ceil(this.ND / 64));
+        }
+        pass.setPipeline(dp.capRows.pipeline);
+        pass.dispatchWorkgroups(Math.ceil(this.C.MAXC / 64));
+        this.tapeSteps++;
+      }
     }
     pass.end();
     this.advanceClock();
@@ -1046,6 +1168,73 @@ export class Sim {
     B.inertia[body] = [...props.inertia];
     this.device.queue.writeBuffer(this.buffers.statF, o * 4, this.statF.subarray(o, o + 32));
     return props;
+  }
+
+  // Run GPU implicit active-set adjoint backward pass over recorded tape steps (2afa45a / 282031a).
+  async backward(terminalGrad = {}, opts = {}) {
+    if (!this.differentiable || !this.diffPipes || !this.tapeLayout) {
+      throw new Error('Sim was not created with { differentiable: true }');
+    }
+    const steps = Math.min(opts.steps ?? this.tapeSteps, this.tapeSteps);
+    const tl = this.tapeLayout.constants;
+    const adjFloats = this.tapeLayout.sizes.adjointFBytes / 4;
+    const adjInit = new Float32Array(adjFloats);
+    if (terminalGrad.dBodyQd) {
+      for (let b = 0; b < this.NB; b++) {
+        const bo = tl.ADJ_OFF_BODY + b * 6;
+        for (let k = 0; k < 6; k++) adjInit[bo + k] = terminalGrad.dBodyQd[b * 6 + k] ?? 0;
+      }
+    }
+    if (terminalGrad.dJointQd) {
+      for (let d = 0; d < this.ND; d++) {
+        adjInit[tl.ADJ_OFF_DOF + d * 4] = terminalGrad.dJointQd[d] ?? 0;
+      }
+    }
+    this.device.queue.writeBuffer(this.buffers.adjointF, 0, adjInit);
+    const dt = 1 / this.scene.json.fps / this.opts.substeps;
+    const reg = opts.regularization ?? (this.solver.contact_compliance ? 0 : this.opts.regularization);
+    const dp = this.diffPipes;
+    const pg = this.params[0].group;
+    for (let s = steps - 1; s >= 0; s--) {
+      const ctrlAb = new ArrayBuffer(32);
+      const cu = new Uint32Array(ctrlAb), cf = new Float32Array(ctrlAb);
+      cu[0] = s; cu[1] = this.C.MAXC; cu[2] = this.NB; cu[3] = this.ND;
+      cf[4] = dt; cf[5] = reg; cu[6] = 0; cu[7] = 0;
+      this.device.queue.writeBuffer(this.tapeCtrlBuf, 0, ctrlAb);
+      const enc = this.device.createCommandEncoder();
+      const pass = enc.beginComputePass();
+      pass.setBindGroup(0, dp.adjGroup0);
+      pass.setBindGroup(1, pg);
+      pass.setBindGroup(2, dp.adjGroup2);
+      pass.setPipeline(dp.classify.pipeline);
+      pass.dispatchWorkgroups(Math.ceil(this.C.MAXC / 64));
+      pass.setPipeline(dp.solveAdj.pipeline);
+      pass.dispatchWorkgroups(1);
+      if (this.ND > 0) {
+        pass.setPipeline(dp.pullDofs.pipeline);
+        pass.dispatchWorkgroups(Math.ceil(this.ND / 64));
+      }
+      pass.end();
+      this.device.queue.submit([enc.finish()]);
+    }
+    await this.device.queue.onSubmittedWorkDone();
+    const outF = new Float32Array(await this.read('adjointF', this.tapeLayout.sizes.adjointFBytes));
+    const dBodyQd = new Float32Array(this.NB * 6);
+    for (let b = 0; b < this.NB; b++) {
+      dBodyQd.set(outF.subarray(tl.ADJ_OFF_BODY + b * 6, tl.ADJ_OFF_BODY + b * 6 + 6), b * 6);
+    }
+    const dJointQd = new Float32Array(this.ND);
+    const dJointForce = new Float32Array(this.ND);
+    const dTargetQ = new Float32Array(this.ND);
+    const dTargetQd = new Float32Array(this.ND);
+    for (let d = 0; d < this.ND; d++) {
+      const o = tl.ADJ_OFF_DOF + d * 4;
+      dJointQd[d] = outF[o];
+      dJointForce[d] = outF[o + 1];
+      dTargetQ[d] = outF[o + 2];
+      dTargetQd[d] = outF[o + 3];
+    }
+    return { steps, dBodyQd, dJointQd, dJointForce, dTargetQ, dTargetQd };
   }
 
   // Staging buffers are pooled by size: stats and state are read several times a second.
