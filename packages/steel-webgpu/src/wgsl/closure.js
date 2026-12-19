@@ -54,6 +54,13 @@ const CLOS_MIMIC: u32 = 4u;
 const CLOS_G_STRIDE: u32 = MAX_BLOCK_ROWS * MAX_BLOCK_ROWS;
 const CLOS_SMALL_MAT: u32 = CLOS_SMALL_MAX * CLOS_SMALL_MAX;
 
+var<workgroup> wClosUnif: u32;
+fn clos_uniform_atomic_load(tid: u32, p: ptr<workgroup, atomic<u32>>) -> u32 {
+  workgroupBarrier();
+  if (tid == 0u) { wClosUnif = atomicLoad(p); }
+  return workgroupUniformLoad(&wClosUnif);
+}
+
 fn clos_meta(c: u32) -> vec4f { return statF[SF_CLOS + c * 6u]; }
 fn clos_rA(c: u32) -> vec4f { return statF[SF_CLOS + c * 6u + 1u]; }
 fn clos_rB(c: u32) -> vec4f { return statF[SF_CLOS + c * 6u + 2u]; }
@@ -690,8 +697,8 @@ fn clos_solve_block_sram(blk_id: u32, tid: u32, vel_pass: bool) {
       workgroupBarrier();
     }
 
-    let act = workgroupUniformLoad(&wClosActive);
-    let pos = workgroupUniformLoad(&wClosAnyPos);
+    let act = clos_uniform_atomic_load(tid, &wClosActive);
+    let pos = clos_uniform_atomic_load(tid, &wClosAnyPos);
     if (act > 0u || pos == 0u || F_CLOS_PIVOT_SHIFT <= 0.0) { break; }
     shift = F_CLOS_PIVOT_SHIFT;
   }
@@ -736,6 +743,8 @@ fn clos_solve_block_sram(blk_id: u32, tid: u32, vel_pass: bool) {
   for (var idx = tid; idx < n * n; idx += CLOS_WG) {
     art[g_base + idx] = wClosG[idx];
   }
+  storageBarrier();
+  workgroupBarrier();
   for (var ci_idx = tid; ci_idx < blk.clos_count; ci_idx += CLOS_WG) {
     let c = statU[SU_CORD + blk.clos_start + ci_idx];
     let ci = clos_info(c);
@@ -828,8 +837,8 @@ fn clos_solve_block_sram(blk_id: u32, tid: u32, vel_pass: bool) {
       workgroupBarrier();
     }
 
-    let act = workgroupUniformLoad(&wClosActive);
-    let pos = workgroupUniformLoad(&wClosAnyPos);
+    let act = clos_uniform_atomic_load(tid, &wClosActive);
+    let pos = clos_uniform_atomic_load(tid, &wClosAnyPos);
     if (act > 0u || pos == 0u || F_CLOS_PIVOT_SHIFT <= 0.0) { break; }
     shift = F_CLOS_PIVOT_SHIFT;
   }
@@ -870,6 +879,8 @@ fn clos_solve_block_sram(blk_id: u32, tid: u32, vel_pass: bool) {
       art[A_CLOS_LAM + ra] = wClosLam[a];
     }
   }
+  storageBarrier();
+  workgroupBarrier();
   for (var ci_idx = tid; ci_idx < blk.clos_count; ci_idx += CLOS_WG) {
     let c = statU[SU_CORD + blk.clos_start + ci_idx];
     let ci = clos_info(c);
@@ -928,7 +939,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) tid:
     if (art[A_CLOS_SKIP + c] < 0.5) { atomicStore(&wBlockActive, 1u); }
   }
   workgroupBarrier();
-  if (workgroupUniformLoad(&wBlockActive) == 0u) { return; }
+  if (clos_uniform_atomic_load(tid, &wBlockActive) == 0u) { return; }
 
   // P.pad1 == 1u signals the unbiased velocity pass (preserves position-pass impulses, 4de17c4).
   let vel_pass = P.pad1 == 1u;
@@ -978,7 +989,7 @@ fn solve_closures(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_i
     if (art[A_CLOS_SKIP + c] < 0.5) { atomicStore(&wBlockActive, 1u); }
   }
   workgroupBarrier();
-  if (workgroupUniformLoad(&wBlockActive) == 0u) { return; }
+  if (clos_uniform_atomic_load(tid, &wBlockActive) == 0u) { return; }
 
   let vel_pass = P.pad1 == 1u;
 

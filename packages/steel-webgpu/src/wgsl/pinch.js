@@ -18,7 +18,7 @@ const DEFAULT_PINCH_CONSTS = pinchBufferLayout().constants;
 
 function mergePinchConstants(C) {
   return {
-    NDA: 1, JDIM: 3, MAXLP: 1, DRIVE_ROWS: 0, VEL_DRIVE_ACTIVE: 0, JFL: 0,
+    NDA: 1, JDIM: 3, MAXLP: 1, DRIVE_ROWS: 0, VEL_DRIVE_ACTIVE: 0, JFL: 0, S_PINCH_OWNED: 0,
     A_Q: 0, A_QD: 0, A_QDH: 0, A_BF: 0, A_JF: 0, A_JFL: 0, A_TGT: 0, A_TGTV: 0, A_DRV: 0, A_LIM: 0, A_FRIC: 0,
     ...DEFAULT_PINCH_CONSTS, ...C,
   };
@@ -325,6 +325,7 @@ fn pinch_detect(@builtin(local_invocation_id) lid: vec3u) {
   let m = workgroupUniformLoad(&tgM);
   for (var r = tid; r < m; r += PINCH_DWG) {
     pinchU[PINCH_U_OWNED + r] = 0u;
+    atomicStore(&sched[S_PINCH_OWNED + r], 0u);
   }
   workgroupBarrier();
 
@@ -523,6 +524,7 @@ fn pinch_detect(@builtin(local_invocation_id) lid: vec3u) {
             let nLocal = rowCursor - rowStart;
             let pm = pinch_mask_bit(nLocal);
             pinchU[PINCH_U_OWNED + r] = 1u;
+            atomicStore(&sched[S_PINCH_OWNED + r], 1u);
             pinchU[PINCH_U_ROWID + rowCursor] = r;
             pinchU[PINCH_U_DIR + rowCursor] = 0u;
             pinchU[PINCH_U_PATCH_LO + rowCursor] = pm.x;

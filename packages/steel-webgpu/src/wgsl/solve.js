@@ -37,6 +37,7 @@ export function solveWGSL(C, hooks = {}) {
     A_CLOS_LAM: 0,
     A_CLOS_G: 0,
     PINCH_BLOCKS: 0,
+    S_PINCH_OWNED: 0,
     HAS_CABLES: 0,
   });
   const defaultDirectClosureWGSL = (C.NCLOS_BLOCKS ?? 0) > 0 ? /* wgsl */ `
@@ -753,7 +754,7 @@ fn ${batched ? 'solve_unit_batch(us: u32, row: u32, a: i32, b: i32, s0: u32, s1:
 ${batched ? '  let ma = batch_mult(a, col); let mb = batch_mult(b, col);\n' : ''}  var ta = load_tw(a); var tb = load_tw(b);
 ${batched || convOn ? '  let start_a = ta; let start_b = tb;\n' : ''}  let art_u = (a >= 0 && body_kind(a) >= 2u) || (b >= 0 && body_kind(b) >= 2u);
   for (var i = row; i < row + 1u; i++) {
-    let o = i * ROWS;
+${pinchBlocks ? '    if (atomicLoad(&sched[S_PINCH_OWNED + i]) != 0u) { continue; }\n' : ''}    let o = i * ROWS;
     let r0 = rows[o]; let r1 = rows[o + 1u]; let r2 = rows[o + 2u];
     let ra = rows[o + 3u].xyz; let rb = rows[o + 4u].xyz;
     let n = r0.xyz; let t1 = r1.xyz; let t2 = r2.xyz;

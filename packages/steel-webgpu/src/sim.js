@@ -109,7 +109,8 @@ export class Sim {
     this.posePool = [];
     this.readPool = new Map();
     this.queryBuf?.destroy(); this.querySet?.destroy();
-    this.tapeCtrlBuf?.destroy();
+    for (const tc of this.tapeCtrlRing ?? []) tc.buf.destroy();
+    this.tapeCtrlRing = [];
   }
 
   build() {
@@ -238,7 +239,7 @@ export class Sim {
     const sdfEdgeVec4s = sdfs.reduce((n, d) => n + Math.ceil(d.packedEdges.length / 4), 0);
     const sdfTableU32s = sdfs.reduce((n, d) => n + d.packedTable.length, 0);
     // Direct supernodal loop-closure plan (b72610b / c5c4e21 / 0d77c88).
-    const directClosureRequested = (S.solver?.direct_loop_closure ?? this.opts.solver?.direct_loop_closure ?? true) !== false;
+    const directClosureRequested = (this.opts.solver?.direct_loop_closure ?? S.solver?.direct_loop_closure ?? true) !== false;
     const loopDescs = loops.map((j) => {
       const t = J.type[j];
       const world = J.parent[j] < 0;
@@ -383,11 +384,17 @@ export class Sim {
       if (s.body < 0 || s.plane) continue;
       const com = S.bodies.com[s.body];
       let sr = s.prim?.kind === 1 ? s.prim.r : s.prim?.kind === 2 ? s.prim.r + s.prim.h : 0;
-      if (s.hull && !s.prim?.kind) {
+      let sx = s.xf[0], sy = s.xf[1], sz = s.xf[2];
+      if (s.mesh && s.sdf) {
+        const d = sdfs[sdfIndex.get(`${s.mesh.v.off}:${s.mesh.i.off}`)];
+        sr = 0.5 * Math.hypot(d.size[0], d.size[1], d.size[2]);
+        const cOff = quatRotate([s.xf[3], s.xf[4], s.xf[5], s.xf[6]], d.center);
+        sx += cOff[0]; sy += cOff[1]; sz += cOff[2];
+      } else if (s.hull && !s.prim?.kind) {
         const v = f32(s.hull.verts);
         for (let i = 0; i < s.hull.nv; i++) sr = Math.max(sr, Math.hypot(v[i * 3], v[i * 3 + 1], v[i * 3 + 2]));
       }
-      const d = Math.hypot(s.xf[0] - com[0], s.xf[1] - com[1], s.xf[2] - com[2]);
+      const d = Math.hypot(sx - com[0], sy - com[1], sz - com[2]);
       radius[s.body] = Math.max(radius[s.body], d + sr);
     }
     radius.forEach((r, b) => { statF[(SF.SF_BODY + b * 8) * 4 + 11] = r; });
@@ -425,7 +432,12 @@ export class Sim {
       const isMeshSdf = !!(s.mesh && s.sdf);
       const geoIdx = isMeshSdf ? sdfIndex.get(`${s.mesh.v.off}:${s.mesh.i.off}`) : (s.hull ? hullIndex.get(s.hull.verts.off) : 0);
       statF.set([s.body, geoIdx, s.mu, s.gap ?? 0.001], o);
-      statF.set([s.xf[0], s.xf[1], s.xf[2], 0, s.xf[3], s.xf[4], s.xf[5], s.xf[6]], o + 4);
+      let sx = s.xf[0], sy = s.xf[1], sz = s.xf[2];
+      if (isMeshSdf) {
+        const cOff = quatRotate([s.xf[3], s.xf[4], s.xf[5], s.xf[6]], sdfs[geoIdx].center);
+        sx += cOff[0]; sy += cOff[1]; sz += cOff[2];
+      }
+      statF.set([sx, sy, sz, 0, s.xf[3], s.xf[4], s.xf[5], s.xf[6]], o + 4);
       statF.set([s.ke ?? 0, s.kd ?? 0, rgroup[i], 0], o + 20);
       statF.set([s.plane ? 4 : s.prim?.kind ?? 0, s.prim?.r ?? 0, s.prim?.h ?? 0, s.torsion_radius ?? 0], o + 12);
       statF.set([s.restitution ?? 0, s.mu_torsional ?? 0, s.mu_rolling ?? 0, s.condim ?? 3], o + 16);
@@ -515,10 +527,11 @@ export class Sim {
     for (const m of mimics) statU[SU.SU_ACON + m.art] = 1;
     if (!directClosureOn) loops.forEach((j) => { statU[SU.SU_ACON + bodyArt[J.child[j]]] = 1; });
     statF.set(f32(S.targets), SF.SF_PATH * 4);
-    // Loop closures (ball or revolute) inside one articulation or to the world.
+    // Loop closures (ball, revolute, or fixed when direct closure is active) inside one articulation or to the world.
     loops.forEach((j, i) => {
       const t = J.type[j];
-      if (t !== JT.BALL && t !== JT.REVOLUTE) throw new Error(`loop joint type ${t} is not supported yet`);
+      if (!directClosureOn && t !== JT.BALL && t !== JT.REVOLUTE) throw new Error(`loop joint type ${t} is not supported yet`);
+      if (directClosureOn && t !== JT.BALL && t !== JT.REVOLUTE && t !== JT.FIXED) throw new Error(`loop joint type ${t} is not supported yet`);
       const world = J.parent[j] < 0;
       const pl = world ? -1 : bodyLink[J.parent[j]], cl = bodyLink[J.child[j]];
       if (cl < 0 || (!world && (pl < 0 || bodyArt[J.parent[j]] !== bodyArt[J.child[j]]))) throw new Error('loop joints must close inside one articulation or to the world');
@@ -588,7 +601,20 @@ export class Sim {
     // Differentiable GPU tape & implicit adjoint (2afa45a / 282031a / 6d9f689).
     const diffOn = !!this.opts.differentiable;
     const maxTapeSteps = this.opts.maxTapeSteps ?? 64;
-    const tapeLayout = diffOn ? tapeBufferLayout(maxTapeSteps, MAXC, Math.max(ND, 1), Math.max(NB, 1)) : null;
+    const maxTapeContacts = this.opts.maxTapeContacts ?? Math.min(MAXC, 1024);
+    const tapeLayout = diffOn ? tapeBufferLayout(maxTapeSteps, maxTapeContacts, Math.max(ND, 1), Math.max(NB, 1)) : null;
+    if (tapeLayout) {
+      const maxBind = this.device.limits.maxStorageBufferBindingSize;
+      for (const [name, bytes] of [
+        ['tapeF', tapeLayout.sizes.tapeFBytes],
+        ['tapeU', tapeLayout.sizes.tapeUBytes],
+        ['adjointF', tapeLayout.sizes.adjointFBytes],
+      ]) {
+        if (bytes > maxBind) {
+          throw new Error(`Differentiable tape buffer '${name}' (${(bytes / 1048576).toFixed(1)} MB) exceeds device.limits.maxStorageBufferBindingSize (${(maxBind / 1048576).toFixed(1)} MB); reduce maxTapeSteps or maxTapeContacts`);
+        }
+      }
+    }
     this.differentiable = diffOn;
     this.tapeLayout = tapeLayout;
     this.tapeSteps = 0;
@@ -614,7 +640,8 @@ export class Sim {
       ['S_USIZE_TMP', MAXU], ['S_UKEY', MAXU], ['S_USIZE', MAXU], ['S_USTART', MAXU + 1], ['S_CSTART', ncolw * 32 + 2], ['S_META', 8], ['S_CORDER', MAXC], ['S_RK0', MAXC], ['S_RK1', MAXC], ['S_RK2', MAXC], ['S_KEPT', MAXC], ['S_OSTART', MAXU], ['S_LEAD', MAXC], ['S_SLOT', MAXC * 26], ['S_ROWOF', MAXC], ['S_RUNIT', MAXC], ['S_PCOL', MAXC], ['S_PORD', MAXC], ['S_UTC', MAXU], ['S_UTP', MAXU], ['S_UF', NB + NA], ['S_UFF', NB + NA],
       ['S_RCON', MAXC], ['S_WWIN', WH], ['S_UWOFF', UH], ['S_WALK', MAXC], ['S_WSLOT', MAXC + MAXDENSE],
       ['S_RHT', RH], ['S_SHCNT', NBP * NBATCH], ['S_SHLIST', NBP], ['S_SHACC', NBP * 12],
-      ['S_UTORS', sparseTors ? MAXU : 1], ['S_TMEM', sparseTors ? MAXC : 1]]) {
+      ['S_UTORS', sparseTors ? MAXU : 1], ['S_TMEM', sparseTors ? MAXC : 1],
+      ['S_PINCH_OWNED', pinchActive ? MAXC : 1]]) {
       Sd[k] = so; so += n;
     }
     const A = {};
@@ -839,7 +866,6 @@ export class Sim {
       this.buffers.tapeF = mkTape('tapeF', tapeLayout.sizes.tapeFBytes);
       this.buffers.tapeU = mkTape('tapeU', tapeLayout.sizes.tapeUBytes);
       this.buffers.adjointF = mkTape('adjointF', tapeLayout.sizes.adjointFBytes);
-      this.tapeCtrlBuf = dev.createBuffer({ label: 'tapeCtrl', size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
       const tapeUses = ['statF', 'poses', 'vel', 'sched', 'rows', 'art'];
       const adjUses = ['statF', 'statU', 'art'];
       const mkG0Layout = (uses) => dev.createBindGroupLayout({
@@ -874,23 +900,29 @@ export class Sim {
         layout: adjGroup0Layout,
         entries: adjUses.map((u) => ({ binding: BUFFER_NAMES.indexOf(u), resource: { buffer: this.buffers[u] } })),
       });
-      const tapeGroup2 = dev.createBindGroup({
-        layout: tapeGroup2Layout,
-        entries: [
-          { binding: 0, resource: { buffer: this.buffers.tapeF } },
-          { binding: 1, resource: { buffer: this.buffers.tapeU } },
-          { binding: 3, resource: { buffer: this.tapeCtrlBuf } },
-        ],
-      });
-      const adjGroup2 = dev.createBindGroup({
-        layout: adjGroup2Layout,
-        entries: [
-          { binding: 0, resource: { buffer: this.buffers.tapeF } },
-          { binding: 1, resource: { buffer: this.buffers.tapeU } },
-          { binding: 2, resource: { buffer: this.buffers.adjointF } },
-          { binding: 3, resource: { buffer: this.tapeCtrlBuf } },
-        ],
-      });
+      // Ring of 2 * MAX_SUBSTEPS uniform buffers so each substep in a frame has its own step_index.
+      this.tapeCtrlRing = [];
+      for (let s = 0; s < 2 * MAX_SUBSTEPS; s++) {
+        const buf = dev.createBuffer({ label: `tapeCtrl_${s}`, size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        const tapeGroup2 = dev.createBindGroup({
+          layout: tapeGroup2Layout,
+          entries: [
+            { binding: 0, resource: { buffer: this.buffers.tapeF } },
+            { binding: 1, resource: { buffer: this.buffers.tapeU } },
+            { binding: 3, resource: { buffer: buf } },
+          ],
+        });
+        const adjGroup2 = dev.createBindGroup({
+          layout: adjGroup2Layout,
+          entries: [
+            { binding: 0, resource: { buffer: this.buffers.tapeF } },
+            { binding: 1, resource: { buffer: this.buffers.tapeU } },
+            { binding: 2, resource: { buffer: this.buffers.adjointF } },
+            { binding: 3, resource: { buffer: buf } },
+          ],
+        });
+        this.tapeCtrlRing.push({ buf, tapeGroup2, adjGroup2 });
+      }
       const capMod = dev.createShaderModule({ label: 'tapeCapture', code: tapeCaptureWGSL(this.C) });
       const capPL = dev.createPipelineLayout({ bindGroupLayouts: [tapeGroup0Layout, this.paramLayout, tapeGroup2Layout] });
       const adjMod = dev.createShaderModule({ label: 'backwardAdjoint', code: backwardAdjointWGSL(this.C) });
@@ -905,7 +937,7 @@ export class Sim {
         return { pipeline: dev.createComputePipeline(desc) };
       };
       this.diffPipes = {
-        group0: tapeGroup0, adjGroup0, tapeGroup2, adjGroup2,
+        group0: tapeGroup0, adjGroup0,
         capBodies: mkPipe(capMod, capPL, 'tape_capture_bodies'),
         capDofs: mkPipe(capMod, capPL, 'tape_capture_dofs'),
         capRows: mkPipe(capMod, capPL, 'tape_capture_rows'),
@@ -1022,21 +1054,23 @@ export class Sim {
       if (this.pipes.rodTreeBackward) this.dispatch(pass, 'rodTreeBackward', pg);
       if (this.differentiable && this.diffPipes && this.tapeSteps < this.tapeLayout.constants.TAPE_MAX_STEPS) {
         const dt = 1 / this.scene.json.fps / this.opts.substeps;
+        const maxTapeContacts = this.tapeLayout.constants.TAPE_MAX_CONTACTS;
         const ctrlAb = new ArrayBuffer(32);
         const cu = new Uint32Array(ctrlAb), cf = new Float32Array(ctrlAb);
         cu[0] = this.tapeSteps;
-        cu[1] = this.C.MAXC;
+        cu[1] = maxTapeContacts;
         cu[2] = this.NB;
         cu[3] = this.ND;
         cf[4] = dt;
         cf[5] = this.solver.contact_compliance ? 0 : this.opts.regularization;
         cu[6] = 0;
         cu[7] = 0;
-        this.device.queue.writeBuffer(this.tapeCtrlBuf, 0, ctrlAb);
+        const tc = this.tapeCtrlRing[(this.frameSlot * this.opts.substeps + s) % this.tapeCtrlRing.length];
+        this.device.queue.writeBuffer(tc.buf, 0, ctrlAb);
         const dp = this.diffPipes;
         pass.setBindGroup(0, dp.group0);
         pass.setBindGroup(1, pg);
-        pass.setBindGroup(2, dp.tapeGroup2);
+        pass.setBindGroup(2, tc.tapeGroup2);
         pass.setPipeline(dp.capBodies.pipeline);
         pass.dispatchWorkgroups(Math.ceil(Math.max(this.NB, 1) / 64));
         if (this.ND > 0) {
@@ -1044,7 +1078,7 @@ export class Sim {
           pass.dispatchWorkgroups(Math.ceil(this.ND / 64));
         }
         pass.setPipeline(dp.capRows.pipeline);
-        pass.dispatchWorkgroups(Math.ceil(this.C.MAXC / 64));
+        pass.dispatchWorkgroups(Math.ceil(maxTapeContacts / 64));
         this.tapeSteps++;
       }
     }
@@ -1185,13 +1219,18 @@ export class Sim {
     const adjInit = new Float32Array(adjFloats);
     if (terminalGrad.dBodyQd) {
       for (let b = 0; b < this.NB; b++) {
-        const bo = tl.ADJ_OFF_BODY + b * 6;
+        const bo = tl.ADJ_OFF_WRENCH + b * 6;
         for (let k = 0; k < 6; k++) adjInit[bo + k] = terminalGrad.dBodyQd[b * 6 + k] ?? 0;
+      }
+    }
+    if (terminalGrad.dJointQ) {
+      for (let d = 0; d < this.ND; d++) {
+        adjInit[tl.ADJ_OFF_DQ + d] = terminalGrad.dJointQ[d] ?? 0;
       }
     }
     if (terminalGrad.dJointQd) {
       for (let d = 0; d < this.ND; d++) {
-        adjInit[tl.ADJ_OFF_DOF + d * 4] = terminalGrad.dJointQd[d] ?? 0;
+        adjInit[tl.ADJ_OFF_DQD + d] = terminalGrad.dJointQd[d] ?? 0;
       }
     }
     this.device.queue.writeBuffer(this.buffers.adjointF, 0, adjInit);
@@ -1202,16 +1241,17 @@ export class Sim {
     for (let s = steps - 1; s >= 0; s--) {
       const ctrlAb = new ArrayBuffer(32);
       const cu = new Uint32Array(ctrlAb), cf = new Float32Array(ctrlAb);
-      cu[0] = s; cu[1] = this.C.MAXC; cu[2] = this.NB; cu[3] = this.ND;
+      cu[0] = s; cu[1] = tl.TAPE_MAX_CONTACTS; cu[2] = this.NB; cu[3] = this.ND;
       cf[4] = dt; cf[5] = reg; cu[6] = 0; cu[7] = 0;
-      this.device.queue.writeBuffer(this.tapeCtrlBuf, 0, ctrlAb);
+      const tc = this.tapeCtrlRing[s % this.tapeCtrlRing.length];
+      this.device.queue.writeBuffer(tc.buf, 0, ctrlAb);
       const enc = this.device.createCommandEncoder();
       const pass = enc.beginComputePass();
       pass.setBindGroup(0, dp.adjGroup0);
       pass.setBindGroup(1, pg);
-      pass.setBindGroup(2, dp.adjGroup2);
+      pass.setBindGroup(2, tc.adjGroup2);
       pass.setPipeline(dp.classify.pipeline);
-      pass.dispatchWorkgroups(Math.ceil(this.C.MAXC / 64));
+      pass.dispatchWorkgroups(Math.ceil(tl.TAPE_MAX_ROWS / 64));
       pass.setPipeline(dp.solveAdj.pipeline);
       pass.dispatchWorkgroups(1);
       if (this.ND > 0) {
@@ -1225,20 +1265,21 @@ export class Sim {
     const outF = new Float32Array(await this.read('adjointF', this.tapeLayout.sizes.adjointFBytes));
     const dBodyQd = new Float32Array(this.NB * 6);
     for (let b = 0; b < this.NB; b++) {
-      dBodyQd.set(outF.subarray(tl.ADJ_OFF_BODY + b * 6, tl.ADJ_OFF_BODY + b * 6 + 6), b * 6);
+      dBodyQd.set(outF.subarray(tl.ADJ_OFF_WRENCH + b * 6, tl.ADJ_OFF_WRENCH + b * 6 + 6), b * 6);
     }
+    const dJointQ = new Float32Array(this.ND);
     const dJointQd = new Float32Array(this.ND);
     const dJointForce = new Float32Array(this.ND);
     const dTargetQ = new Float32Array(this.ND);
     const dTargetQd = new Float32Array(this.ND);
     for (let d = 0; d < this.ND; d++) {
-      const o = tl.ADJ_OFF_DOF + d * 4;
-      dJointQd[d] = outF[o];
-      dJointForce[d] = outF[o + 1];
-      dTargetQ[d] = outF[o + 2];
-      dTargetQd[d] = outF[o + 3];
+      dJointQ[d] = outF[tl.ADJ_OFF_DQ + d];
+      dJointQd[d] = outF[tl.ADJ_OFF_DQD + d];
+      dJointForce[d] = outF[tl.ADJ_OFF_DTAU + d];
+      dTargetQ[d] = outF[tl.ADJ_OFF_DTGTQ + d];
+      dTargetQd[d] = outF[tl.ADJ_OFF_DTGTQD + d];
     }
-    return { steps, dBodyQd, dJointQd, dJointForce, dTargetQ, dTargetQd };
+    return { steps, dBodyQd, dJointQ, dJointQd, dJointForce, dTargetQ, dTargetQd };
   }
 
   // Staging buffers are pooled by size: stats and state are read several times a second.
