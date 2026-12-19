@@ -292,5 +292,26 @@
   "about": "A paddle moving on a prescribed path sweeps boxes aside; the gold box above floats because its gravity is switched off.",
   "category": "Bodies",
   "short": "A paddle on a fixed path sweeps boxes; one box ignores gravity."
+ },
+ {
+  "name": "cable_pile",
+  "title": "Cable pile",
+  "about": "A 4-DOF articulated arm sweeps a tethered elastic cable across a stacked pile of multi-segment cables and floor obstacle bars, coupling articulated drives, native O(N) RodTree cable dynamics, and multi-body contact.",
+  "category": "Cables and rods",
+  "short": "A robot arm drags an elastic cable across a pile of cables and obstacle bars."
+ },
+ {
+  "name": "delta_linkage",
+  "title": "Delta parallel linkage",
+  "about": "A three-arm closed-loop Delta parallel robot closed by coupled spherical loop joints drives its platform into a stack of dynamic blocks and cylinders on a worktable.",
+  "category": "Mechanisms",
+  "short": "A closed-loop Delta robot sweeps a stack of blocks across a worktable."
+ },
+ {
+  "name": "nist_sdf_peg",
+  "title": "NIST SDF peg assembly",
+  "about": "A three-bore concave NIST-style MeshSDF housing receives tightly-toleranced cylindrical and hexagonal pegs while a 2-DOF articulated pusher arm drives the center peg cleanly into its bore.",
+  "category": "Contacts and SDF",
+  "short": "Tight-tolerance pegs and an articulated pusher seat into a concave MeshSDF housing."
  }
 ]

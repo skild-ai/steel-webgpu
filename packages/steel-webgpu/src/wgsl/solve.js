@@ -120,7 +120,7 @@ fn gyroscopic_velocity(inertia: mat3x3f, u0: vec3f, dt: f32) -> vec3f {
 }
 
 
-// Steel's coupled contact solves (friction_mode bisection, bisection_desaxce, coulomb_newton):
+${C.FMODE > 0 ? `// Steel's coupled contact solves (friction_mode bisection, bisection_desaxce, coulomb_newton):
 // u = live (normal, t1, t2) velocities, G the 3x3 Delassus block (nn, nt1, nt2 | t1t1, t1t2, t2t2).
 fn tangent_step(ut: vec2f, g1: vec4f) -> vec2f {
   let det = g1.x * g1.z - g1.y * g1.y;
@@ -208,25 +208,23 @@ fn contact_block(mode: u32, un: f32, ut0: vec2f, g0: vec4f, g1: vec4f, vtarget0:
   let tf = clip_cone(lt + tangent_step(ut0 + gnt * (ln - lam.x), g1), mu * ln);
   return vec3f(ln, tf);
 }
+` : ''}
 
-
-// Steel's joint torsional/rolling cone for articulated contacts (PropagationAngularFrictionBlock):
+${C.ANG_ART ? `// Steel's joint torsional/rolling cone for articulated contacts (PropagationAngularFrictionBlock):
 // rows (t1, t2, spin, roll1, roll2) minimize their quadratic over the cone in coefficient-normalized
 // impulses y = lambda / mu: the elliptic ball by a More-Sorensen trust region (proximal fallback),
 // the pyramidal set by an accelerated projected gradient for the face, then weighted trust regions.
 // The answer is relaxed by omega and line-searched from the current impulses moved into the cone.
-fn cone_norm(y: array<f32, 5>) -> f32 {
-  if (PYRAMID == 1u) { return length(vec2f(y[0], y[1])) + abs(y[2]) + length(vec2f(y[3], y[4])); }
-  var s = 0.0;
-  for (var k = 0u; k < 5u; k++) { s += y[k] * y[k]; }
-  return sqrt(s);
+fn cone_norm(y: ptr<function, array<f32, 5>>) -> f32 {
+  if (PYRAMID == 1u) { return length(vec2f((*y)[0], (*y)[1])) + abs((*y)[2]) + length(vec2f((*y)[3], (*y)[4])); }
+  return sqrt((*y)[0] * (*y)[0] + (*y)[1] * (*y)[1] + (*y)[2] * (*y)[2] + (*y)[3] * (*y)[3] + (*y)[4] * (*y)[4]);
 }
 
 // Projection onto the cone; for the pyramid sum_g w_g |y_g| <= load over (t1, t2), (spin), (roll1, roll2).
 fn cone_project(y: ptr<function, array<f32, 5>>, w: vec3f, load: f32) {
   if (PYRAMID == 0u) {
-    let n = cone_norm(*y);
-    if (n > load) { for (var k = 0u; k < 5u; k++) { (*y)[k] *= load / n; } }
+    let n = cone_norm(y);
+    if (n > load) { let s = load / n; for (var k = 0u; k < 5u; k++) { (*y)[k] *= s; } }
     return;
   }
   let nm = vec3f(length(vec2f((*y)[0], (*y)[1])), abs((*y)[2]), length(vec2f((*y)[3], (*y)[4])));
@@ -249,82 +247,106 @@ fn cone_project(y: ptr<function, array<f32, 5>>, w: vec3f, load: f32) {
     if (g == 0u) { (*y)[0] *= sc; (*y)[1] *= sc; } else if (g == 1u) { (*y)[2] *= sc; } else { (*y)[3] *= sc; (*y)[4] *= sc; }
     total += w[g] * nm[g] * sc;
   }
-  if (total > load) { for (var k = 0u; k < 5u; k++) { (*y)[k] *= load / total; } }
+  if (total > load) { let s = load / total; for (var k = 0u; k < 5u; k++) { (*y)[k] *= s; } }
 }
 
-fn live5(H: array<f32, 25>, act: array<bool, 5>, k: u32) -> bool { return act[k] && H[k * 5u + k] > 0.0; }
-
-// Cholesky of H + alpha I over the live rows; fails when a pivot keeps under 1e-6 of its diagonal.
-struct Fac { L: array<f32, 25>, ok: bool };
-fn factor5(H: array<f32, 25>, act: array<bool, 5>, alpha: f32) -> Fac {
-  var f: Fac;
-  f.ok = true;
-  for (var k = 0u; k < 5u; k++) {
-    for (var l = 0u; l <= k; l++) {
-      var v = select(0.0, H[k * 5u + l], live5(H, act, k) && live5(H, act, l));
-      if (k == l) { v = select(1.0, v + alpha, live5(H, act, k)); }
-      for (var m = 0u; m < l; m++) { v -= f.L[k * 5u + m] * f.L[l * 5u + m]; }
-      if (k == l) {
-        if (!(v > 1e-6 * select(1.0, H[k * 5u + k] + alpha, live5(H, act, k)))) { f.ok = false; return f; }
-        f.L[k * 5u + k] = sqrt(v);
-      } else {
-        f.L[k * 5u + l] = v / f.L[l * 5u + l];
-      }
-    }
-  }
-  return f;
+// Cholesky of H + rho*diag(H) + alpha I over the live rows (bitmask); unrolled 5x5 lower-triangle (15 floats).
+fn factor5(H: ptr<function, array<f32, 25>>, live: u32, rho: f32, alpha: f32, L: ptr<function, array<f32, 15>>) -> bool {
+  let r1 = 1.0 + rho;
+  let l0 = (live & 1u) != 0u;
+  let d0 = select(1.0, (*H)[0] * r1 + alpha, l0);
+  if (!(d0 > 0.0)) { return false; }
+  let s0 = sqrt(d0); let i0 = 1.0 / s0;
+  let l1 = (live & 2u) != 0u;
+  let L10 = select(0.0, (*H)[5], l1 && l0) * i0;
+  let d1 = select(1.0, (*H)[6] * r1 + alpha, l1);
+  let v1 = d1 - L10 * L10;
+  if (!(v1 > 1e-6 * d1)) { return false; }
+  let s1 = sqrt(v1); let i1 = 1.0 / s1;
+  let l2 = (live & 4u) != 0u;
+  let L20 = select(0.0, (*H)[10], l2 && l0) * i0;
+  let L21 = (select(0.0, (*H)[11], l2 && l1) - L20 * L10) * i1;
+  let d2 = select(1.0, (*H)[12] * r1 + alpha, l2);
+  let v2 = d2 - L20 * L20 - L21 * L21;
+  if (!(v2 > 1e-6 * d2)) { return false; }
+  let s2 = sqrt(v2); let i2 = 1.0 / s2;
+  let l3 = (live & 8u) != 0u;
+  let L30 = select(0.0, (*H)[15], l3 && l0) * i0;
+  let L31 = (select(0.0, (*H)[16], l3 && l1) - L30 * L10) * i1;
+  let L32 = (select(0.0, (*H)[17], l3 && l2) - L30 * L20 - L31 * L21) * i2;
+  let d3 = select(1.0, (*H)[18] * r1 + alpha, l3);
+  let v3 = d3 - L30 * L30 - L31 * L31 - L32 * L32;
+  if (!(v3 > 1e-6 * d3)) { return false; }
+  let s3 = sqrt(v3); let i3 = 1.0 / s3;
+  let l4 = (live & 16u) != 0u;
+  let L40 = select(0.0, (*H)[20], l4 && l0) * i0;
+  let L41 = (select(0.0, (*H)[21], l4 && l1) - L40 * L10) * i1;
+  let L42 = (select(0.0, (*H)[22], l4 && l2) - L40 * L20 - L41 * L21) * i2;
+  let L43 = (select(0.0, (*H)[23], l4 && l3) - L40 * L30 - L41 * L31 - L42 * L32) * i3;
+  let d4 = select(1.0, (*H)[24] * r1 + alpha, l4);
+  let v4 = d4 - L40 * L40 - L41 * L41 - L42 * L42 - L43 * L43;
+  if (!(v4 > 1e-6 * d4)) { return false; }
+  (*L)[0] = s0; (*L)[1] = L10; (*L)[2] = s1;
+  (*L)[3] = L20; (*L)[4] = L21; (*L)[5] = s2;
+  (*L)[6] = L30; (*L)[7] = L31; (*L)[8] = L32; (*L)[9] = s3;
+  (*L)[10] = L40; (*L)[11] = L41; (*L)[12] = L42; (*L)[13] = L43; (*L)[14] = sqrt(v4);
+  return true;
 }
-fn lower5(L: array<f32, 25>, x0: array<f32, 5>) -> array<f32, 5> {
-  var x = x0;
-  for (var k = 0u; k < 5u; k++) {
-    for (var m = 0u; m < k; m++) { x[k] -= L[k * 5u + m] * x[m]; }
-    x[k] /= L[k * 5u + k];
-  }
-  return x;
+fn lower5(L: ptr<function, array<f32, 15>>, x: ptr<function, array<f32, 5>>) {
+  let x0 = (*x)[0] / (*L)[0];
+  let x1 = ((*x)[1] - (*L)[1] * x0) / (*L)[2];
+  let x2 = ((*x)[2] - (*L)[3] * x0 - (*L)[4] * x1) / (*L)[5];
+  let x3 = ((*x)[3] - (*L)[6] * x0 - (*L)[7] * x1 - (*L)[8] * x2) / (*L)[9];
+  let x4 = ((*x)[4] - (*L)[10] * x0 - (*L)[11] * x1 - (*L)[12] * x2 - (*L)[13] * x3) / (*L)[14];
+  (*x)[0] = x0; (*x)[1] = x1; (*x)[2] = x2; (*x)[3] = x3; (*x)[4] = x4;
 }
-fn upper5(L: array<f32, 25>, x0: array<f32, 5>) -> array<f32, 5> {
-  var x = x0;
-  for (var kk = 0u; kk < 5u; kk++) {
-    let k = 4u - kk;
-    for (var m = k + 1u; m < 5u; m++) { x[k] -= L[m * 5u + k] * x[m]; }
-    x[k] /= L[k * 5u + k];
-  }
-  return x;
+fn upper5(L: ptr<function, array<f32, 15>>, x: ptr<function, array<f32, 5>>) {
+  let x4 = (*x)[4] / (*L)[14];
+  let x3 = ((*x)[3] - (*L)[13] * x4) / (*L)[9];
+  let x2 = ((*x)[2] - (*L)[8] * x3 - (*L)[12] * x4) / (*L)[5];
+  let x1 = ((*x)[1] - (*L)[4] * x2 - (*L)[7] * x3 - (*L)[11] * x4) / (*L)[2];
+  let x0 = ((*x)[0] - (*L)[1] * x1 - (*L)[3] * x2 - (*L)[6] * x3 - (*L)[10] * x4) / (*L)[0];
+  (*x)[0] = x0; (*x)[1] = x1; (*x)[2] = x2; (*x)[3] = x3; (*x)[4] = x4;
 }
-fn cone_norm2(y: array<f32, 5>) -> f32 {
-  var s = 0.0;
-  for (var k = 0u; k < 5u; k++) { s += y[k] * y[k]; }
-  return sqrt(s);
+fn cone_norm2(y: ptr<function, array<f32, 5>>) -> f32 {
+  return sqrt((*y)[0] * (*y)[0] + (*y)[1] * (*y)[1] + (*y)[2] * (*y)[2] + (*y)[3] * (*y)[3] + (*y)[4] * (*y)[4]);
 }
 
 // y = -(H + alpha I)^-1 c with alpha by Newton on 1/|y(alpha)| inside a bracket. ok when it met the
 // 1e-5 boundary residual or found an interior minimizer.
 struct Ball { y: array<f32, 5>, ok: bool, interior: bool };
-fn cholesky_ball(H: array<f32, 25>, c: array<f32, 5>, act: array<bool, 5>, load: f32) -> Ball {
+fn cholesky_ball(H: ptr<function, array<f32, 25>>, c: ptr<function, array<f32, 5>>, act: u32, rho: f32, load: f32) -> Ball {
   var r: Ball;
   var b: array<f32, 5>;
+  var live = 0u;
   var cn = 0.0;
-  for (var k = 0u; k < 5u; k++) { b[k] = select(0.0, c[k], live5(H, act, k)); cn += b[k] * b[k]; r.y[k] = 0.0; }
+  for (var k = 0u; k < 5u; k++) {
+    let lv = ((act >> k) & 1u) != 0u && (*H)[k * 5u + k] > 0.0;
+    if (lv) { live |= 1u << k; }
+    b[k] = select(0.0, (*c)[k], lv);
+    cn += b[k] * b[k];
+    r.y[k] = 0.0;
+  }
   cn = sqrt(cn);
   r.interior = !(cn > 0.0);
   r.ok = true;
   if (!(load > 0.0 && cn > 0.0)) { return r; }
   r.ok = false;
+  var L: array<f32, 15>;
   var lo = 0.0; var hi = cn / load; var alpha = 0.0;
   for (var it = 0u; it < 40u; it++) {
     var nx = -1.0;
-    let f = factor5(H, act, alpha);
-    if (f.ok) {
-      var nb: array<f32, 5>;
-      for (var k = 0u; k < 5u; k++) { nb[k] = -b[k]; }
-      r.y = upper5(f.L, lower5(f.L, nb));
-      let n = cone_norm2(r.y);
+    if (factor5(H, live, rho, alpha, &L)) {
+      for (var k = 0u; k < 5u; k++) { r.y[k] = -b[k]; }
+      lower5(&L, &r.y);
+      upper5(&L, &r.y);
+      let n = cone_norm2(&r.y);
       if (alpha == 0.0 && n <= load) { r.interior = true; r.ok = true; return r; }
       if (abs(n - load) <= 1e-5 * load) { r.ok = true; break; }
       if (n < load) { hi = alpha; } else { lo = alpha; }
-      let w = lower5(f.L, r.y);
-      var wn = 0.0;
-      for (var k = 0u; k < 5u; k++) { wn += w[k] * w[k]; }
+      var w = r.y;
+      lower5(&L, &w);
+      let wn = w[0] * w[0] + w[1] * w[1] + w[2] * w[2] + w[3] * w[3] + w[4] * w[4];
       nx = alpha + n * n / wn * (n - load) / load;
     } else {
       lo = alpha;
@@ -332,30 +354,30 @@ fn cholesky_ball(H: array<f32, 25>, c: array<f32, 5>, act: array<bool, 5>, load:
     if (hi - lo <= 1e-4 * hi) { break; }
     alpha = select(select(1e-3 * hi, sqrt(lo * hi), lo > 0.0), nx, nx > lo && nx < hi);
   }
-  let n = cone_norm2(r.y);
-  if (n > load) { for (var k = 0u; k < 5u; k++) { r.y[k] *= load / n; } }
+  let n = cone_norm2(&r.y);
+  if (n > load) { let s = load / n; for (var k = 0u; k < 5u; k++) { r.y[k] *= s; } }
   return r;
 }
 
 // Minimize 0.5 y'Hy + c'y over |y| <= load (interior set when the minimizer is inside). When dependent
 // rows defeat Cholesky, a proximal term 0.5 rho (y - center/scale)' diag(H) (y - center/scale) with rho
 // raised tenfold until the ball solve converges.
-fn trust_region(H: array<f32, 25>, c: array<f32, 5>, act: array<bool, 5>, load: f32,
-                center: array<f32, 5>, scale: array<f32, 5>) -> Ball {
-  let first = cholesky_ball(H, c, act, load);
+fn trust_region(H: ptr<function, array<f32, 25>>, c: ptr<function, array<f32, 5>>, act: u32, load: f32,
+                center: ptr<function, array<f32, 5>>, scale: ptr<function, array<f32, 5>>) -> Ball {
+  let first = cholesky_ball(H, c, act, 0.0, load);
   if (first.ok) { return first; }
   var ce: array<f32, 5>;
-  for (var k = 0u; k < 5u; k++) { ce[k] = select(0.0, center[k] / scale[k], act[k] && scale[k] > 0.0); }
+  for (var k = 0u; k < 5u; k++) { ce[k] = select(0.0, (*center)[k] / (*scale)[k], ((act >> k) & 1u) != 0u && (*scale)[k] > 0.0); }
   var rho = 1e-5;
+  var g: array<f32, 5>;
   for (var it = 0u; it < 7u; it++) {
-    var K = H; var g: array<f32, 5>;
     for (var k = 0u; k < 5u; k++) {
-      let wt = select(0.0, rho * H[k * 5u + k], live5(H, act, k));
-      K[k * 5u + k] += wt;
-      g[k] = c[k] - wt * ce[k];
+      let lv = ((act >> k) & 1u) != 0u && (*H)[k * 5u + k] > 0.0;
+      let wt = select(0.0, rho * (*H)[k * 5u + k], lv);
+      g[k] = (*c)[k] - wt * ce[k];
     }
+    let t = cholesky_ball(H, &g, act, rho, load);
     rho *= 10.0;
-    let t = cholesky_ball(K, g, act, load);
     if (!t.ok) { continue; }
     var fin = true;
     for (var k = 0u; k < 5u; k++) { fin = fin && abs(t.y[k]) < 3.0e38; }
@@ -364,13 +386,13 @@ fn trust_region(H: array<f32, 25>, c: array<f32, 5>, act: array<bool, 5>, load: 
   return first;
 }
 
-// Face of the pyramidal minimizer: accelerated projected gradient from y0 in group-scaled coordinates.
-fn pyr_descend(H: array<f32, 25>, c: array<f32, 5>, act: array<bool, 5>, load: f32, y0: array<f32, 5>) -> array<f32, 5> {
+${C.PYRAMID ? `// Face of the pyramidal minimizer: accelerated projected gradient from y0 in group-scaled coordinates.
+fn pyr_descend(H: ptr<function, array<f32, 25>>, c: ptr<function, array<f32, 5>>, act: u32, load: f32, y0: ptr<function, array<f32, 5>>) -> array<f32, 5> {
   var s: array<f32, 5>; var w = vec3f(1.0);
   for (var g = 0u; g < 3u; g++) {
     let f = select(select(3u, 2u, g == 1u), 0u, g == 0u); let n = select(2u, 1u, g == 1u);
     var cv = 0.0;
-    for (var k = f; k < f + n; k++) { cv = max(cv, select(0.0, H[k * 5u + k], act[k])); }
+    for (var k = f; k < f + n; k++) { cv = max(cv, select(0.0, (*H)[k * 5u + k], ((act >> k) & 1u) != 0u)); }
     let sc = select(1.0, sqrt(cv), cv > 0.0);
     w[g] = 1.0 / sc;
     for (var k = f; k < f + n; k++) { s[k] = sc; }
@@ -379,9 +401,9 @@ fn pyr_descend(H: array<f32, 25>, c: array<f32, 5>, act: array<bool, 5>, load: f
   var lip = 0.0;
   for (var k = 0u; k < 5u; k++) {
     var rs = 0.0;
-    for (var l = 0u; l < 5u; l++) { Hu[k * 5u + l] = H[k * 5u + l] / (s[k] * s[l]); rs += abs(Hu[k * 5u + l]); }
-    lip = max(lip, select(0.0, rs, act[k]));
-    cu[k] = c[k] / s[k]; u[k] = y0[k] * s[k];
+    for (var l = 0u; l < 5u; l++) { Hu[k * 5u + l] = (*H)[k * 5u + l] / (s[k] * s[l]); rs += abs(Hu[k * 5u + l]); }
+    lip = max(lip, select(0.0, rs, ((act >> k) & 1u) != 0u));
+    cu[k] = (*c)[k] / s[k]; u[k] = (*y0)[k] * s[k];
   }
   cone_project(&u, w, load);
   z = u;
@@ -391,7 +413,7 @@ fn pyr_descend(H: array<f32, 25>, c: array<f32, 5>, act: array<bool, 5>, load: f
     for (var k = 0u; k < 5u; k++) {
       var gr = cu[k];
       for (var l = 0u; l < 5u; l++) { gr += Hu[k * 5u + l] * z[l]; }
-      nx[k] = select(0.0, z[k] - gr / lip, act[k]);
+      nx[k] = select(0.0, z[k] - gr / lip, ((act >> k) & 1u) != 0u);
     }
     cone_project(&nx, w, load);
     let r0 = length(vec2f(nx[0] - z[0], nx[1] - z[1])) * w[0];
@@ -411,69 +433,71 @@ fn pyr_descend(H: array<f32, 25>, c: array<f32, 5>, act: array<bool, 5>, load: f
   for (var k = 0u; k < 5u; k++) { y[k] = u[k] / s[k]; }
   return y;
 }
-
+` : ''}
 // One block visit: H0, g0 the rows' response and current velocity residual, mu the row coefficients,
 // lam the current impulses, load the normal impulse. Returns the new impulses.
-fn ell_block(H0: array<f32, 25>, g0: array<f32, 5>, mu_in: array<f32, 5>, lam: array<f32, 5>, load_in: f32) -> array<f32, 5> {
+fn ell_block(H0: ptr<function, array<f32, 25>>, g0: array<f32, 5>, mu_in0: array<f32, 5>, lam0: array<f32, 5>, load_in: f32) -> array<f32, 5> {
   let load = max(load_in, 0.0);
+  var mu_in = mu_in0;
+  var lam = lam0;
   var mu: array<f32, 5>;
-  var H = H0; var gr = g0;
+  var H = *H0; var gr = g0;
   var big = 0.0;
   for (var k = 0u; k < 5u; k++) { mu[k] = max(mu_in[k], 0.0); big = max(big, H[k * 5u + k]); }
-  var act: array<bool, 5>; var comp: array<f32, 5>;
+  var act = 0u; var comp: array<f32, 5>;
   for (var k = 0u; k < 5u; k++) {
-    act[k] = mu[k] > 0.0 && H[k * 5u + k] > 1e-12 * big;
-    comp[k] = select(0.0, F_CREEP / (mu[k] * mu[k] * load), k >= 2u && act[k] && load > 0.0);
+    let ak = mu[k] > 0.0 && H[k * 5u + k] > 1e-12 * big;
+    if (ak) { act |= 1u << k; }
+    comp[k] = select(0.0, F_CREEP / (mu[k] * mu[k] * load), k >= 2u && ak && load > 0.0);
     H[k * 5u + k] += comp[k]; gr[k] += comp[k] * lam[k];
   }
   var y0: array<f32, 5>; var c: array<f32, 5>; var y: array<f32, 5>;
   for (var k = 0u; k < 5u; k++) {
-    y0[k] = select(0.0, lam[k] / mu[k], act[k]);
-    gr[k] = select(0.0, gr[k] * mu[k], act[k]);
+    let ak = ((act >> k) & 1u) != 0u;
+    y0[k] = select(0.0, lam[k] / mu[k], ak);
+    gr[k] = select(0.0, gr[k] * mu[k], ak);
     for (var l = 0u; l < 5u; l++) { H[k * 5u + l] *= mu[k] * mu[l]; }
   }
   for (var k = 0u; k < 5u; k++) {
     var v = gr[k];
     for (var l = 0u; l < 5u; l++) { v -= H[k * 5u + l] * y0[l]; }
-    c[k] = select(0.0, v, act[k]);
+    c[k] = select(0.0, v, ((act >> k) & 1u) != 0u);
   }
-  let tr = trust_region(H, c, act, load, lam, mu_in);
+  let tr = trust_region(&H, &c, act, load, &lam, &mu_in);
   y = tr.y;
-  let stick = tr.interior && cone_norm(y) <= load;
+  let stick = tr.interior && cone_norm(&y) <= load;
   if (!stick) {
-    if (PYRAMID == 1u) {
-      // On the face, sum_g |y_g| <= load is sum_g |y_g|^2 / t_g <= load^2 at t_g = |y_g| / sum |y|;
-      // alternating the weighted trust region with that t converges to the optimum.
-      y = pyr_descend(H, c, act, load, y0);
-      for (var it = 0u; it < 8u; it++) {
-        let nm = vec3f(length(vec2f(y[0], y[1])), abs(y[2]), length(vec2f(y[3], y[4])));
-        let tot = nm.x + nm.y + nm.z;
-        if (!(tot > 0.0)) { break; }
-        let rg = sqrt(nm / tot);
-        let r = array<f32, 5>(rg.x, rg.x, rg.y, rg.z, rg.z);
-        var cr: array<f32, 5>; var Hu: array<f32, 25>;
-        for (var k = 0u; k < 5u; k++) { cr[k] = r[k] * c[k]; for (var l = 0u; l < 5u; l++) { Hu[k * 5u + l] = r[k] * r[l] * H[k * 5u + l]; } }
-        y = trust_region(Hu, cr, act, load, y, r).y;
-        for (var k = 0u; k < 5u; k++) { y[k] *= r[k]; }
-      }
+${C.PYRAMID ? `    // On the face, sum_g |y_g| <= load is sum_g |y_g|^2 / t_g <= load^2 at t_g = |y_g| / sum |y|;
+    // alternating the weighted trust region with that t converges to the optimum.
+    y = pyr_descend(&H, &c, act, load, &y0);
+    for (var it = 0u; it < 8u; it++) {
+      let nm = vec3f(length(vec2f(y[0], y[1])), abs(y[2]), length(vec2f(y[3], y[4])));
+      let tot = nm.x + nm.y + nm.z;
+      if (!(tot > 0.0)) { break; }
+      let rg = sqrt(nm / tot);
+      var r = array<f32, 5>(rg.x, rg.x, rg.y, rg.z, rg.z);
+      var cr: array<f32, 5>; var Hu: array<f32, 25>;
+      for (var k = 0u; k < 5u; k++) { cr[k] = r[k] * c[k]; for (var l = 0u; l < 5u; l++) { Hu[k * 5u + l] = r[k] * r[l] * H[k * 5u + l]; } }
+      y = trust_region(&Hu, &cr, act, load, &y, &r).y;
+      for (var k = 0u; k < 5u; k++) { y[k] *= r[k]; }
     }
-    cone_project(&y, vec3f(1.0), load);
+` : ''}    cone_project(&y, vec3f(1.0), load);
   }
   // Relax by omega, then line-search from the current impulses moved into the cone.
   var stp: array<f32, 5>; var shift: array<f32, 5>;
   for (var k = 0u; k < 5u; k++) { stp[k] = lam[k] + F_OMEGA * (mu[k] * y[k] - lam[k]); }
   if (F_OMEGA != 1.0) {
-    for (var k = 0u; k < 5u; k++) { y[k] = select(0.0, stp[k] / mu_in[k], act[k]); }
+    for (var k = 0u; k < 5u; k++) { y[k] = select(0.0, stp[k] / mu_in[k], ((act >> k) & 1u) != 0u); }
     cone_project(&y, vec3f(1.0), load);
     for (var k = 0u; k < 5u; k++) { stp[k] = mu[k] * y[k]; }
   }
-  for (var k = 0u; k < 5u; k++) { y[k] = select(0.0, lam[k] / mu_in[k], act[k]); }
+  for (var k = 0u; k < 5u; k++) { y[k] = select(0.0, lam[k] / mu_in[k], ((act >> k) & 1u) != 0u); }
   cone_project(&y, vec3f(1.0), load);
   for (var k = 0u; k < 5u; k++) { let b = mu[k] * y[k]; shift[k] = b - lam[k]; stp[k] -= b; }
   var slope = 0.0; var curv = 0.0;
   for (var k = 0u; k < 5u; k++) {
     var hs = 0.0; var hp = 0.0;
-    for (var l = 0u; l < 5u; l++) { hs += H0[k * 5u + l] * shift[l]; hp += H0[k * 5u + l] * stp[l]; }
+    for (var l = 0u; l < 5u; l++) { hs += (*H0)[k * 5u + l] * shift[l]; hp += (*H0)[k * 5u + l] * stp[l]; }
     slope += stp[k] * (g0[k] + hs + comp[k] * (lam[k] + shift[k]));
     curv += stp[k] * (hp + comp[k] * stp[k]);
   }
@@ -482,6 +506,7 @@ fn ell_block(H0: array<f32, 25>, g0: array<f32, 5>, mu_in: array<f32, 5>, lam: a
   for (var k = 0u; k < 5u; k++) { out[k] = lam[k] + shift[k] + select(0.0, t * stp[k], t > 0.0); }
   return out;
 }
+` : ''}
 
 var<private> vpass: bool;  // velocity pass: rows without position bias or regularization
 
@@ -680,8 +705,8 @@ ${batched || convOn ? '  let start_a = ta; let start_b = tb;\n' : ''}  let art_u
       }
       // contact_friction_position_iterations: friction starts at iteration FSTART.
       if (it < FSTART) { lam.y = 0.0; lam.z = 0.0; }
-      let ell = ANG_ART == 1u && ANG == 1u && art_u && (rows[o + 19u].x > 0.0 || rows[o + 19u].y > 0.0);
-      if (FMODE > 0u && it >= FSTART) {
+      let ell = ${C.ANG_ART ? 'ANG == 1u && art_u && (rows[o + 19u].x > 0.0 || rows[o + 19u].y > 0.0)' : 'false'};
+${C.FMODE > 0 ? `      if (it >= FSTART) {
         // Coupled (normal, t1, t2) re-solve; overwrites all three impulses.
         let vn = (tb[0] + cross(tb[1], rb)) - (ta[0] + cross(ta[1], ra));
         let vt = (tb[0] + cross(tb[1], frb)) - (ta[0] + cross(ta[1], fra));
@@ -696,7 +721,7 @@ ${batched || convOn ? '  let start_a = ta; let start_b = tb;\n' : ''}  let art_u
         ${impA} -fn_ - ft, -cross(ra, fn_) - cross(fra, ft));
         ${impB} fn_ + ft, cross(rb, fn_) + cross(frb, ft));
         lam = vec4f(nlam, lam.w);
-      } else if (role != 0.0 && it >= FSTART) {
+      }` : `      if (role != 0.0 && it >= FSTART) {
         let vr2 = (tb[0] + cross(tb[1], frb)) - (ta[0] + cross(ta[1], fra));
         let ki = rows[o + 5u];
         let v1 = dot(t1, vr2) + bias.x; let v2 = dot(t2, vr2) + bias.y;
@@ -711,38 +736,43 @@ ${batched || convOn ? '  let start_a = ta; let start_b = tb;\n' : ''}  let art_u
         let f = t1 * dt1 + t2 * dt2;
         ${impA} -f, -cross(fra, f));
         ${impB} f, cross(frb, f));
-      }
-      if (ell && it >= FSTART) {
+      }`}
+${C.ANG_ART ? `      if (ell && it >= FSTART) {
         // Articulated torsional/rolling: after the sliding pair, Steel's block over sliding, spin and rolling.
-        var H: array<f32, 25>;
-        var idx = 0u;
-        for (var x = 0u; x < 5u; x++) {
-          for (var y2 = x; y2 < 5u; y2++) {
-            let hv_ = rows[o + EO + idx / 4u][idx % 4u];
-            H[x * 5u + y2] = hv_; H[y2 * 5u + x] = hv_;
-            idx++;
-          }
-        }
-        let vt = (tb[0] + cross(tb[1], frb)) - (ta[0] + cross(ta[1], fra));
-        let wr = tb[1] - ta[1];
         let la0 = rows[o + 21u];
-        let g = array<f32, 5>(dot(t1, vt), dot(t2, vt), dot(n, wr), dot(t1, wr), dot(t2, wr));
-        let mu5 = array<f32, 5>(r2.w, r2.w, rows[o + 19u].x, rows[o + 19u].y, rows[o + 19u].y);
         let l5 = array<f32, 5>(lam.y, lam.z, la0.x, la0.y, la0.z);
-        let nl5 = ell_block(H, g, mu5, l5, pooled);
-        var d: array<f32, 5>;
-        for (var k = 0u; k < 5u; k++) { d[k] = nl5[k] - l5[k]; }
-        ta[0] += rows[o + 11u].xyz * d[0] + rows[o + 15u].xyz * d[1] + rows[o + 22u].xyz * d[2] + rows[o + 26u].xyz * d[3] + rows[o + 30u].xyz * d[4];
-        ta[1] += rows[o + 12u].xyz * d[0] + rows[o + 16u].xyz * d[1] + rows[o + 23u].xyz * d[2] + rows[o + 27u].xyz * d[3] + rows[o + 31u].xyz * d[4];
-        tb[0] += rows[o + 13u].xyz * d[0] + rows[o + 17u].xyz * d[1] + rows[o + 24u].xyz * d[2] + rows[o + 28u].xyz * d[3] + rows[o + 32u].xyz * d[4];
-        tb[1] += rows[o + 14u].xyz * d[0] + rows[o + 18u].xyz * d[1] + rows[o + 25u].xyz * d[2] + rows[o + 29u].xyz * d[3] + rows[o + 33u].xyz * d[4];
-        let f = t1 * d[0] + t2 * d[1];
-        let tq = n * d[2] + t1 * d[3] + t2 * d[4];
-        ${impA} -f, -cross(fra, f) - tq);
-        ${impB} f, cross(frb, f) + tq);
-        lam.y = nl5[0]; lam.z = nl5[1];
-        rows[o + 21u] = vec4f(nl5[2], nl5[3], nl5[4], 0.0);
-      }
+        if (pooled > 0.0 || lam.y != 0.0 || lam.z != 0.0 || la0.x != 0.0 || la0.y != 0.0 || la0.z != 0.0) {
+          var nl5 = array<f32, 5>(0.0, 0.0, 0.0, 0.0, 0.0);
+          if (pooled > 0.0) {
+            var H: array<f32, 25>;
+            var idx = 0u;
+            for (var x = 0u; x < 5u; x++) {
+              for (var y2 = x; y2 < 5u; y2++) {
+                let hv_ = rows[o + EO + idx / 4u][idx % 4u];
+                H[x * 5u + y2] = hv_; H[y2 * 5u + x] = hv_;
+                idx++;
+              }
+            }
+            let vt = (tb[0] + cross(tb[1], frb)) - (ta[0] + cross(ta[1], fra));
+            let wr = tb[1] - ta[1];
+            let g = array<f32, 5>(dot(t1, vt), dot(t2, vt), dot(n, wr), dot(t1, wr), dot(t2, wr));
+            let mu5 = array<f32, 5>(r2.w, r2.w, rows[o + 19u].x, rows[o + 19u].y, rows[o + 19u].y);
+            nl5 = ell_block(&H, g, mu5, l5, pooled);
+          }
+          var d: array<f32, 5>;
+          for (var k = 0u; k < 5u; k++) { d[k] = nl5[k] - l5[k]; }
+          ta[0] += rows[o + 11u].xyz * d[0] + rows[o + 15u].xyz * d[1] + rows[o + 22u].xyz * d[2] + rows[o + 26u].xyz * d[3] + rows[o + 30u].xyz * d[4];
+          ta[1] += rows[o + 12u].xyz * d[0] + rows[o + 16u].xyz * d[1] + rows[o + 23u].xyz * d[2] + rows[o + 27u].xyz * d[3] + rows[o + 31u].xyz * d[4];
+          tb[0] += rows[o + 13u].xyz * d[0] + rows[o + 17u].xyz * d[1] + rows[o + 24u].xyz * d[2] + rows[o + 28u].xyz * d[3] + rows[o + 32u].xyz * d[4];
+          tb[1] += rows[o + 14u].xyz * d[0] + rows[o + 18u].xyz * d[1] + rows[o + 25u].xyz * d[2] + rows[o + 29u].xyz * d[3] + rows[o + 33u].xyz * d[4];
+          let f = t1 * d[0] + t2 * d[1];
+          let tq = n * d[2] + t1 * d[3] + t2 * d[4];
+          ${impA} -f, -cross(fra, f) - tq);
+          ${impB} f, cross(frb, f) + tq);
+          lam.y = nl5[0]; lam.z = nl5[1];
+          rows[o + 21u] = vec4f(nl5[2], nl5[3], nl5[4], 0.0);
+        }
+      }` : ''}
       rows[o + 6u] = lam;
       if (ANG == 1u) {
         // Spin within mu_t * N, rolling within a disk of mu_r * N; under friction patches only the
@@ -1379,7 +1409,7 @@ fn main(@builtin(local_invocation_index) tid: u32) {
   if (tid == 0u) {
     wn = vec2u(atomicLoad(&sched[S_META]), min(atomicLoad(&sched[S_META + 1u]), NCOL));
     wexact = atomicLoad(&sched[S_META + 4u]);
-    wsh = atomicLoad(&sched[S_META + 5u]);
+    wsh = atomicLoad(&sched[S_META + 7u]);
   }
   for (var i = tid; i < NCOL + 2u; i += WG) { wcs[i] = atomicLoad(&sched[S_CSTART + i]); }
   for (var i = tid; i < ND; i += WG) { aqd[i] = art[A_QDH + i]; }
