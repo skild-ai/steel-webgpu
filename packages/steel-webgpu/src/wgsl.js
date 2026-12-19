@@ -9,3 +9,4 @@ export { csortWGSL, argsWGSL } from './wgsl/sort.js';
 export { CLOSURE_USES, CLOSURE_HELPERS, closureBuildWGSL, closureSolveWGSL, closureWGSL } from './wgsl/closure.js';
 export { pinchDetectWGSL, pinchSolveWGSL } from './wgsl/pinch.js';
 export { ROD_MATERIAL_WGSL, CABLE_COLORED_HELPERS, rodTreeForwardWGSL, rodTreeBackwardABAWGSL } from './wgsl/cable.js';
+export { tapeCaptureWGSL, backwardAdjointWGSL } from './wgsl/backward.js';

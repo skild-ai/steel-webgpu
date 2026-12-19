@@ -529,8 +529,8 @@ fn clos_solve_block_small(blk_id: u32, vel_pass: bool) {
   // Factor G = L L^T with rank floor max(F_CLOS_CFM, |G_aa| * F_CLOS_RANK_FLOOR, 1e-30).
   // Retry once with diagonal pivot shift if all pivots collapse while G has positive entries.
   var shift = 0.0;
-  for (var pass = 0u; pass < 2u; pass++) {
-    var active = 0u;
+  for (var attempt = 0u; attempt < 2u; attempt++) {
+    var active_cnt = 0u;
     var any_pos = false;
     for (var a = 0u; a < n; a++) {
       let raw_diag = art[g_base + a * n + a];
@@ -545,7 +545,7 @@ fn clos_solve_block_small(blk_id: u32, vel_pass: bool) {
           let floor_val = max(max(F_CLOS_CFM, abs(diag_a) * F_CLOS_RANK_FLOOR), 1e-30);
           if (diag_a > 0.0 && sum > floor_val) {
             L[a * n + a] = sqrt(sum);
-            active += 1u;
+            active_cnt += 1u;
           } else {
             L[a * n + a] = -1.0;
           }
@@ -556,7 +556,7 @@ fn clos_solve_block_small(blk_id: u32, vel_pass: bool) {
         }
       }
     }
-    if (active > 0u || !any_pos || F_CLOS_PIVOT_SHIFT <= 0.0) { break; }
+    if (active_cnt > 0u || !any_pos || F_CLOS_PIVOT_SHIFT <= 0.0) { break; }
     shift = F_CLOS_PIVOT_SHIFT;
   }
 
@@ -636,8 +636,8 @@ fn clos_solve_block_sram(blk_id: u32, tid: u32, vel_pass: bool) {
 
   // Rank-floored left-looking Cholesky in workgroup SRAM with pivot-shift fallback.
   var shift = 0.0;
-  for (var pass = 0u; pass < 2u; pass++) {
-    if (pass == 1u) {
+  for (var attempt = 0u; attempt < 2u; attempt++) {
+    if (attempt == 1u) {
       for (var idx = tid; idx < n * n; idx += CLOS_WG) {
         wClosG[idx] = art[g_base + idx];
       }

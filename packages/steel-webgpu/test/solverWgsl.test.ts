@@ -85,7 +85,7 @@ describe('artwgsl sparse tree routines', () => {
     // Single-DOF fast path and sparse branch pruning.
     expect(ART).toContain('if (n == 0u)');
     expect(ART).toContain('if (n == 1u)');
-    expect(ART).toContain('var active: array<bool, MAXLP>;');
+    expect(ART).toContain('var is_active: array<bool, MAXLP>;');
   });
 });
 

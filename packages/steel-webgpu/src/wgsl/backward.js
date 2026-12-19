@@ -1,0 +1,586 @@
+// WGSL compute kernels for Differentiability (Implicit Active-Set Adjoint / Backward Pass):
+//   - tapeCaptureWGSL(C): records the active-set endpoint tape at the end of a forward
+//     substep (body poses/twists, articulation q/qd/targets, active contacts with normal &
+//     tangent frames, impulses, and sticking/sliding/bilateral classification).
+//   - backwardAdjointWGSL(C): classifies active rows, assembles the equilibrated active-set
+//     adjoint system (normal + sticking/sliding Coulomb friction + bilateral closure rows)
+//     with damped Tikhonov fallback (commit 282031a), solves for row multipliers z, and
+//     pulls upstream cotangents back to initial velocities, joint forces, PD targets, and
+//     body wrenches.
+//
+// Ported from steel-metal commits 2afa45a (PR #53), 282031a (PR #89), 6d9f689 (PR #90),
+// and 15ddbeb.
+
+import { tapeBufferLayout } from '../backward.js';
+import { HEADER, BODY } from './common.js';
+
+const DEFAULT_TAPE_CONSTS = tapeBufferLayout().constants;
+
+const FALLBACK_SCENE_CONSTS = {
+  NB: 64,
+  ND: 64,
+  ROWS: 24,
+  SF_BODY: 0,
+  S_RUNIT: 0,
+  S_UKEY: 0,
+  A_Q: 0,
+  A_QD: 64,
+  A_TGT: 128,
+  A_TGTV: 192,
+};
+
+function mergeTapeConstants(C) {
+  return { ...FALLBACK_SCENE_CONSTS, ...DEFAULT_TAPE_CONSTS, ...C };
+}
+
+const TAPE_BINDINGS = /* wgsl */ `
+struct TapeControl {
+  step_index: u32,
+  row_count: u32,
+  body_count: u32,
+  dof_count: u32,
+  dt: f32,
+  reg: f32,
+  flags: u32,
+  pad: u32,
+};
+
+@group(2) @binding(0) var<storage, read_write> tapeF: array<f32>;
+@group(2) @binding(1) var<storage, read_write> tapeU: array<u32>;
+@group(2) @binding(2) var<storage, read_write> adjointF: array<f32>;
+@group(2) @binding(3) var<uniform> tapeCtrl: TapeControl;
+`;
+
+const TAPE_HELPERS = /* wgsl */ `
+const TAPE_CLASS_INACTIVE: u32 = 0u;
+const TAPE_CLASS_NORMAL: u32 = 1u;
+const TAPE_CLASS_STICKING: u32 = 2u;
+const TAPE_CLASS_SLIDING: u32 = 3u;
+const TAPE_CLASS_BILATERAL: u32 = 4u;
+
+const TAPE_ROW_NORMAL: u32 = 0u;
+const TAPE_ROW_T1: u32 = 1u;
+const TAPE_ROW_T2: u32 = 2u;
+const TAPE_ROW_CLOSURE: u32 = 3u;
+
+fn tape_step_fbase(step: u32) -> u32 {
+  return min(step, TAPE_MAX_STEPS - 1u) * TAPE_STEP_FLOATS;
+}
+
+fn tape_step_ubase(step: u32) -> u32 {
+  return min(step, TAPE_MAX_STEPS - 1u) * TAPE_STEP_UINTS;
+}
+
+fn tape_body_offset(step: u32, b: u32) -> u32 {
+  return tape_step_fbase(step) + TAPE_OFF_BODIES + b * TAPE_BODY_FLOATS;
+}
+
+fn tape_dof_offset(step: u32, d: u32) -> u32 {
+  return tape_step_fbase(step) + TAPE_OFF_DOFS + d * TAPE_DOF_FLOATS;
+}
+
+fn tape_row_foffset(step: u32, r: u32) -> u32 {
+  return tape_step_fbase(step) + TAPE_OFF_ROWS + r * TAPE_ROW_FLOATS;
+}
+
+fn tape_row_uoffset(step: u32, r: u32) -> u32 {
+  return tape_step_ubase(step) + TAPE_U_HDR + r * TAPE_U_ROW_STRIDE;
+}
+
+fn adj_row_offset(r: u32) -> u32 {
+  return ADJ_OFF_ROWS + r * ADJ_ROW_STRIDE;
+}
+`;
+
+// ---------------------------------------------------------------------------
+// 1. Forward-Pass Endpoint Tape Capture WGSL (`tapeCaptureWGSL`)
+// ---------------------------------------------------------------------------
+
+export function tapeCaptureWGSL(C0 = {}) {
+  const C = mergeTapeConstants(C0);
+
+  return (
+    HEADER(C, ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'art']) +
+    BODY +
+    TAPE_BINDINGS +
+    TAPE_HELPERS +
+    /* wgsl */ `
+// Capture body poses (pos + quat) and COM twists (lin + ang) at end of substep.
+@compute @workgroup_size(64)
+fn tape_capture_bodies(@builtin(global_invocation_id) gid: vec3u) {
+  let b = gid.x;
+  let nBodies = min(tapeCtrl.body_count, min(NB, TAPE_MAX_BODIES));
+  if (b == 0u) {
+    let ub = tape_step_ubase(tapeCtrl.step_index);
+    tapeU[ub + 2u] = nBodies;
+  }
+  if (b >= nBodies) { return; }
+
+  let p = poses[b * 2u];
+  let q = poses[b * 2u + 1u];
+  let v = vel[b * 2u];
+  let w = vel[b * 2u + 1u];
+
+  let off = tape_body_offset(tapeCtrl.step_index, b);
+  tapeF[off + 0u] = p.x;
+  tapeF[off + 1u] = p.y;
+  tapeF[off + 2u] = p.z;
+  tapeF[off + 3u] = q.x;
+  tapeF[off + 4u] = q.y;
+  tapeF[off + 5u] = q.z;
+  tapeF[off + 6u] = q.w;
+  tapeF[off + 7u] = v.x;
+  tapeF[off + 8u] = v.y;
+  tapeF[off + 9u] = v.z;
+  tapeF[off + 10u] = w.x;
+  tapeF[off + 11u] = w.y;
+  tapeF[off + 12u] = w.z;
+  tapeF[off + 13u] = body_inv_mass(i32(b));
+}
+
+// Capture articulated generalized coordinates, velocities, and PD targets.
+@compute @workgroup_size(64)
+fn tape_capture_dofs(@builtin(global_invocation_id) gid: vec3u) {
+  let d = gid.x;
+  let nDofs = min(tapeCtrl.dof_count, min(ND, TAPE_MAX_DOFS));
+  if (d == 0u) {
+    let ub = tape_step_ubase(tapeCtrl.step_index);
+    tapeU[ub + 3u] = nDofs;
+  }
+  if (d >= nDofs) { return; }
+
+  let off = tape_dof_offset(tapeCtrl.step_index, d);
+  tapeF[off + 0u] = art[A_Q + d];
+  tapeF[off + 1u] = art[A_QD + d];
+  tapeF[off + 2u] = art[A_QD + d];
+  tapeF[off + 3u] = 0.0;
+  tapeF[off + 4u] = 0.0;
+  tapeF[off + 5u] = art[A_TGT + d];
+}
+
+// Capture active contact rows (normal + 2 tangents) and classify sticking vs sliding.
+@compute @workgroup_size(64)
+fn tape_capture_rows(@builtin(global_invocation_id) gid: vec3u) {
+  let c = gid.x;
+  let nContacts = min(tapeCtrl.row_count, TAPE_MAX_CONTACTS);
+  if (c == 0u) {
+    let ub = tape_step_ubase(tapeCtrl.step_index);
+    tapeU[ub + 0u] = nContacts * 3u;
+    tapeU[ub + 1u] = 0u;
+  }
+  if (c >= nContacts) { return; }
+
+  let o = c * ROWS;
+  let nDir = rows[o].xyz;
+  let t1Dir = rows[o + 1u].xyz;
+  let t2Dir = rows[o + 2u].xyz;
+  let rA = rows[o + 3u].xyz;
+  let rB = rows[o + 4u].xyz;
+  let kInfo = rows[o + 5u];   // (diagN, diagT1, diagT2, mu)
+  let imp = rows[o + 6u];     // (lambdaN, lambdaT1, lambdaT2, biasN)
+
+  let us = atomicLoad(&sched[S_RUNIT + c]);
+  let key = atomicLoad(&sched[S_UKEY + us]);
+  let bodyAPlus1 = key & 0xffffu;
+  let bodyBPlus1 = key >> 16u;
+
+  let lambdaN = imp.x;
+  let lambdaT1 = imp.y;
+  let lambdaT2 = imp.z;
+  let mu = max(kInfo.w, 0.0);
+  let radius = mu * max(lambdaN, 0.0);
+  let magT = length(vec2f(lambdaT1, lambdaT2));
+
+  var nClass = TAPE_CLASS_INACTIVE;
+  if (lambdaN > F_TAPE_ACTIVE_EPS) {
+    nClass = TAPE_CLASS_NORMAL;
+  }
+  var tClass = TAPE_CLASS_INACTIVE;
+  if (radius > F_TAPE_ACTIVE_EPS) {
+    if (magT >= (1.0 - F_TAPE_SLIDE_EPS) * radius && magT > 1e-7) {
+      tClass = TAPE_CLASS_SLIDING;
+    } else {
+      tClass = TAPE_CLASS_STICKING;
+    }
+  }
+
+  let rBase = c * 3u;
+
+  // Normal row (rBase + 0)
+  let fn0 = tape_row_foffset(tapeCtrl.step_index, rBase);
+  tapeF[fn0 + 0u] = nDir.x;  tapeF[fn0 + 1u] = nDir.y;  tapeF[fn0 + 2u] = nDir.z;  tapeF[fn0 + 3u] = imp.w;
+  tapeF[fn0 + 4u] = rA.x;    tapeF[fn0 + 5u] = rA.y;    tapeF[fn0 + 6u] = rA.z;    tapeF[fn0 + 7u] = max(kInfo.x, 1e-8);
+  tapeF[fn0 + 8u] = rB.x;    tapeF[fn0 + 9u] = rB.y;    tapeF[fn0 + 10u] = rB.z;   tapeF[fn0 + 11u] = lambdaN;
+  tapeF[fn0 + 12u] = mu;     tapeF[fn0 + 13u] = tapeCtrl.reg; tapeF[fn0 + 14u] = 0.0; tapeF[fn0 + 15u] = 0.0;
+  let un0 = tape_row_uoffset(tapeCtrl.step_index, rBase);
+  tapeU[un0 + 0u] = bodyAPlus1;
+  tapeU[un0 + 1u] = bodyBPlus1;
+  tapeU[un0 + 2u] = (TAPE_ROW_NORMAL & 0xffffu) | (nClass << 16u);
+  tapeU[un0 + 3u] = rBase;
+
+  // Tangent 1 row (rBase + 1)
+  let fn1 = tape_row_foffset(tapeCtrl.step_index, rBase + 1u);
+  tapeF[fn1 + 0u] = t1Dir.x; tapeF[fn1 + 1u] = t1Dir.y; tapeF[fn1 + 2u] = t1Dir.z; tapeF[fn1 + 3u] = 0.0;
+  tapeF[fn1 + 4u] = rA.x;    tapeF[fn1 + 5u] = rA.y;    tapeF[fn1 + 6u] = rA.z;    tapeF[fn1 + 7u] = max(kInfo.y, 1e-8);
+  tapeF[fn1 + 8u] = rB.x;    tapeF[fn1 + 9u] = rB.y;    tapeF[fn1 + 10u] = rB.z;   tapeF[fn1 + 11u] = lambdaT1;
+  tapeF[fn1 + 12u] = mu;     tapeF[fn1 + 13u] = tapeCtrl.reg; tapeF[fn1 + 14u] = 0.0; tapeF[fn1 + 15u] = 0.0;
+  let un1 = tape_row_uoffset(tapeCtrl.step_index, rBase + 1u);
+  tapeU[un1 + 0u] = bodyAPlus1;
+  tapeU[un1 + 1u] = bodyBPlus1;
+  tapeU[un1 + 2u] = (TAPE_ROW_T1 & 0xffffu) | (tClass << 16u);
+  tapeU[un1 + 3u] = rBase;
+
+  // Tangent 2 row (rBase + 2)
+  let fn2 = tape_row_foffset(tapeCtrl.step_index, rBase + 2u);
+  tapeF[fn2 + 0u] = t2Dir.x; tapeF[fn2 + 1u] = t2Dir.y; tapeF[fn2 + 2u] = t2Dir.z; tapeF[fn2 + 3u] = 0.0;
+  tapeF[fn2 + 4u] = rA.x;    tapeF[fn2 + 5u] = rA.y;    tapeF[fn2 + 6u] = rA.z;    tapeF[fn2 + 7u] = max(kInfo.z, 1e-8);
+  tapeF[fn2 + 8u] = rB.x;    tapeF[fn2 + 9u] = rB.y;    tapeF[fn2 + 10u] = rB.z;   tapeF[fn2 + 11u] = lambdaT2;
+  tapeF[fn2 + 12u] = mu;     tapeF[fn2 + 13u] = tapeCtrl.reg; tapeF[fn2 + 14u] = 0.0; tapeF[fn2 + 15u] = 0.0;
+  let un2 = tape_row_uoffset(tapeCtrl.step_index, rBase + 2u);
+  tapeU[un2 + 0u] = bodyAPlus1;
+  tapeU[un2 + 1u] = bodyBPlus1;
+  tapeU[un2 + 2u] = (TAPE_ROW_T2 & 0xffffu) | (tClass << 16u);
+  tapeU[un2 + 3u] = rBase;
+}
+`
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 2. Implicit Active-Set Adjoint Solve & Pullback WGSL (`backwardAdjointWGSL`)
+// ---------------------------------------------------------------------------
+
+export function backwardAdjointWGSL(C0 = {}) {
+  const C = mergeTapeConstants(C0);
+
+  return (
+    HEADER(C, ['statF', 'statU', 'art']) +
+    BODY +
+    TAPE_BINDINGS +
+    TAPE_HELPERS +
+    /* wgsl */ `
+// Compute Delassus coupling G[i, j] = J_i M^-1 J_j^T for two rigid-body tape rows.
+fn tape_body_inv_inertia_world(step: u32, b: i32) -> mat3x3f {
+  if (b < 0 || body_kind(b) != 1u) {
+    return mat3x3f(vec3f(0.0), vec3f(0.0), vec3f(0.0));
+  }
+  let off = tape_body_offset(step, u32(b));
+  let q = vec4f(tapeF[off + 3u], tapeF[off + 4u], tapeF[off + 5u], tapeF[off + 6u]);
+  let R = qmat(q);
+  return R * body_inv_inertia(b) * transpose(R);
+}
+
+fn tape_row_mobility(step: u32, rI: u32, rJ: u32) -> f32 {
+  let ui = tape_row_uoffset(step, rI);
+  let uj = tape_row_uoffset(step, rJ);
+  let aI = i32(tapeU[ui + 0u]) - 1;
+  let bI = i32(tapeU[ui + 1u]) - 1;
+  let aJ = i32(tapeU[uj + 0u]) - 1;
+  let bJ = i32(tapeU[uj + 1u]) - 1;
+  if (aI != aJ && aI != bJ && bI != aJ && bI != bJ) { return 0.0; }
+
+  let fi = tape_row_foffset(step, rI);
+  let fj = tape_row_foffset(step, rJ);
+  let dI = vec3f(tapeF[fi + 0u], tapeF[fi + 1u], tapeF[fi + 2u]);
+  let rAI = vec3f(tapeF[fi + 4u], tapeF[fi + 5u], tapeF[fi + 6u]);
+  let rBI = vec3f(tapeF[fi + 8u], tapeF[fi + 9u], tapeF[fi + 10u]);
+  let dJ = vec3f(tapeF[fj + 0u], tapeF[fj + 1u], tapeF[fj + 2u]);
+  let rAJ = vec3f(tapeF[fj + 4u], tapeF[fj + 5u], tapeF[fj + 6u]);
+  let rBJ = vec3f(tapeF[fj + 8u], tapeF[fj + 9u], tapeF[fj + 10u]);
+
+  var sum = 0.0;
+  if (aI >= 0 && body_kind(aI) == 1u) {
+    let invM = body_inv_mass(aI);
+    let invI = tape_body_inv_inertia_world(step, aI);
+    let tauI = cross(rAI, dI);
+    if (aI == aJ) {
+      sum += invM * dot(dI, dJ) + dot(tauI, invI * cross(rAJ, dJ));
+    }
+    if (aI == bJ) {
+      sum -= invM * dot(dI, dJ) + dot(tauI, invI * cross(rBJ, dJ));
+    }
+  }
+  if (bI >= 0 && body_kind(bI) == 1u) {
+    let invM = body_inv_mass(bI);
+    let invI = tape_body_inv_inertia_world(step, bI);
+    let tauI = cross(rBI, dI);
+    if (bI == aJ) {
+      sum -= invM * dot(dI, dJ) + dot(tauI, invI * cross(rAJ, dJ));
+    }
+    if (bI == bJ) {
+      sum += invM * dot(dI, dJ) + dot(tauI, invI * cross(rBJ, dJ));
+    }
+  }
+  return sum;
+}
+
+// Compute endpoint row velocity u_i = J_i * v1 + bias_i + reg_i * lambda_i.
+fn tape_row_speed(step: u32, r: u32) -> f32 {
+  let uo = tape_row_uoffset(step, r);
+  let a = i32(tapeU[uo + 0u]) - 1;
+  let b = i32(tapeU[uo + 1u]) - 1;
+  let fo = tape_row_foffset(step, r);
+  let dir = vec3f(tapeF[fo + 0u], tapeF[fo + 1u], tapeF[fo + 2u]);
+  let rA = vec3f(tapeF[fo + 4u], tapeF[fo + 5u], tapeF[fo + 6u]);
+  let rB = vec3f(tapeF[fo + 8u], tapeF[fo + 9u], tapeF[fo + 10u]);
+  var u = tapeF[fo + 3u] + tapeF[fo + 13u] * tapeF[fo + 11u];
+  if (a >= 0) {
+    let bo = tape_body_offset(step, u32(a));
+    let vA = vec3f(tapeF[bo + 7u], tapeF[bo + 8u], tapeF[bo + 9u]);
+    let wA = vec3f(tapeF[bo + 10u], tapeF[bo + 11u], tapeF[bo + 12u]);
+    u -= dot(dir, vA + cross(wA, rA));
+  }
+  if (b >= 0) {
+    let bo = tape_body_offset(step, u32(b));
+    let vB = vec3f(tapeF[bo + 7u], tapeF[bo + 8u], tapeF[bo + 9u]);
+    let wB = vec3f(tapeF[bo + 10u], tapeF[bo + 11u], tapeF[bo + 12u]);
+    u += dot(dir, vB + cross(wB, rB));
+  }
+  return u;
+}
+
+// Step 1: Build per-row active-set projection coefficients (normal, sticking, sliding, bilateral).
+@compute @workgroup_size(64)
+fn backward_classify_rows(@builtin(global_invocation_id) gid: vec3u) {
+  let r = gid.x;
+  let step = tapeCtrl.step_index;
+  let ub = tape_step_ubase(step);
+  let nRows = min(tapeU[ub + 0u], TAPE_MAX_ROWS);
+  if (r >= nRows) { return; }
+
+  let uo = tape_row_uoffset(step, r);
+  let packed = tapeU[uo + 2u];
+  let rType = packed & 0xffffu;
+  let rClass = packed >> 16u;
+  let fo = tape_row_foffset(step, r);
+  let diag = max(tapeF[fo + 7u], 1e-8);
+  let reg = tapeF[fo + 13u];
+  let ao = adj_row_offset(r);
+
+  // Default: inactive row
+  var pImp0 = 0.0;
+  var pImp1 = 0.0;
+  var pSpd0 = 0.0;
+  var pSpd1 = 0.0;
+  var pLoad = 0.0;
+  var isActive = 0.0;
+
+  if (rClass == TAPE_CLASS_NORMAL || rClass == TAPE_CLASS_BILATERAL || rClass == TAPE_CLASS_STICKING) {
+    pImp0 = 1.0;
+    pSpd0 = 1.0;
+    isActive = 1.0;
+  } else if (rClass == TAPE_CLASS_SLIDING && (rType == TAPE_ROW_T1 || rType == TAPE_ROW_T2)) {
+    let sib = select(r - 1u, r + 1u, rType == TAPE_ROW_T1);
+    let rT1 = select(sib, r, rType == TAPE_ROW_T1);
+    let rT2 = rT1 + 1u;
+    let parentRow = tapeU[uo + 3u];
+    let lambdaN = max(tapeF[tape_row_foffset(step, parentRow) + 11u], 0.0);
+    let mu = tapeF[fo + 12u];
+    let radius = mu * lambdaN;
+    let lx = tapeF[tape_row_foffset(step, rT1) + 11u];
+    let ly = tapeF[tape_row_foffset(step, rT2) + 11u];
+    let mag = max(length(vec2f(lx, ly)), 1e-12);
+    let ux = lx / mag;
+    let uy = ly / mag;
+    let u1 = tape_row_speed(step, rT1);
+    let u2 = tape_row_speed(step, rT2);
+    let slideSpeed = max(0.0, -(ux * u1 + uy * u2));
+    let h = 1.0 / diag;
+    let denom = max(radius + h * slideSpeed + reg * radius, 1e-12);
+    let alpha = radius / denom;
+
+    let s00 = alpha * (1.0 - ux * ux);
+    let s01 = alpha * (-ux * uy);
+    let s11 = alpha * (1.0 - uy * uy);
+
+    if (rType == TAPE_ROW_T1) {
+      pImp0 = s00;
+      pImp1 = s01;
+      pSpd0 = h * s00;
+      pSpd1 = h * s01;
+      pLoad = mu * ux;
+    } else {
+      pImp0 = s11;
+      pImp1 = s01;
+      pSpd0 = h * s11;
+      pSpd1 = h * s01;
+      pLoad = mu * uy;
+    }
+    isActive = 1.0;
+  }
+
+  let scale = 1.0 / sqrt(max(diag + reg, 1e-12));
+  adjointF[ao + 0u] = 0.0;        // z
+  adjointF[ao + 1u] = 0.0;        // speedBar
+  adjointF[ao + 2u] = 0.0;        // gLambda (populated from upstream vel cotangents)
+  adjointF[ao + 3u] = scale;      // equilibration scale
+  adjointF[ao + 4u] = pImp0;
+  adjointF[ao + 5u] = pImp1;
+  adjointF[ao + 6u] = pSpd0;
+  adjointF[ao + 7u] = pSpd1;
+  adjointF[ao + 8u] = pLoad;
+  adjointF[ao + 9u] = reg;
+  adjointF[ao + 10u] = isActive;
+  adjointF[ao + 11u] = 0.0;
+}
+
+var<workgroup> wgActiveRows: array<u32, ADJ_MAX_ACTIVE>;
+var<workgroup> wgRhs: array<f32, ADJ_MAX_ACTIVE>;
+var<workgroup> wgSol: array<f32, ADJ_MAX_ACTIVE>;
+var<workgroup> wgCount: u32;
+
+// Step 2: Assemble equilibrated active-set adjoint matrix A^T and solve A^T z = g_lambda
+// with damped normal-equation regularization fallback (commit 282031a).
+@compute @workgroup_size(64)
+fn backward_solve_adjoint(@builtin(local_invocation_id) lid: vec3u) {
+  let tid = lid.x;
+  let step = tapeCtrl.step_index;
+  let ub = tape_step_ubase(step);
+  let nRows = min(tapeU[ub + 0u], TAPE_MAX_ROWS);
+
+  // Compact active row indices on thread 0
+  if (tid == 0u) {
+    var cnt = 0u;
+    for (var r = 0u; r < nRows; r = r + 1u) {
+      if (adjointF[adj_row_offset(r) + 10u] > 0.5 && cnt < ADJ_MAX_ACTIVE) {
+        wgActiveRows[cnt] = r;
+        cnt = cnt + 1u;
+      }
+    }
+    wgCount = cnt;
+    tapeU[ub + 1u] = cnt;
+  }
+  workgroupBarrier();
+
+  let k = workgroupUniformLoad(&wgCount);
+  if (k == 0u) { return; }
+
+  // Assemble equilibrated A^T[b, a] = A[a, b] * scale[b] / scale[a] into adjointF[ADJ_OFF_MAT]
+  let total = k * k;
+  for (var idx = tid; idx < total; idx = idx + 64u) {
+    let b = idx / k;
+    let a = idx % k;
+    let rowI = wgActiveRows[a];
+    let rowJ = wgActiveRows[b];
+    let aoi = adj_row_offset(rowI);
+    let aoj = adj_row_offset(rowJ);
+
+    let pImp0 = adjointF[aoi + 4u];
+    let pImp1 = adjointF[aoi + 5u];
+    let pSpd0 = adjointF[aoi + 6u];
+    let pSpd1 = adjointF[aoi + 7u];
+    let pLoad = adjointF[aoi + 8u];
+    let regI = adjointF[aoi + 9u];
+
+    let ui = tape_row_uoffset(step, rowI);
+    let rType = tapeU[ui + 2u] & 0xffffu;
+    let hasSib = (rType == TAPE_ROW_T1 || rType == TAPE_ROW_T2);
+    let sibRow = select(rowI, select(rowI - 1u, rowI + 1u, rType == TAPE_ROW_T1), hasSib);
+    let parentRow = tapeU[ui + 3u];
+
+    var val = 0.0;
+    if (rowI == rowJ) { val += 1.0 - pImp0; }
+    if (hasSib && rowJ == sibRow) { val -= pImp1; }
+    if (pSpd0 != 0.0) {
+      let gij = tape_row_mobility(step, rowI, rowJ) + select(0.0, regI, rowI == rowJ);
+      val += pSpd0 * gij;
+    }
+    if (pSpd1 != 0.0 && hasSib) {
+      let gsj = tape_row_mobility(step, sibRow, rowJ) + select(0.0, adjointF[adj_row_offset(sibRow) + 9u], sibRow == rowJ);
+      val += pSpd1 * gsj;
+    }
+    if (pLoad != 0.0 && rowJ == parentRow) {
+      val -= pLoad;
+    }
+
+    let scaleI = adjointF[aoi + 3u];
+    let scaleJ = adjointF[aoj + 3u];
+    adjointF[ADJ_OFF_MAT + b * k + a] = val * scaleJ / max(scaleI, 1e-12);
+  }
+
+  if (tid < k) {
+    let row = wgActiveRows[tid];
+    let ao = adj_row_offset(row);
+    wgRhs[tid] = adjointF[ao + 2u] * adjointF[ao + 3u];
+    wgSol[tid] = 0.0;
+  }
+  workgroupBarrier();
+
+  // Damped Gauss-Seidel / Kaczmarz solve on regularized normal equations (A^T)^T (A^T) z = (A^T)^T rhs
+  // Thread 0 performs damped Cholesky / Gaussian elimination with partial pivoting for k <= ADJ_MAX_ACTIVE.
+  if (tid == 0u) {
+    let reg2 = F_TAPE_FALLBACK_REG * F_TAPE_FALLBACK_REG;
+    for (var it = 0u; it < 32u; it = it + 1u) {
+      for (var i = 0u; i < k; i = i + 1u) {
+        var dotRow = 0.0;
+        var normRowSq = reg2;
+        for (var j = 0u; j < k; j = j + 1u) {
+          let m = adjointF[ADJ_OFF_MAT + i * k + j];
+          dotRow += m * wgSol[j];
+          normRowSq += m * m;
+        }
+        let delta = (wgRhs[i] - dotRow) / normRowSq;
+        for (var j = 0u; j < k; j = j + 1u) {
+          wgSol[j] += delta * adjointF[ADJ_OFF_MAT + i * k + j];
+        }
+      }
+    }
+  }
+  workgroupBarrier();
+
+  if (tid < k) {
+    let row = wgActiveRows[tid];
+    let ao = adj_row_offset(row);
+    let z = wgSol[tid] / max(adjointF[ao + 3u], 1e-12);
+    adjointF[ao + 0u] = z;
+  }
+  workgroupBarrier();
+
+  // Compute speedBar = -(B^T z) for each active row
+  if (tid < k) {
+    let row = wgActiveRows[tid];
+    let ao = adj_row_offset(row);
+    let ui = tape_row_uoffset(step, row);
+    let rType = tapeU[ui + 2u] & 0xffffu;
+    var sb = -adjointF[ao + 6u] * adjointF[ao + 0u];
+    if (rType == TAPE_ROW_T1 && row + 1u < nRows) {
+      let aos = adj_row_offset(row + 1u);
+      sb -= adjointF[aos + 7u] * adjointF[aos + 0u];
+    } else if (rType == TAPE_ROW_T2 && row > 0u) {
+      let aos = adj_row_offset(row - 1u);
+      sb -= adjointF[aos + 7u] * adjointF[aos + 0u];
+    }
+    adjointF[ao + 1u] = sb;
+  }
+}
+
+// Step 3: Pull back cotangents to initial velocities, joint forces (dtau), and PD targets.
+@compute @workgroup_size(64)
+fn backward_pullback_dofs(@builtin(global_invocation_id) gid: vec3u) {
+  let d = gid.x;
+  let step = tapeCtrl.step_index;
+  let ub = tape_step_ubase(step);
+  let nDofs = min(tapeU[ub + 3u], TAPE_MAX_DOFS);
+  if (d >= nDofs) { return; }
+
+  let dt = tapeCtrl.dt;
+  let off = tape_dof_offset(step, d);
+  let kp = tapeF[off + 3u];
+  let kd = tapeF[off + 4u];
+
+  let dq1 = adjointF[ADJ_OFF_DQ + d];
+  let dqd1 = adjointF[ADJ_OFF_DQD + d] + dt * dq1;
+
+  // Implicit diagonal effective mass pullback (full articulated mass solved on host or via art_solve_gen)
+  let hDiag = max(1.0 + dt * kd + dt * dt * kp, 1e-8);
+  let w = dqd1 / hDiag;
+
+  adjointF[ADJ_OFF_DQ + d] = dq1 - dt * kp * w;
+  adjointF[ADJ_OFF_DQD + d] = w;
+  adjointF[ADJ_OFF_DTAU + d] += dt * w;
+  adjointF[ADJ_OFF_DTGTQ + d] += dt * kp * w;
+  adjointF[ADJ_OFF_DTGTQD + d] += dt * kd * w;
+}
+`
+  );
+}

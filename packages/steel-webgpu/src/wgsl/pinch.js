@@ -17,7 +17,11 @@ import { HEADER, BODY } from './common.js';
 const DEFAULT_PINCH_CONSTS = pinchBufferLayout().constants;
 
 function mergePinchConstants(C) {
-  return { ...DEFAULT_PINCH_CONSTS, ...C };
+  return {
+    NDA: 1, JDIM: 3, MAXLP: 1, DRIVE_ROWS: 0, VEL_DRIVE_ACTIVE: 0, JFL: 0,
+    A_Q: 0, A_QD: 0, A_QDH: 0, A_BF: 0, A_JF: 0, A_JFL: 0, A_TGT: 0, A_TGTV: 0, A_DRV: 0, A_LIM: 0, A_FRIC: 0,
+    ...DEFAULT_PINCH_CONSTS, ...C,
+  };
 }
 
 const PINCH_BINDINGS = /* wgsl */ `
@@ -242,48 +246,61 @@ fn pinch_fw_mark_core(k: u32) -> u32 {
 }
 
 // 20-step power-iteration Lipschitz constant L capped by Gershgorin bound.
-fn pinch_lipschitz(n: u32, gOff: u32, base: u32, lane: u32) -> f32 {
-  for (var a = lane; a < n; a += 32u) {
-    sG[a] = 1.0 + 0.37 * f32((a * 7u) % 5u);
+var<workgroup> tgLipStop: u32;
+fn pinch_lipschitz(n: u32, gOff: u32, base: u32, lane: u32, sg: u32) -> f32 {
+  if (sg == 0u) {
+    for (var a = lane; a < n; a += 32u) {
+      sG[a] = 1.0 + 0.37 * f32((a * 7u) % 5u);
+    }
   }
   workgroupBarrier();
 
   var lg = 0.0;
-  for (var a = lane; a < n; a += 32u) {
-    var rowSum = pinchF[PINCH_F_CREG + base + a];
-    for (var b = 0u; b < n; b++) {
-      rowSum += abs(pinchF[PINCH_F_G + gOff + b * n + a]);
+  ${sg32 ? 'if (sg == 0u) {' : '{'}
+    for (var a = lane; a < n; a += 32u) {
+      var rowSum = pinchF[PINCH_F_CREG + base + a];
+      for (var b = 0u; b < n; b++) {
+        rowSum += abs(pinchF[PINCH_F_G + gOff + b * n + a]);
+      }
+      lg = max(lg, rowSum);
     }
-    lg = max(lg, rowSum);
+    lg = sg0_max_f32(lg, lane);
   }
-  lg = sg0_max_f32(lg, lane);
 
   var lmax = 0.0;
   for (var it = 0u; it < 20u; it++) {
     var nrm = 0.0;
-    for (var a = lane; a < n; a += 32u) {
-      var acc = pinchF[PINCH_F_CREG + base + a] * sG[a];
-      for (var b = 0u; b < n; b++) {
-        acc += pinchF[PINCH_F_G + gOff + b * n + a] * sG[b];
+    ${sg32 ? 'if (sg == 0u) {' : '{'}
+      for (var a = lane; a < n; a += 32u) {
+        var acc = pinchF[PINCH_F_CREG + base + a] * sG[a];
+        for (var b = 0u; b < n; b++) {
+          acc += pinchF[PINCH_F_G + gOff + b * n + a] * sG[b];
+        }
+        sY[a] = acc;
+        nrm += acc * acc;
       }
-      sY[a] = acc;
-      nrm += acc * acc;
+      nrm = sqrt(sg0_sum_f32(nrm, lane));
+      if (lane == 0u) { tgLipStop = select(0u, 1u, !(nrm > 1e-20)); }
     }
-    nrm = sqrt(sg0_sum_f32(nrm, lane));
     workgroupBarrier();
-    if (!(nrm > 1e-20)) {
+    if (workgroupUniformLoad(&tgLipStop) != 0u) {
       lmax = 0.0;
       break;
     }
-    lmax = nrm;
-    let invNrm = 1.0 / nrm;
-    for (var a = lane; a < n; a += 32u) { sG[a] = sY[a] * invNrm; }
+    if (sg == 0u) {
+      lmax = nrm;
+      let invNrm = 1.0 / nrm;
+      for (var a = lane; a < n; a += 32u) { sG[a] = sY[a] * invNrm; }
+    }
     workgroupBarrier();
   }
   lmax = min(1.25 * lmax, lg);
   if (!(lmax > 0.0)) { lmax = lg; }
   return max(lmax, 1e-20);
 }
+
+var<workgroup> tgM: u32;
+var<workgroup> tgN: u32;
 
 @compute @workgroup_size(${wgSize})
 fn pinch_detect(@builtin(local_invocation_id) lid: vec3u) {
@@ -292,17 +309,20 @@ fn pinch_detect(@builtin(local_invocation_id) lid: vec3u) {
   let sg = tid >> 5u;
 
   let nu = atomicLoad(&sched[S_META]);
-  let m = min(atomicLoad(&sched[S_USTART + nu]), MAXC);
+  let m_raw = min(atomicLoad(&sched[S_USTART + nu]), MAXC);
 
   if (tid == 0u) {
     pinchU[PINCH_U_META] = 0u;
     pinchU[PINCH_U_META + 1u] = 0u;
     pinchU[PINCH_U_META + 2u] = 0u;
     pinchU[PINCH_U_META + 3u] = 0u;
+    tgM = m_raw;
     tgK = 0u;
     tgAnyCore = 0u;
     tgNg = 0u;
   }
+  workgroupBarrier();
+  let m = workgroupUniformLoad(&tgM);
   for (var r = tid; r < m; r += PINCH_DWG) {
     pinchU[PINCH_U_OWNED + r] = 0u;
   }
@@ -311,7 +331,7 @@ fn pinch_detect(@builtin(local_invocation_id) lid: vec3u) {
   if (m < 2u) { return; }
 
   // Phases 1-4 run on subgroup 0 (lanes 0..31).
-  if (sg == 0u) {
+  ${sg32 ? 'if (sg == 0u) {' : '{'}
     // 1. Scan active moving-moving contact rows for normal diagonal share > F_PINCH_TAU.
     for (var tile = 0u; tile < m; tile += 32u) {
       let r = tile + lane;
@@ -379,26 +399,25 @@ fn pinch_detect(@builtin(local_invocation_id) lid: vec3u) {
         tgAnyCore = pinch_fw_mark_core(k);
         for (var p = 0u; p < k; p++) { uf[p] = p; }
       }
-      ${sg32 ? '' : 'workgroupBarrier();'}
     }
   }
   workgroupBarrier();
 
-  let k = tgK;
-  if (k < 2u || tgAnyCore == 0u) { return; }
+  let k = workgroupUniformLoad(&tgK);
+  let anyCore = workgroupUniformLoad(&tgAnyCore);
+  if (k < 2u || anyCore == 0u) { return; }
 
   // 3. Coupling graph Union-Find (on subgroup 0).
-  if (sg == 0u) {
+  ${sg32 ? 'if (sg == 0u) {' : '{'}
     for (var p = 0u; p < k; p++) {
       let rp = candRow[p];
       let dp = gnnDiag[p];
-      if (dp <= 0.0) { continue; }
       let aP = candBodyA[p];
       let bP = candBodyB[p];
       for (var qTile = p + 1u; qTile < k; qTile += 32u) {
         let q = qTile + lane;
         var coupled = false;
-        if (q < k && gnnDiag[q] > 0.0) {
+        if (dp > 0.0 && q < k && gnnDiag[q] > 0.0) {
           let gpq = pinch_row_dot(rp, 0u, aP, bP, candRow[q], 0u, candBodyA[q], candBodyB[q]);
           let denom = sqrt(dp * gnnDiag[q]);
           if (denom > 1e-20 && abs(gpq) >= F_PINCH_COUPLING * denom) {
@@ -584,14 +603,16 @@ fn pinch_detect(@builtin(local_invocation_id) lid: vec3u) {
   storageBarrier();
   workgroupBarrier();
 
-  let ng = tgNg;
+  let ng = workgroupUniformLoad(&tgNg);
   if (ng == 0u) { return; }
 
   // 5. Assemble symmetric Delassus matrix G across all subgroups (4 subgroups when SG32=1),
   //    then compute 20-step power-iteration Lipschitz constant L on subgroup 0.
   for (var g = 0u; g < ng; g++) {
     let base = pinchU[PINCH_U_GS + g];
-    let n = pinchU[PINCH_U_GS + g + 1u] - base;
+    if (tid == 0u) { tgN = pinchU[PINCH_U_GS + g + 1u] - base; }
+    workgroupBarrier();
+    let n = workgroupUniformLoad(&tgN);
     let gOff = pinchU[PINCH_U_GOFF + g];
 
     for (var a = sg; a < n; a += PINCH_NSG) {
@@ -612,10 +633,8 @@ fn pinch_detect(@builtin(local_invocation_id) lid: vec3u) {
     storageBarrier();
     workgroupBarrier();
 
-    if (sg == 0u) {
-      let L = pinch_lipschitz(n, gOff, base, lane);
-      if (lane == 0u) { pinchF[PINCH_F_L + g] = L; }
-    }
+    let L = pinch_lipschitz(n, gOff, base, lane, sg);
+    if (tid == 0u) { pinchF[PINCH_F_L + g] = L; }
     workgroupBarrier();
   }
 }
@@ -762,19 +781,24 @@ fn pinch_art_apply(a: u32) {
 }
 
 // Bank-conflict-free Nesterov APG with Coulomb friction cone projection & adaptive gradient restart.
+var<workgroup> sApgStop: u32;
+var<workgroup> sNgU: u32;
+var<workgroup> sNU: u32;
+var<workgroup> sLU: f32;
+
 fn pinch_apg_solve(n: u32, pinchL: f32, lane: u32) {
   let step = 1.0 / pinchL;
   var theta = 1.0;
 
   if (n <= 32u) {
     let a = lane;
-    let active = a < n;
-    let u_a = select(0.0, sU[a], active);
-    let l0_a = select(0.0, sL0[a], active);
-    let mu_a = select(0.0, sMu[a], active);
-    let creg_a = select(0.0, sCreg[a], active);
-    let isNormal = active && mu_a >= 0.0;
-    let nSlot = select(-1, i32(-mu_a + 0.5) - 1, active && mu_a < 0.0);
+    let is_active = a < n;
+    let u_a = select(0.0, sU[a], is_active);
+    let l0_a = select(0.0, sL0[a], is_active);
+    let mu_a = select(0.0, sMu[a], is_active);
+    let creg_a = select(0.0, sCreg[a], is_active);
+    let isNormal = is_active && mu_a >= 0.0;
+    let nSlot = select(-1, i32(-mu_a + 0.5) - 1, is_active && mu_a < 0.0);
     let parentMu = select(0.0, sMu[u32(max(nSlot, 0))], nSlot >= 0);
     let parentMask = select(0u, sPatch[u32(max(nSlot, 0))].x, nSlot >= 0);
     let pooledPatch = p_any(nSlot >= 0 && parentMask != 0u && parentMask != (1u << u32(max(nSlot, 0))), lane);
@@ -784,10 +808,10 @@ fn pinch_apg_solve(n: u32, pinchL: f32, lane: u32) {
     var y_a = l0_a;
 
     for (var it = 0u; it < PINCH_INNER_MAX; it++) {
-      let dy_a = select(0.0, y_a - l0_a, active);
+      let dy_a = select(0.0, y_a - l0_a, is_active);
       var grad_a = u_a + creg_a * y_a;
 ${sg32 ? `
-      if (active) {
+      if (is_active) {
         for (var b = 0u; b < n; b++) {
           grad_a += sMat[b * 33u + a] * subgroupShuffle(dy_a, b);
         }
@@ -812,7 +836,7 @@ ${sg32 ? `
 ` : `
       sDy[a] = dy_a;
       workgroupBarrier();
-      if (active) {
+      if (is_active) {
         for (var b = 0u; b < n; b++) {
           grad_a += sMat[b * 33u + a] * sDy[b];
         }
@@ -850,22 +874,24 @@ ${sg32 ? `
         }
       }
 
-      let rdot = p_sum_f32(select(0.0, grad_a * (xn_a - x_a), active), lane);
+      let rdot = p_sum_f32(select(0.0, grad_a * (xn_a - x_a), is_active), lane);
       var thetaNext = 0.5 * (-theta * theta + theta * sqrt(theta * theta + 4.0));
       var beta = theta * (1.0 - theta) / (theta * theta + thetaNext);
       if (rdot > 0.0) {
         beta = 0.0;
         thetaNext = 1.0;
       }
-      let moved = p_max_f32(select(0.0, abs(xn_a - x_a), active), lane);
-      if (active) {
+      let moved = p_max_f32(select(0.0, abs(xn_a - x_a), is_active), lane);
+      if (is_active) {
         y_a = xn_a + beta * (xn_a - x_a);
         x_a = xn_a;
       }
       theta = thetaNext;
-      if (moved * pinchL < F_PINCH_TOL) { break; }
+      if (lane == 0u) { sApgStop = select(0u, 1u, moved * pinchL < F_PINCH_TOL); }
+      workgroupBarrier();
+      if (workgroupUniformLoad(&sApgStop) != 0u) { break; }
     }
-    if (active) { sX[a] = x_a; }
+    if (is_active) { sX[a] = x_a; }
     workgroupBarrier();
   } else {
     // n in (32..PINCH_NB]: column-major sMat[b * n + a] = G[a, b] (zero bank conflicts).
@@ -983,7 +1009,9 @@ ${sg32 ? `
       }
       theta = thetaNext;
       workgroupBarrier();
-      if (moved * pinchL < F_PINCH_TOL) { break; }
+      if (lane == 0u) { sApgStop = select(0u, 1u, moved * pinchL < F_PINCH_TOL); }
+      workgroupBarrier();
+      if (workgroupUniformLoad(&sApgStop) != 0u) { break; }
     }
   }
 
@@ -1001,16 +1029,24 @@ ${sg32 ? `
 @compute @workgroup_size(32)
 fn pinch_solve(@builtin(local_invocation_id) lid: vec3u) {
   let lane = lid.x;
-  let ng = pinchU[PINCH_U_META];
-  if (ng == 0u) { return; }
-
-  if (lane == 0u) { sSolvedAny = 0u; }
+  if (lane == 0u) {
+    sNgU = pinchU[PINCH_U_META];
+    sSolvedAny = 0u;
+  }
   workgroupBarrier();
+  let ng = workgroupUniformLoad(&sNgU);
+  if (ng == 0u) { return; }
 
   for (var g = 0u; g < ng; g++) {
     let base = pinchU[PINCH_U_GS + g];
-    let n = pinchU[PINCH_U_GS + g + 1u] - base;
+    if (lane == 0u) {
+      sNU = pinchU[PINCH_U_GS + g + 1u] - base;
+      sLU = pinchF[PINCH_F_L + g];
+    }
+    workgroupBarrier();
+    let n = workgroupUniformLoad(&sNU);
     if (n == 0u || n > PINCH_NB) { continue; }
+    let pinchL = workgroupUniformLoad(&sLU);
     let gOff = pinchU[PINCH_U_GOFF + g];
 
     // Load G into bank-conflict-free SRAM layout.
@@ -1059,7 +1095,7 @@ fn pinch_solve(@builtin(local_invocation_id) lid: vec3u) {
     }
     workgroupBarrier();
 
-    pinch_apg_solve(n, pinchF[PINCH_F_L + g], lane);
+    pinch_apg_solve(n, pinchL, lane);
 
     for (var a = lane; a < n; a += 32u) {
       pinchF[PINCH_F_LAM + base + a] = sX[a];
@@ -1110,7 +1146,7 @@ fn pinch_solve(@builtin(local_invocation_id) lid: vec3u) {
   }
 
   // Propagate accumulated link impulses through articulations in parallel.
-  if (sSolvedAny != 0u && NA > 0u) {
+  if (workgroupUniformLoad(&sSolvedAny) != 0u && NA > 0u) {
     storageBarrier();
     for (var a = lane; a < NA; a += 32u) {
       pinch_art_apply(a);

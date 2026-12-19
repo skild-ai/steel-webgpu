@@ -1235,8 +1235,8 @@ fn narrow_pair(pi: u32, lane: u32) {
     let flip_sup = fix_b;
     let sup_h = select(ha, hb, flip_sup);
     let dyn_h = select(hb, ha, flip_sup);
-    let fq = select(fa, fb, flip_sup);
-    let other_f = select(fb, fa, flip_sup);
+    var fq = fa; var other_f = fb;
+    if (flip_sup) { fq = fb; other_f = fa; }
     let fidx = hfo(sup_h) + fq.face;
     let fpl = fplane(fidx);
     let rq_s = select(rBA, rAB, flip_sup);

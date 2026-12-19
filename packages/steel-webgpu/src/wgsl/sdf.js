@@ -209,6 +209,12 @@ fn sdf_ordered_score(val: f32) -> u32 {
   return bits ^ select(0x80000000u, 0xffffffffu, (bits >> 31u) != 0u);
 }
 
+var<workgroup> wsdf_unif: u32;
+fn sdf_unif_u32(lane: u32, v: u32) -> u32 {
+  if (lane == 0u) { wsdf_unif = v; }
+  return workgroupUniformLoad(&wsdf_unif);
+}
+
 fn sdf_reset_bins(lane: u32) {
   for (var i = lane; i < SDF_SLOTS; i += NLANE) {
     atomicStore(&sdf_bins[i], 0u);
@@ -269,13 +275,13 @@ struct SdfEdgeRes { gap: f32, point: vec3f, endpoint: u32, ends: vec2f };
 
 // Brent's method along edge (v0, v1) in target SDF frame: symmetric golden pair + 3 Brent
 // iterations + both endpoints (matches steel-metal MeshContacts.metal edge_search).
-fn sdf_edge_search(v0: vec3f, v1: vec3f, midpoint: f32, target_sdf: u32, precision: f32) -> SdfEdgeRes {
+fn sdf_edge_search(v0: vec3f, v1: vec3f, midpoint: f32, target_sdf: u32, edge_prec: f32) -> SdfEdgeRes {
   let golden = 0.381966011;
   let edge = v1 - v0;
   let len2 = dot(edge, edge);
   let inv_len = select(1e12, inverseSqrt(len2), len2 > 0.0);
   let voxel_r = sdf_half_diag(target_sdf);
-  let flr = 0.5 * min(precision, voxel_r) * inv_len;
+  let flr = 0.5 * min(edge_prec, voxel_r) * inv_len;
   var a = 0.0; var b = 1.0; var x = 0.5; var w = 0.5; var v = 0.5;
   var fx = midpoint; var fw = midpoint; var fv = midpoint;
   var d = 0.0; var e = 0.0;
@@ -462,7 +468,7 @@ fn sdf_vs_sdf(sa: u32, sb: u32, pa: vec3f, qa: vec4f, pb: vec3f, qb: vec4f, thre
     let dst_sdf = select(sdf_b, sdf_a, side == 1u);
     let sp = select(pa, pb, side == 1u); let sq = select(qa, qb, side == 1u);
     let dp = select(pb, pa, side == 1u); let dq = select(qb, qa, side == 1u);
-    let ec = min(sdf_edge_count(src_sdf), 0x03ffffffu);
+    let ec = sdf_unif_u32(lane, min(sdf_edge_count(src_sdf), 0x03ffffffu));
     let voxel_r = sdf_half_diag(dst_sdf);
     let inner_cut = prec + min(voxel_r, max(thresh - prec, 0.0));
 
@@ -561,7 +567,7 @@ fn sdf_vs_convex(
     sdf_reset_bins(lane);
     let pn = qrot(oq, vec3f(0.0, 0.0, 1.0));
     let nab = select(-pn, pn, flip);
-    let ec = min(sdf_edge_count(sdf_id), 0x03ffffffu);
+    let ec = sdf_unif_u32(lane, min(sdf_edge_count(sdf_id), 0x03ffffffu));
     let edges_per_block = SDF_BLOCK / 2u;
     for (var first = 0u; first < ec; first += edges_per_block) {
       let end = min(ec, first + edges_per_block);
@@ -609,7 +615,7 @@ fn sdf_vs_convex(
   // using tiered normal-binned reduction.
   sdf_reset_bins(lane);
   let oh = u32(statF[SF_SHAPE + os * 7u].y);
-  let nv = hnv(oh);
+  let nv = sdf_unif_u32(lane, hnv(oh));
   let inv_mq = qconj(mq);
   let rot = qmul(inv_mq, oq);
   let off = qinvrot(mq, op - mp);

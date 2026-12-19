@@ -728,9 +728,15 @@ fn build_patch(sp: u32) {
 
 // Cooperative workgroup-parallel patch builder for large multi-hull units (n > 32, PR #57).
 // Eliminates single-thread O(n) stalls on curved/dense patches while producing identical anchors.
+var<workgroup> wpatch_unif: u32;
+fn patch_unif(tid: u32, v: u32) -> u32 {
+  if (tid == 0u) { wpatch_unif = v; }
+  return workgroupUniformLoad(&wpatch_unif);
+}
+
 fn build_patch_cooperative(tid: u32, sp: u32) {
-  let st = atomicLoad(&sched[S_USTART + sp]);
-  let n = min(atomicLoad(&sched[S_USIZE + sp]), MAXC - min(st, MAXC));
+  let st = patch_unif(tid, atomicLoad(&sched[S_USTART + sp]));
+  let n = patch_unif(tid, min(atomicLoad(&sched[S_USIZE + sp]), MAXC - min(st, MAXC)));
   if (n == 0u) { return; }
   let pair = atomicLoad(&sched[S_UKEY + sp]);
   let a = i32(pair & 0xffffu) - 1; let b = i32(pair >> 16u) - 1;
@@ -800,8 +806,8 @@ fn build_patch_cooperative(tid: u32, sp: u32) {
     wpatch_f[0] = bitcast<f32>(wcol[0]);
   }
   workgroupBarrier();
-  var first = wpatch_u[1];
-  let mcnt = wpatch_u[2];
+  var first = patch_unif(tid, wpatch_u[1]);
+  let mcnt = patch_unif(tid, wpatch_u[2]);
   let load = wpatch_f[0];
   let pf = rows[first * ROWS + PO + 2u].xyz;
   // 3. Parallel farthest-point reduction (skipped when mcnt <= 1).
@@ -827,9 +833,9 @@ fn build_patch_cooperative(tid: u32, sp: u32) {
     }
     if (tid == 0u) { wpatch_u[3] = wkey[0]; }
     workgroupBarrier();
-    second = wpatch_u[3];
+    second = patch_unif(tid, wpatch_u[3]);
   }
-  let na = select(1u, 2u, second != first);
+  let na = patch_unif(tid, select(1u, 2u, second != first));
   var loc0 = rows[first * ROWS + PO + 2u].xyz; var loc1 = rows[second * ROWS + PO + 2u].xyz;
   if (na == 2u) {
     if (tid == 0u) {

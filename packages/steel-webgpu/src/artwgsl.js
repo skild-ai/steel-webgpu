@@ -611,8 +611,8 @@ fn add_gen_ang(x: u32, sgn: f32, d0: vec3f, d1: vec3f, ds: u32, J: ptr<function,
 fn art_solve_gen(a: u32, tau: ptr<function, array<f32, NDA>>, out: ptr<function, array<f32, NDA>>) {
   let ai = art_info(a);
   var p: array<SV, MAXLP>; var uu: array<array<f32, 6>, MAXLP>; var dvs: array<SV, MAXLP>;
-  var active: array<bool, MAXLP>; var moved: array<bool, MAXLP>;
-  for (var k = 0u; k < ai.y; k++) { p[k] = sv0(); active[k] = false; moved[k] = false; }
+  var is_active: array<bool, MAXLP>; var moved: array<bool, MAXLP>;
+  for (var k = 0u; k < ai.y; k++) { p[k] = sv0(); is_active[k] = false; moved[k] = false; }
   for (var kk = 0u; kk < ai.y; kk++) {
     let k = ai.y - 1u - kk; let l = ai.x + k;
     let n = link_ndof(l);
@@ -621,8 +621,8 @@ fn art_solve_gen(a: u32, tau: ptr<function, array<f32, NDA>>, out: ptr<function,
     for (var r = 0u; r < n; r++) {
       if ((*tau)[d0 + r] != 0.0) { has_tau = true; }
     }
-    if (!active[k] && !has_tau) { continue; }
-    active[k] = true;
+    if (!is_active[k] && !has_tau) { continue; }
+    is_active[k] = true;
     var u: array<f32, 6>;
     for (var r = 0u; r < n; r++) { u[r] = (*tau)[d0 + r] - sdot(ldS(l, r), p[k]); }
     uu[k] = u;
@@ -640,7 +640,7 @@ fn art_solve_gen(a: u32, tau: ptr<function, array<f32, NDA>>, out: ptr<function,
       }
       let pk = u32(par) - ai.x;
       p[pk] = sadd(p[pk], fshift(pp, link_r(l)));
-      active[pk] = true;
+      is_active[pk] = true;
     }
   }
   for (var k = 0u; k < ai.y; k++) {
@@ -649,7 +649,7 @@ fn art_solve_gen(a: u32, tau: ptr<function, array<f32, NDA>>, out: ptr<function,
     let p_moved = par >= 0 && moved[u32(par) - ai.x];
     let n = link_ndof(l);
     let d0 = link_dof(l) - ai.z;
-    if (!active[k] && !p_moved) {
+    if (!is_active[k] && !p_moved) {
       dvs[k] = sv0();
       for (var r = 0u; r < n; r++) { (*out)[d0 + r] = 0.0; }
       continue;
@@ -658,7 +658,7 @@ fn art_solve_gen(a: u32, tau: ptr<function, array<f32, NDA>>, out: ptr<function,
     var dv = sv0();
     if (p_moved) { dv = mshift(dvs[u32(par) - ai.x], link_r(l)); }
     if (n == 1u) {
-      let u0 = select(0.0, uu[k][0], active[k]);
+      let u0 = select(0.0, uu[k][0], is_active[k]);
       let dq0 = art[lo(l) + L_DI] * (u0 - sdot(ldU(l, 0u), dv));
       dv = sadd(dv, sscale(ldS(l, 0u), dq0));
       (*out)[d0] = dq0;
@@ -667,7 +667,7 @@ fn art_solve_gen(a: u32, tau: ptr<function, array<f32, NDA>>, out: ptr<function,
       for (var r = 0u; r < n; r++) {
         dq[r] = 0.0;
         for (var c = 0u; c < n; c++) {
-          let uc = select(0.0, uu[k][c], active[k]);
+          let uc = select(0.0, uu[k][c], is_active[k]);
           dq[r] += ldDI(l, r, c) * (uc - sdot(ldU(l, c), dv));
         }
       }
