@@ -1048,14 +1048,22 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     // Exact articulated effective-mass solve from per-substep taped state + drive effort-limit saturation
     expect(capture).toContain('let qIdx = select(d, qs + (d - d0), linkIdx < NL);');
     expect(capture).toContain('tapeF[off + 0u] = art[A_Q + qIdx];');
+    // Ball / free joint pre-step quaternion scalar component qw captured & restored before art_fk + art_factor
+    expect(capture).toContain('art[A_Q + qs + nd]');
+    expect(adjoint).toContain('if (jt == JT_BALL || jt == JT_FREE)');
+    expect(adjoint).toContain('art[A_Q + qs + n] = tapeF[tape_dof_offset(step, d0) + 6u];');
     expect(adjoint).toContain('art[A_TGT + d] = tapeF[off + 2u];');
     expect(adjoint).toContain('art_fk(a);');
     expect(adjoint).toContain('art_factor(a);');
     expect(adjoint).toContain('art_solve_gen(a, &rhs, &w);');
     expect(adjoint).toContain('if (abs(ti) > dr.w)');
-    // Row-drive scenes (DRIVE_ROWS: 1) must still factor implicit drive diagonals in backwardAdjointWGSL
+    // Row-drive scenes (DRIVE_ROWS: 1) capture post-solve row saturation and compile backward with DRIVE_ROWS: 2u
+    const captureRowDrive = tapeCaptureWGSL({ ...C, DRIVE_ROWS: 1 });
+    expect(captureRowDrive).toContain('abs(art[A_DRV + idx]) >= mx * (1.0 - 1e-5)');
     const adjointRowDrive = backwardAdjointWGSL({ ...C, DRIVE_ROWS: 1 });
-    expect(adjointRowDrive).toContain('const DRIVE_ROWS: u32 = 0u;');
+    expect(adjointRowDrive).toContain('const DRIVE_ROWS: u32 = 2u;');
+    expect(adjointRowDrive).toContain('if (DRIVE_ROWS == 2u)');
+    expect(adjointRowDrive).toContain('if (art[A_DRV + d] < 0.5)');
     // Pre-clamp contact overflow and articulated-contact rejection
     expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 2u]');
     expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 1u] = 1.0;');

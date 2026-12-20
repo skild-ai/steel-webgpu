@@ -40,8 +40,13 @@ export function solveWGSL(C, hooks = {}) {
     S_PINCH_OWNED: 0,
     HAS_CABLES: 0,
   });
-  const baseSramBytes = (C.NBP2 ?? 2) * 32 + (C.NDP ?? 1) * 4 + ((C.NCOL ?? 64) + 2) * 4 + 1024 + (C.MAX_BLOCK_ROWS ?? 1) * 8 + 256;
+  const baseSramBytes = (C.NBP2 ?? 2) * 32 + (C.NDP ?? 1) * 4 + ((C.NCOL ?? 64) + 2) * 4 + 1024 + (C.MAX_BLOCK_ROWS ?? 1) * 8 + 384;
   const dirSramCache = (C.NCLOS_BLOCKS ?? 0) > 0 && baseSramBytes + 9400 <= 32768;
+  const dirSpCache = dirSramCache && baseSramBytes + 9400 + 4400 <= 32768;
+  const nlp = C.NLP ?? 1;
+  const artParBytes = nlp * 176 + 64;
+  const usedBeforeArtPar = baseSramBytes + (dirSramCache ? 9400 : 0) + (dirSpCache ? 4400 : 0);
+  const artPar = (C.NA ?? 0) > 0 && (C.NA ?? 0) <= 4 && (C.MAXPATH ?? 16) <= 8 && nlp <= 128 && usedBeforeArtPar + artParBytes <= 32000;
   const defaultDirectClosureWGSL =
     (C.NCLOS_BLOCKS ?? 0) > 0
       ? /* wgsl */ `
@@ -58,7 +63,16 @@ var<workgroup> wDirY: array<f32, 64>;
 var<workgroup> wDirL: array<f32, 2080>;
 var<workgroup> wDirCachedBlk: u32;
 var<workgroup> wDirLiveCnt: u32;
+var<workgroup> wDirPiv: f32;
+${
+  dirSpCache
+    ? `const DIR_SP_MAX: u32 = 8u;
+var<workgroup> wDirSpCnt: array<u32, 64>;
+var<workgroup> wDirSpDof: array<u32, 512>;
+var<workgroup> wDirSpVal: array<f32, 512>;
 `
+    : ''
+}`
     : ''
 }
 fn solve_direct_closures(tid: u32, it: u32) {
@@ -80,13 +94,17 @@ fn solve_direct_closures(tid: u32, it: u32) {
     let g_base = A_CLOS_G + blk_id * g_stride;
 ${
   dirSramCache
-    ? `    // Stage compact live-row Cholesky factor L into workgroup SRAM once per substep (for NCLOS_BLOCKS == 1,
-    // stays resident across all PGS iterations with zero global L reads during forward/backward solves).
+    ? `    // Stage compact live-row Cholesky factor L (and sparse J rows when budgeted) into workgroup SRAM
+    // once per substep (stays resident across all PGS iterations for NCLOS_BLOCKS == 1).
     if (workgroupUniformLoad(&wDirCachedBlk) != blk_id) {
+      for (var a = tid; a < n; a += WG) {
+        wDirRhs[a] = art[g_base + a * n + a];
+      }
+      workgroupBarrier();
       if (tid == 0u) {
         var m = 0u;
         for (var a = 0u; a < n; a++) {
-          let diag = art[g_base + a * n + a];
+          let diag = wDirRhs[a];
           if (diag > 0.0) {
             if (m < DIR_LIVE_MAX) {
               wDirLive[m] = a;
@@ -100,19 +118,40 @@ ${
       }
       let m_stage = workgroupUniformLoad(&wDirLiveCnt);
       if (m_stage > 0u && m_stage <= DIR_LIVE_MAX) {
-        let total_l = (m_stage * (m_stage + 1u)) / 2u;
+        let total_l = (m_stage * (m_stage + 1u)) >> 1u;
         for (var idx = tid; idx < total_l; idx += WG) {
           // Recover lower-triangle (p, q) with 0 <= q <= p < m_stage
           let pf = floor(0.5 * (sqrt(8.0 * f32(idx) + 1.0) - 1.0));
           var p = u32(pf);
-          if ((p * (p + 1u)) / 2u > idx) { p--; }
-          if (((p + 1u) * (p + 2u)) / 2u <= idx) { p++; }
-          let q = idx - (p * (p + 1u)) / 2u;
+          if (((p * (p + 1u)) >> 1u) > idx) { p--; }
+          if ((((p + 1u) * (p + 2u)) >> 1u) <= idx) { p++; }
+          let q = idx - ((p * (p + 1u)) >> 1u);
           let a = wDirLive[p];
           let b = wDirLive[q];
           wDirL[idx] = art[g_base + a * n + b];
         }
-      }
+${
+  dirSpCache
+    ? `        for (var p = tid; p < m_stage; p += WG) {
+          let ra = row_start + wDirLive[p];
+          let ja_base = A_CLOS_J + ra * NDA;
+          let sp_base = p * DIR_SP_MAX;
+          var cnt = 0u;
+          for (var k = 0u; k < ai.w; k++) {
+            let jk = art[ja_base + k];
+            if (jk != 0.0) {
+              if (cnt < DIR_SP_MAX) {
+                wDirSpDof[sp_base + cnt] = k;
+                wDirSpVal[sp_base + cnt] = jk;
+              }
+              cnt += 1u;
+            }
+          }
+          wDirSpCnt[p] = cnt;
+        }
+`
+    : ''
+}      }
       workgroupBarrier();
     }
     let m_live = workgroupUniformLoad(&wDirLiveCnt);
@@ -122,9 +161,23 @@ ${
         let a = wDirLive[p];
         let ra = row_start + a;
         var jv = 0.0;
-        for (var k = 0u; k < ai.w; k++) {
+${
+  dirSpCache
+    ? `        let sp_cnt = wDirSpCnt[p];
+        if (sp_cnt <= DIR_SP_MAX) {
+          let sp_base = p * DIR_SP_MAX;
+          for (var si = 0u; si < sp_cnt; si++) {
+            jv += wDirSpVal[sp_base + si] * aqd[ai.z + wDirSpDof[sp_base + si]];
+          }
+        } else {
+          for (var k = 0u; k < ai.w; k++) {
+            jv += art[A_CLOS_J + ra * NDA + k] * aqd[ai.z + k];
+          }
+        }`
+    : `        for (var k = 0u; k < ai.w; k++) {
           jv += art[A_CLOS_J + ra * NDA + k] * aqd[ai.z + k];
-        }
+        }`
+}
         let r = -(jv + art[A_CLOS_RHS + ra] + F_CLOS_CFM * art[A_CLOS_LAM + ra]);
         wDirY[p] = r;
         if (abs(r) > 1e-7) { atomicStore(&wDirAny, 1u); }
@@ -134,27 +187,39 @@ ${
       if (workgroupUniformLoad(&wDirSkip) != 0u) { continue; }
       any_updated = true;
 
-      // 100% L1 workgroup-SRAM triangular solve on ONLY the m_live independent pivots.
-      if (tid == 0u) {
-        for (var p = 0u; p < m_live; p++) {
-          var sum = wDirY[p];
-          let off = (p * (p + 1u)) / 2u;
-          for (var q = 0u; q < p; q++) {
-            sum = fma(-wDirL[off + q], wDirY[q], sum);
-          }
-          wDirY[p] = sum * wDirInvD[p];
+      // Parallel column-oriented L1 workgroup-SRAM triangular solve on ONLY the m_live independent pivots.
+      // Preserves exact FMA order for both forward (q ascending) and backward (p descending) sweeps.
+      for (var q = 0u; q < m_live; q++) {
+        if (tid == 0u) {
+          let yq = wDirY[q] * wDirInvD[q];
+          wDirY[q] = yq;
+          wDirPiv = yq;
         }
-        for (var ii = 0u; ii < m_live; ii++) {
-          let p = m_live - 1u - ii;
-          let lp = wDirY[p] * wDirInvD[p];
-          wDirY[p] = lp;
-          let off = (p * (p + 1u)) / 2u;
-          for (var q = 0u; q < p; q++) {
-            wDirY[q] = fma(-wDirL[off + q], lp, wDirY[q]);
+        let yq = workgroupUniformLoad(&wDirPiv);
+        if (yq != 0.0) {
+          for (var p = q + 1u + tid; p < m_live; p += WG) {
+            let off = (p * (p + 1u)) >> 1u;
+            wDirY[p] = fma(-wDirL[off + q], yq, wDirY[p]);
           }
+          workgroupBarrier();
         }
       }
-      workgroupBarrier();
+      for (var ii = 0u; ii < m_live; ii++) {
+        let p = m_live - 1u - ii;
+        if (tid == 0u) {
+          let lp = wDirY[p] * wDirInvD[p];
+          wDirY[p] = lp;
+          wDirPiv = lp;
+        }
+        let lp = workgroupUniformLoad(&wDirPiv);
+        if (lp != 0.0) {
+          let off = (p * (p + 1u)) >> 1u;
+          for (var q = tid; q < p; q += WG) {
+            wDirY[q] = fma(-wDirL[off + q], lp, wDirY[q]);
+          }
+          workgroupBarrier();
+        }
+      }
 
       for (var k = tid; k < ai.w; k += WG) {
         var dqd = 0.0;
@@ -251,10 +316,21 @@ ${
     }
     workgroupBarrier();
   }
-  if (any_updated && tid < NA) {
+${
+  artPar
+    ? `  if (any_updated) {
+    if (workgroupUniformLoad(&wLpOk) != 0u) {
+      art_twists_wg(tid);
+    } else if (tid < NA) {
+      art_twists(tid);
+    }
+  }
+  workgroupBarrier();`
+    : `  if (any_updated && tid < NA) {
     art_twists(tid);
   }
-  workgroupBarrier();
+  workgroupBarrier();`
+}
 }
 `
       : 'fn solve_direct_closures(tid: u32, it: u32) {}\n';
@@ -278,7 +354,35 @@ var<workgroup> aqd: array<f32, NDP>;
 var<workgroup> wn: vec2u;
 var<workgroup> wexact: u32;
 var<workgroup> wsh: u32;
+var<workgroup> wnd: u32;
 var<workgroup> wcs: array<u32, NCOL + 2u>;
+${
+  artPar
+    ? `// Level-parallel SRAM cache for small-NA shallow articulations (<= 4 arts, MAXPATH <= 8, NLP <= 128).
+var<workgroup> wLpPar: array<i32, NLP>;
+var<workgroup> wLpNdof: array<u32, NLP>;
+var<workgroup> wLpDof: array<u32, NLP>;
+var<workgroup> wLpBody: array<u32, NLP>;
+var<workgroup> wLpDepth: array<u32, NLP>;
+var<workgroup> wLpDi: array<f32, NLP>;
+var<workgroup> wLpAct: array<u32, NLP>;
+var<workgroup> wLpUu: array<f32, NLP>;
+var<workgroup> wLpR: array<vec3f, NLP>;
+var<workgroup> wLpSa: array<vec3f, NLP>;
+var<workgroup> wLpSl: array<vec3f, NLP>;
+var<workgroup> wLpUa: array<vec3f, NLP>;
+var<workgroup> wLpUl: array<vec3f, NLP>;
+var<workgroup> wLpPa: array<vec3f, NLP>;
+var<workgroup> wLpPl: array<vec3f, NLP>;
+var<workgroup> wLpFsha: array<vec3f, NLP>;
+var<workgroup> wLpFshl: array<vec3f, NLP>;
+var<workgroup> wLpHit: atomic<u32>;
+var<workgroup> wLpHitU: u32;
+var<workgroup> wLpMaxD: u32;
+var<workgroup> wLpOk: u32;
+`
+    : ''
+}
 ${
   convOn
     ? `var<private> sweep_max_dv: f32;
@@ -1195,17 +1299,27 @@ fn art_apply(a: u32) {
     let n = link_ndof(l);
     let p = ldsv(L + L_P);
     var u: array<f32, 6>;
-    for (var r = 0u; r < n; r++) {
-      u[r] = art[L + L_TAU + r] - sdot(ldS(l, r), p);
-      art[L + L_UU + r] = u[r];
+    if (n == 1u) {
+      let u0 = art[L + L_TAU] - sdot(ldS(l, 0u), p);
+      u[0] = u0;
+      art[L + L_UU] = u0;
+    } else {
+      for (var r = 0u; r < n; r++) {
+        u[r] = art[L + L_TAU + r] - sdot(ldS(l, r), p);
+        art[L + L_UU + r] = u[r];
+      }
     }
     let par = link_parent(l);
     if (par >= 0) {
       var pp = p;
-      for (var r = 0u; r < n; r++) {
-        var du = 0.0;
-        for (var c = 0u; c < n; c++) { du += ldDI(l, r, c) * u[c]; }
-        pp = sadd(pp, sscale(ldU(l, r), du));
+      if (n == 1u) {
+        pp = sadd(pp, sscale(ldU(l, 0u), art[L + L_DI] * u[0]));
+      } else {
+        for (var r = 0u; r < n; r++) {
+          var du = 0.0;
+          for (var c = 0u; c < n; c++) { du += ldDI(l, r, c) * u[c]; }
+          pp = sadd(pp, sscale(ldU(l, r), du));
+        }
       }
       let P0 = lo(u32(par)) + L_P;
       stsv(P0, sadd(ldsv(P0), fshift(pp, link_r(l))));
@@ -1217,15 +1331,21 @@ fn art_apply(a: u32) {
     var dv = sv0();
     if (par >= 0) { dv = mshift(ldsv(lo(u32(par)) + L_DV), link_r(l)); }
     let n = link_ndof(l);
-    var dq: array<f32, 6>;
-    for (var r = 0u; r < n; r++) {
-      dq[r] = 0.0;
-      for (var c = 0u; c < n; c++) { dq[r] += ldDI(l, r, c) * (art[L + L_UU + c] - sdot(ldU(l, c), dv)); }
+    if (n == 1u) {
+      let dq0 = art[L + L_DI] * (art[L + L_UU] - sdot(ldU(l, 0u), dv));
+      dv = sadd(dv, sscale(ldS(l, 0u), dq0));
+      aqd[link_dof(l)] += dq0;
+${convOn ? '      record_dv_scalar(dq0);\n' : ''}    } else if (n > 1u) {
+      var dq: array<f32, 6>;
+      for (var r = 0u; r < n; r++) {
+        dq[r] = 0.0;
+        for (var c = 0u; c < n; c++) { dq[r] += ldDI(l, r, c) * (art[L + L_UU + c] - sdot(ldU(l, c), dv)); }
+      }
+      for (var r = 0u; r < n; r++) {
+        dv = sadd(dv, sscale(ldS(l, r), dq[r]));
+        aqd[link_dof(l) + r] += dq[r];
+${convOn ? '        record_dv_scalar(dq[r]);\n' : ''}      }
     }
-    for (var r = 0u; r < n; r++) {
-      dv = sadd(dv, sscale(ldS(l, r), dq[r]));
-      aqd[link_dof(l) + r] += dq[r];
-${convOn ? '      record_dv_scalar(dq[r]);\n' : ''}    }
     stsv(L + L_DV, dv);
     let v = sadd(ldsv(L + L_V), dv);
     stsv(L + L_V, v);
@@ -1233,6 +1353,338 @@ ${convOn ? '      record_dv_scalar(dq[r]);\n' : ''}    }
     stsv(L + L_P, sv0());
     for (var r = 0u; r < JM; r++) { art[L + L_TAU + r] = 0.0; }
   }
+}
+${
+  artPar
+    ? `
+// Populate per-link SRAM cache and link depths once per substep.
+fn art_par_init(tid: u32) {
+  for (var l = tid; l < NL; l += WG) {
+    let par = link_parent(l);
+    let nd = link_ndof(l);
+    wLpPar[l] = par;
+    wLpNdof[l] = nd;
+    wLpDof[l] = link_dof(l);
+    wLpBody[l] = u32(link_body(l));
+    if (par >= 0) {
+      wLpR[l] = ld3(lo(l) + L_COM) - ld3(lo(u32(par)) + L_COM);
+    } else {
+      wLpR[l] = vec3f(0.0);
+    }
+    if (nd == 1u) {
+      let S0 = ldS(l, 0u);
+      let U0 = ldU(l, 0u);
+      wLpSa[l] = S0.a; wLpSl[l] = S0.l;
+      wLpUa[l] = U0.a; wLpUl[l] = U0.l;
+      wLpDi[l] = art[lo(l) + L_DI];
+    }
+  }
+  workgroupBarrier();
+  if (tid == 0u) {
+    var md = 0u;
+    var ok = 1u;
+    for (var l = 0u; l < NL; l++) {
+      let par = wLpPar[l];
+      var d = 0u;
+      if (par >= 0) {
+        if (u32(par) >= l) {
+          ok = 0u;
+        } else {
+          d = wLpDepth[u32(par)] + 1u;
+        }
+      }
+      wLpDepth[l] = d;
+      md = max(md, d);
+    }
+    wLpMaxD = md;
+    wLpOk = select(0u, 1u, ok != 0u && md < MAXPATH);
+  }
+  workgroupBarrier();
+}
+
+// Level-parallel link spatial velocities and COM twists from aqd (MAXPATH waves, 0-ULP exact).
+fn art_twists_wg(tid: u32) {
+  let max_d = workgroupUniformLoad(&wLpMaxD);
+  for (var d = 0u; d <= max_d; d++) {
+    for (var l = tid; l < NL; l += WG) {
+      if (wLpDepth[l] != d) { continue; }
+      let par = wLpPar[l];
+      var v = sv0();
+      if (par >= 0) {
+        let pb = wLpBody[u32(par)];
+        v = mshift(SV(tw[pb * 2u + 1u].xyz, tw[pb * 2u].xyz), wLpR[l]);
+      }
+      let nd = wLpNdof[l];
+      let d0 = wLpDof[l];
+      if (nd == 1u) {
+        v = sadd(v, sscale(SV(wLpSa[l], wLpSl[l]), aqd[d0]));
+      } else {
+        for (var r = 0u; r < nd; r++) {
+          v = sadd(v, sscale(ldS(l, r), aqd[d0 + r]));
+        }
+      }
+      stsv(lo(l) + L_V, v);
+      let b = wLpBody[l];
+      tw[b * 2u] = vec4f(v.l, 0.0);
+      tw[b * 2u + 1u] = vec4f(v.a, 0.0);
+    }
+    workgroupBarrier();
+  }
+  storageBarrier();
+}
+
+// Level-parallel contact impulse propagation in workgroup SRAM (MAXPATH waves bwd + fwd, 0-ULP exact).
+fn art_contact_impulses_wg(tid: u32) {
+  if (tid == 0u) { atomicStore(&wLpHit, 0u); }
+  workgroupBarrier();
+  for (var l = tid; l < NL; l += WG) {
+    let b = wLpBody[l];
+    let f = imp[b * 2u].xyz;
+    let t = imp[b * 2u + 1u].xyz;
+    if (any(f != vec3f(0.0)) || any(t != vec3f(0.0))) {
+      wLpAct[l] = 1u;
+      wLpPa[l] = -t;
+      wLpPl[l] = -f;
+      imp[b * 2u] = vec4f(0.0);
+      imp[b * 2u + 1u] = vec4f(0.0);
+      atomicStore(&wLpHit, 1u);
+    } else {
+      wLpAct[l] = 0u;
+      wLpPa[l] = vec3f(0.0);
+      wLpPl[l] = vec3f(0.0);
+    }
+  }
+  workgroupBarrier();
+  if (tid == 0u) { wLpHitU = atomicLoad(&wLpHit); }
+  if (workgroupUniformLoad(&wLpHitU) == 0u) { return; }
+
+  let max_d = workgroupUniformLoad(&wLpMaxD);
+  // Backward pass: leaf-to-root in MAXPATH parallel waves, deterministic descending parent sum.
+  for (var dd = 0u; dd <= max_d; dd++) {
+    let d = max_d - dd;
+    for (var l = tid; l < NL; l += WG) {
+      if (wLpDepth[l] != d || wLpAct[l] == 0u) { continue; }
+      let nd = wLpNdof[l];
+      let p = SV(wLpPa[l], wLpPl[l]);
+      var pp = p;
+      if (nd == 1u) {
+        let u0 = -sdot(SV(wLpSa[l], wLpSl[l]), p);
+        wLpUu[l] = u0;
+        if (d > 0u) {
+          pp = sadd(pp, sscale(SV(wLpUa[l], wLpUl[l]), wLpDi[l] * u0));
+        }
+      } else if (nd > 1u) {
+        let L = lo(l);
+        var u: array<f32, 6>;
+        for (var r = 0u; r < nd; r++) {
+          u[r] = -sdot(ldS(l, r), p);
+          art[L + L_UU + r] = u[r];
+        }
+        if (d > 0u) {
+          for (var r = 0u; r < nd; r++) {
+            var du = 0.0;
+            for (var c = 0u; c < nd; c++) { du += ldDI(l, r, c) * u[c]; }
+            pp = sadd(pp, sscale(ldU(l, r), du));
+          }
+        }
+      }
+      if (d > 0u) {
+        wLpFsha[l] = pp.a;
+        wLpFshl[l] = pp.l;
+      }
+    }
+    workgroupBarrier();
+    if (d > 0u) {
+      if (tid == 0u) {
+        for (var ii = 0u; ii < NL; ii++) {
+          let l = NL - 1u - ii;
+          if (wLpDepth[l] == d && wLpAct[l] != 0u) {
+            let par = u32(wLpPar[l]);
+            let p_next = sadd(SV(wLpPa[par], wLpPl[par]), fshift(SV(wLpFsha[l], wLpFshl[l]), wLpR[l]));
+            wLpPa[par] = p_next.a;
+            wLpPl[par] = p_next.l;
+            wLpAct[par] = 1u;
+          }
+        }
+      }
+      workgroupBarrier();
+    }
+  }
+
+  // Forward pass: root-to-leaf in MAXPATH parallel waves, reusing wLpFsha/wLpFshl for link dv.
+  for (var d = 0u; d <= max_d; d++) {
+    for (var l = tid; l < NL; l += WG) {
+      if (wLpDepth[l] != d) { continue; }
+      let par = wLpPar[l];
+      let p_moved = par >= 0 && wLpAct[u32(par)] == 2u;
+      let is_act = wLpAct[l] != 0u;
+      if (!is_act && !p_moved) { continue; }
+      var dv = sv0();
+      if (p_moved) {
+        let pk = u32(par);
+        dv = mshift(SV(wLpFsha[pk], wLpFshl[pk]), wLpR[l]);
+      }
+      let nd = wLpNdof[l];
+      let d0 = wLpDof[l];
+      let L = lo(l);
+      if (nd == 1u) {
+        let u0 = select(0.0, wLpUu[l], is_act);
+        let dq0 = wLpDi[l] * (u0 - sdot(SV(wLpUa[l], wLpUl[l]), dv));
+        dv = sadd(dv, sscale(SV(wLpSa[l], wLpSl[l]), dq0));
+        aqd[d0] += dq0;
+${convOn ? '        record_dv_scalar(dq0);\n' : ''}      } else if (nd > 1u) {
+        var dq: array<f32, 6>;
+        for (var r = 0u; r < nd; r++) {
+          dq[r] = 0.0;
+          for (var c = 0u; c < nd; c++) {
+            let uc = select(0.0, art[L + L_UU + c], is_act);
+            dq[r] += ldDI(l, r, c) * (uc - sdot(ldU(l, c), dv));
+          }
+        }
+        for (var r = 0u; r < nd; r++) {
+          dv = sadd(dv, sscale(ldS(l, r), dq[r]));
+          aqd[d0 + r] += dq[r];
+${convOn ? '          record_dv_scalar(dq[r]);\n' : ''}        }
+      }
+      wLpFsha[l] = dv.a;
+      wLpFshl[l] = dv.l;
+      let v = sadd(ldsv(L + L_V), dv);
+      stsv(L + L_V, v);
+      let b = wLpBody[l];
+      tw[b * 2u] = vec4f(v.l, 0.0);
+      tw[b * 2u + 1u] = vec4f(v.a, 0.0);
+      wLpAct[l] = 2u;
+    }
+    workgroupBarrier();
+  }
+  storageBarrier();
+}
+
+// Level-parallel joint integration, forward kinematics, and body pose writeback.
+fn art_integrate_fk_wg(tid: u32) {
+  for (var l = tid; l < NL; l += WG) {
+    let qs = link_qs(l); let d = wLpDof[l];
+    let t = link_type(l);
+    if (t == JT_REVOLUTE || t == JT_PRISMATIC || t == JT_D6) {
+      let nd = wLpNdof[l];
+      for (var r = 0u; r < nd; r++) { art[A_Q + qs + r] += aqd[d + r] * P.dt; }
+    } else if (t == JT_BALL) {
+      let w = vec3f(aqd[d], aqd[d + 1u], aqd[d + 2u]);
+      var q = vec4f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u], art[A_Q + qs + 3u]);
+      q = normalize(q + 0.5 * P.dt * qmul(vec4f(w, 0.0), q));
+      art[A_Q + qs] = q.x; art[A_Q + qs + 1u] = q.y; art[A_Q + qs + 2u] = q.z; art[A_Q + qs + 3u] = q.w;
+    } else if (t == JT_FREE) {
+      for (var c = 0u; c < 3u; c++) { art[A_Q + qs + c] += aqd[d + c] * P.dt; }
+      let w = vec3f(aqd[d + 3u], aqd[d + 4u], aqd[d + 5u]);
+      var q = vec4f(art[A_Q + qs + 3u], art[A_Q + qs + 4u], art[A_Q + qs + 5u], art[A_Q + qs + 6u]);
+      q = normalize(q + 0.5 * P.dt * qmul(vec4f(w, 0.0), q));
+      art[A_Q + qs + 3u] = q.x; art[A_Q + qs + 4u] = q.y; art[A_Q + qs + 5u] = q.z; art[A_Q + qs + 6u] = q.w;
+    }
+  }
+  storageBarrier();
+  workgroupBarrier();
+
+  let max_d = workgroupUniformLoad(&wLpMaxD);
+  for (var dep = 0u; dep <= max_d; dep++) {
+    for (var l = tid; l < NL; l += WG) {
+      if (wLpDepth[l] != dep) { continue; }
+      let o = SF_LINK + l * 6u;
+      var pp = vec3f(0.0); var pq = vec4f(0.0, 0.0, 0.0, 1.0);
+      let par = wLpPar[l];
+      if (par >= 0) {
+        let pL = lo(u32(par));
+        pp = ld3(pL + L_POS);
+        pq = vec4f(ld3(pL + L_ROT), art[pL + L_ROT + 3u]);
+      }
+      let jp = pp + qrot(pq, statF[o + 1u].xyz);
+      let jq = qmul(pq, statF[o + 2u]);
+      let axis = statF[o + 5u].xyz;
+      var mq = vec4f(0.0, 0.0, 0.0, 1.0); var mp = vec3f(0.0);
+      let t = link_type(l);
+      let qs = link_qs(l);
+      if (t == JT_REVOLUTE) { mq = qaxis(axis, art[A_Q + qs]); }
+      if (t == JT_PRISMATIC) { mp = axis * art[A_Q + qs]; }
+      if (t == JT_BALL) { mq = normalize(vec4f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u], art[A_Q + qs + 3u])); }
+      let d0 = wLpDof[l];
+      let nlin = u32(statF[o + 5u].w);
+      let nang = wLpNdof[l] - nlin;
+      var ang: array<vec3f, 3>;
+      if (t == JT_D6) {
+        for (var c = 0u; c < nlin; c++) { mp += dof_axis(d0 + c) * art[A_Q + qs + c]; }
+        let iq = qs + nlin;
+        if (nang == 1u) {
+          ang[0] = dof_axis(d0 + nlin);
+          mq = qaxis(ang[0], art[A_Q + iq]);
+        }
+        if (nang == 2u) {
+          let x0 = normalize(dof_axis(d0 + nlin));
+          let x2 = normalize(cross(x0, dof_axis(d0 + nlin + 1u)));
+          ang[0] = x0;
+          let q0 = qaxis(x0, art[A_Q + iq]);
+          ang[1] = qrot(q0, cross(x2, x0));
+          mq = qmul(qaxis(ang[1], art[A_Q + iq + 1u]), q0);
+        }
+        if (nang == 3u) {
+          ang[0] = dof_axis(d0 + nlin);
+          let q0 = qaxis(ang[0], art[A_Q + iq]);
+          ang[1] = qrot(q0, dof_axis(d0 + nlin + 1u));
+          let q1 = qaxis(ang[1], art[A_Q + iq + 1u]);
+          ang[2] = qrot(qmul(q1, q0), dof_axis(d0 + nlin + 2u));
+          mq = qmul(qaxis(ang[2], art[A_Q + iq + 2u]), qmul(q1, q0));
+        }
+      }
+      if (t == JT_FREE) {
+        mp = vec3f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u]);
+        mq = normalize(vec4f(art[A_Q + qs + 3u], art[A_Q + qs + 4u], art[A_Q + qs + 5u], art[A_Q + qs + 6u]));
+      }
+      let cq = qmul(jq, mq);
+      let cp = jp + qrot(jq, mp);
+      let iq = qconj(statF[o + 4u]);
+      let lq = normalize(qmul(cq, iq));
+      let lp = cp + qrot(cq, -qrot(iq, statF[o + 3u].xyz));
+      let L = lo(l);
+      st3(L + L_POS, lp); st3(L + L_ROT, lq.xyz); art[L + L_ROT + 3u] = lq.w;
+      let b = wLpBody[l];
+      let com = lp + qrot(lq, body_com_local(i32(b)));
+      st3(L + L_COM, com);
+      let aw = qrot(jq, axis);
+      let rj = com - jp;
+      for (var c = 0u; c < JM; c++) { stsv(L + L_S + c * 6u, sv0()); }
+      if (t == JT_REVOLUTE) { stsv(L + L_S, SV(aw, cross(aw, rj))); }
+      if (t == JT_PRISMATIC) { stsv(L + L_S, SV(vec3f(0.0), aw)); }
+      if (t == JT_BALL) {
+        for (var c = 0u; c < 3u; c++) {
+          var e = vec3f(0.0); e[c] = 1.0;
+          let ew = qrot(jq, e);
+          stsv(L + L_S + c * 6u, SV(ew, cross(ew, rj)));
+        }
+      }
+      let rf = com - cp;
+      st3(L + L_JR, rf);
+      if (t == JT_D6) {
+        for (var c = 0u; c < nlin; c++) { stsv(L + L_S + c * 6u, SV(vec3f(0.0), qrot(jq, dof_axis(d0 + c)))); }
+        for (var c = 0u; c < nang; c++) {
+          let ew = qrot(jq, ang[c]);
+          stsv(L + L_S + (nlin + c) * 6u, SV(ew, cross(ew, rf)));
+        }
+      }
+      if (t == JT_FREE) {
+        for (var c = 0u; c < 3u; c++) {
+          var e = vec3f(0.0); e[c] = 1.0;
+          let ew = qrot(jq, e);
+          stsv(L + L_S + c * 6u, SV(vec3f(0.0), ew));
+          stsv(L + L_S + (c + 3u) * 6u, SV(ew, cross(ew, rf)));
+        }
+      }
+      poses[P_BODY + b * 2u] = vec4f(com, 0.0);
+      poses[P_BODY + b * 2u + 1u] = lq;
+    }
+    storageBarrier();
+    workgroupBarrier();
+  }
+}
+`
+    : ''
 }
 
 // Dense same-articulation rows: exact Gauss-Seidel on qd (mode 0 applies warm impulses),
@@ -1310,6 +1762,7 @@ ${convOn ? '      record_dv_scalar(dqt);\n' : ''}    }
 // Dense rows for every articulation (one subgroup each), then twists of the articulations they moved.
 // Eight 32-lane subgroups take the articulations in rounds.
 fn dense_phase(tid: u32, mode: u32, it: u32, ph: u32) {
+  if (workgroupUniformLoad(&wnd) == 0u) { return; }
   for (var base = 0u; base < NA; base += WG / 32u) {
     let a = base + tid / 32u;
     var touched = false;
@@ -1535,7 +1988,11 @@ fn momentum_step(tid: u32, ncol: u32, it: u32) {
     for (var u = wcs[NCOL]; u < wcs[NCOL + 1u]; u++) { let row = atomicLoad(&sched[S_PORD + u]); momentum_unit(atomicLoad(&sched[S_RUNIT + row]), row, beta, it == 0u, NCOL); }
   }
   workgroupBarrier();
-${hasCables ? '  solve_cables(tid, it); workgroupBarrier();\n' : ''}  if (tid < NA) { art_contact_impulses(tid); art_propagate(tid, true, false); }
+${hasCables ? '  solve_cables(tid, it); workgroupBarrier();\n' : ''}${
+      artPar
+        ? `  if (workgroupUniformLoad(&wLpOk) != 0u) { art_contact_impulses_wg(tid); if (tid < NA) { art_propagate(tid, true, false); } } else if (tid < NA) { art_contact_impulses(tid); art_propagate(tid, true, false); }`
+        : `  if (tid < NA) { art_contact_impulses(tid); art_propagate(tid, true, false); }`
+    }
   workgroupBarrier();
 }
 
@@ -1544,7 +2001,7 @@ fn sweep(tid: u32, mode: u32, ncol0: u32, it: u32, ph: u32) {
   // Steel's interleaved schedule: internal rows, dense rows, contacts, then velocity limits.
   if (tid < NA && ph != 1u) { art_propagate(tid, false, true); }
   if (PATCH == 1u && mode == 1u) { sum_unit_loads(tid, workgroupUniformLoad(&wn).x); storageBarrier(); }
-  workgroupBarrier();
+${artPar ? '  storageBarrier();\n' : ''}  workgroupBarrier();
   dense_phase(tid, 1u, it, ph);
 ${directClosure ? '  if (ph != 1u) { solve_direct_closures(tid, it); workgroupBarrier(); }\n' : ''}  let exact_c = workgroupUniformLoad(&wexact);
   let nsh_c = workgroupUniformLoad(&wsh);
@@ -1634,7 +2091,11 @@ ${convOn ? '              record_dv(tb[0] - start_b[0]); record_dv(tb[1] - start
     }
   }
   workgroupBarrier();
-${hasCables ? '  if (ph != 2u) { solve_cables(tid, it); workgroupBarrier(); }\n' : ''}  if (tid < NA) { art_contact_impulses(tid); if (ph != 1u) { art_propagate(tid, true, false); } }
+${hasCables ? '  if (ph != 2u) { solve_cables(tid, it); workgroupBarrier(); }\n' : ''}${
+      artPar
+        ? `  if (workgroupUniformLoad(&wLpOk) != 0u) { art_contact_impulses_wg(tid); if (tid < NA && ph != 1u) { art_propagate(tid, true, false); } } else if (tid < NA) { art_contact_impulses(tid); if (ph != 1u) { art_propagate(tid, true, false); } }`
+        : `  if (tid < NA) { art_contact_impulses(tid); if (ph != 1u) { art_propagate(tid, true, false); } }`
+    }
   workgroupBarrier();
   // Free-body velocity limits (Steel's rigid velocity-limit rows): a per-axis box on v and w,
   // pushed back through the body response, stateless.
@@ -1691,6 +2152,7 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     wn = vec2u(atomicLoad(&sched[S_META]), min(atomicLoad(&sched[S_META + 1u]), NCOL));
     wexact = atomicLoad(&sched[S_META + 4u]);
     wsh = atomicLoad(&sched[S_META + 7u]);
+    wnd = min(atomicLoad(&sched[S_META + 3u]), MAXDENSE);
 ${dirSramCache && directClosure && !hooks.directClosureWGSL ? '    wDirCachedBlk = 0xffffffffu;\n' : ''}  }
   for (var i = tid; i < NCOL + 2u; i += WG) { wcs[i] = atomicLoad(&sched[S_CSTART + i]); }
   for (var i = tid; i < ND; i += WG) { aqd[i] = art[A_QDH + i]; }
@@ -1752,7 +2214,12 @@ ${dirSramCache && directClosure && !hooks.directClosureWGSL ? '    wDirCachedBlk
     rows[MAXC * ROWS + 2u * u + 1u] = vec4f(f32(s0), f32(s0 + atomicLoad(&sched[S_USIZE + us])), 0.0, 0.0);
   }
   storageBarrier(); workgroupBarrier();
-  if (tid < NA) { art_twists(tid); }
+${
+  artPar
+    ? `  art_par_init(tid);
+  if (workgroupUniformLoad(&wLpOk) != 0u) { art_twists_wg(tid); } else if (tid < NA) { art_twists(tid); }`
+    : `  if (tid < NA) { art_twists(tid); }`
+}
   workgroupBarrier();
   dense_phase(tid, 0u, 0u, 0u);
   let ws = workgroupUniformLoad(&wn);
@@ -1872,7 +2339,13 @@ ${convOn ? '      if (sweep_converged(tid)) { break; }\n' : ''}    }
     art[A_QD + d + 3u] *= k; art[A_QD + d + 4u] *= k; art[A_QD + d + 5u] *= k;
   }
   workgroupBarrier();
-  if (tid < NA) {
+${
+  artPar
+    ? `  if (workgroupUniformLoad(&wLpOk) != 0u) {
+    art_integrate_fk_wg(tid);
+  } else if (tid < NA) {`
+    : `  if (tid < NA) {`
+}
     let ai = art_info(tid);
     for (var k = 0u; k < ai.y; k++) {
       let l = ai.x + k;

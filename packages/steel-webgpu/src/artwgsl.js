@@ -315,6 +315,11 @@ fn art_factor(a: u32) {
         } else {
           tau += clamp(ti, -dr.w, dr.w);
         }
+      } else if (DRIVE_ROWS == 2u && (dr.y > 0.0 || dr.z > 0.0)) {
+        // Backward row-drive reconstruction: use taped forward row saturation flag in A_DRV.
+        if (art[A_DRV + d] < 0.5) {
+          d0 += P.dt * P.dt * dr.y + P.dt * dr.z;
+        }
       }
       let u0 = tau - sdot(S0, pA);
       let di0 = 1.0 / max(d0, 1e-12);
@@ -365,6 +370,10 @@ fn art_factor(a: u32) {
           tau += dr.y * err - P.dt * dr.y * qd + dr.z * (tv - qd);
         } else {
           tau += clamp(ti, -dr.w, dr.w);
+        }
+      } else if (DRIVE_ROWS == 2u && (dr.y > 0.0 || dr.z > 0.0)) {
+        if (art[A_DRV + d] < 0.5) {
+          D[r * JM + r] += P.dt * P.dt * dr.y + P.dt * dr.z;
         }
       }
       u[r] = tau - sdot(ldS(l, r), pA);

@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'vite-plus/test';
 import { SDF_BRICK_SIZE, SDF_EMPTY_BRICK, buildHullVertexAdjacency, cookBrickSparseMeshSDF, loadPreCookedMeshSDF, sampleBrickSparseSDF } from '../src/sdf.js';
 import { broadWGSL, shapesWGSL } from '../src/wgsl/broad.js';
-import { narrowWGSL } from '../src/wgsl/narrow.js';
+import { narrowWGSL, narrowSdfWGSL, narrowSdfFlushWGSL } from '../src/wgsl/narrow.js';
 
 // Unit cube centered at origin: [-0.5, 0.5]^3 with outward CCW triangles.
 function makeUnitCubeMesh() {
@@ -341,26 +341,25 @@ describe('WGSL shader generation', () => {
   });
 
   test('narrowWGSL with HAS_SDF: 1 and HAS_HULL_ADJ: 1 includes SDF and CSR hill-climbing paths', () => {
-    const code = narrowWGSL(
-      baseC({
-        HAS_SDF: 1,
-        HAS_HULL_ADJ: 1,
-        SU_VADJ_OFF: 300,
-        SU_VADJ_NB: 400,
-        SF_SDF_HDR: 200,
-        SF_SDF_DATA: 212,
-        SF_SDF_EDGES: 500,
-        SU_SDF_HDR: 600,
-        SU_SDF_TABLE: 616,
-      }),
-    );
+    const sdfCfg = baseC({
+      HAS_SDF: 1,
+      HAS_HULL_ADJ: 1,
+      SU_VADJ_OFF: 300,
+      SU_VADJ_NB: 400,
+      SF_SDF_HDR: 200,
+      SF_SDF_DATA: 212,
+      SF_SDF_EDGES: 500,
+      SU_SDF_HDR: 600,
+      SU_SDF_TABLE: 616,
+    });
+    const code = narrowWGSL(sdfCfg);
     checkBalancedWGSL(code);
-    expect(code).toContain('@compute @workgroup_size(256)');
-    expect(code).toContain('const NLANE: u32 = 256u;');
-    expect(code).toContain('fn sdf_sample_grid(');
+    expect(code).toContain('@compute @workgroup_size(64)');
+    expect(code).toContain('const NLANE: u32 = 64u;');
+    expect(code).toContain('fn sdf_sample_grid_val_m(');
     expect(code).toContain('fn sdf_safe_unit_dir(');
-    expect(code).toContain('fn sdf_sample(');
-    expect(code).toContain('fn sdf_grad(');
+    expect(code).toContain('fn sdf_sample_clamped_val_m(');
+    expect(code).toContain('fn sdf_grad_m(');
     expect(code).toContain('fn sdf_vs_sphere_capsule(');
     expect(code).toContain('fn sdf_vs_convex(');
     expect(code).toContain('fn sdf_vs_sdf(');
@@ -368,10 +367,25 @@ describe('WGSL shader generation', () => {
     expect(code).toContain('fn support_hull_hillclimb(');
     expect(code).toContain('SU_VADJ_OFF');
     expect(code).toContain('SU_VADJ_NB');
-    // sup_lane must stay barrier-free in 256-lane HAS_SDF mode so MPR stays WGSL-uniform.
+    // sup_lane must stay barrier-free in 64-lane HAS_SDF mode so MPR stays WGSL-uniform.
     const supMatch = code.match(/fn sup_lane[\s\S]*?return bp;\n\}/);
     expect(supMatch).not.toBeNull();
     expect(supMatch![0]).not.toContain('workgroupBarrier');
+
+    // Multi-workgroup MeshSDF-vs-MeshSDF narrowphase + flush pipelines.
+    const sdfChunkCode = narrowSdfWGSL(sdfCfg);
+    checkBalancedWGSL(sdfChunkCode);
+    expect(sdfChunkCode).toContain('@compute @workgroup_size(128)');
+    expect(sdfChunkCode).toContain('const SDF_CHUNKS: u32 = 64u;');
+    expect(sdfChunkCode).toContain('fn sdf_sample_clamped_val_m(');
+    expect(sdfChunkCode).toContain('SDF_SCORE_OFF');
+    expect(sdfChunkCode).toContain('SDF_KEY_OFF');
+
+    const sdfFlushCode = narrowSdfFlushWGSL(sdfCfg);
+    checkBalancedWGSL(sdfFlushCode);
+    expect(sdfFlushCode).toContain('@compute @workgroup_size(128)');
+    expect(sdfFlushCode).toContain('fn sdf_eval_edge_part_m(');
+    expect(sdfFlushCode).toContain('atomicStore(&counters[2], 0u)');
   });
 
   test('loadPreCookedMeshSDF unpacks serialized brick-sparse SDF identically to cookBrickSparseMeshSDF', () => {

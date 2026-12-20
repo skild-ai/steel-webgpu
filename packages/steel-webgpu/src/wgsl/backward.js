@@ -44,7 +44,8 @@ const FALLBACK_SCENE_CONSTS = {
   A_TGTV: 256,
   A_BF: 320,
   A_JF: 384,
-  A_LINK: 448,
+  A_DRV: 448,
+  A_LINK: 512,
   DRIVE_ROWS: 0,
   FUSE_VLIM: 1,
   JFL: 0,
@@ -126,16 +127,24 @@ export function tapeCaptureWGSL(C0 = {}) {
     TAPE_BINDINGS +
     TAPE_HELPERS +
     /* wgsl */ `
-// Capture body poses (pos + quat) and COM twists (lin + ang) at end of substep.
+// Capture body poses (pos + quat), COM twists (lin + ang), and post-solve row-drive saturation at end of substep.
 @compute @workgroup_size(64)
 fn tape_capture_bodies(@builtin(global_invocation_id) gid: vec3u) {
-  let b = gid.x;
+  let idx = gid.x;
   let nBodies = min(tapeCtrl.body_count, min(NB, TAPE_MAX_BODIES));
-  if (b == 0u) {
+  let nDofs = min(tapeCtrl.dof_count, min(ND, TAPE_MAX_DOFS));
+  if (idx == 0u) {
     let ub = tape_step_ubase(tapeCtrl.step_index);
     tapeU[ub + 2u] = nBodies;
   }
-  if (b >= nBodies) { return; }
+  if (DRIVE_ROWS == 1u && idx < nDofs) {
+    let dr = statF[SF_DOF + idx * 5u];
+    let mx = dr.w * tapeCtrl.dt;
+    let sat = select(0.0, 1.0, (dr.y > 0.0 || dr.z > 0.0) && dr.w > 0.0 && abs(art[A_DRV + idx]) >= mx * (1.0 - 1e-5));
+    tapeF[tape_dof_offset(tapeCtrl.step_index, idx) + 7u] = sat;
+  }
+  if (idx >= nBodies) { return; }
+  let b = idx;
 
   let p = poses[b * 2u];
   let q = poses[b * 2u + 1u];
@@ -173,7 +182,9 @@ fn tape_capture_dofs(@builtin(global_invocation_id) gid: vec3u) {
   let off = tape_dof_offset(tapeCtrl.step_index, d);
   let dof0 = statF[SF_DOF + d * 5u];
   let linkIdx = u32(statF[SF_DOF + d * 5u + 1u].w);
+  let jt = u32(statF[SF_LINK + linkIdx * 6u].x);
   let d0 = u32(statF[SF_LINK + linkIdx * 6u].z);
+  let nd = u32(statF[SF_LINK + linkIdx * 6u + 1u].w);
   let qs = u32(statF[SF_LINK + linkIdx * 6u + 3u].w);
   let qIdx = select(d, qs + (d - d0), linkIdx < NL);
   tapeF[off + 0u] = art[A_Q + qIdx];
@@ -182,7 +193,8 @@ fn tape_capture_dofs(@builtin(global_invocation_id) gid: vec3u) {
   tapeF[off + 3u] = dof0.y;
   tapeF[off + 4u] = dof0.z;
   tapeF[off + 5u] = art[A_TGTV + d];
-  tapeF[off + 6u] = 0.0;
+  // Preserve extra quaternion scalar coordinate qw for JT_BALL (type 2, nq=4, nd=3) and JT_FREE (type 4, nq=7, nd=6).
+  tapeF[off + 6u] = select(0.0, art[A_Q + qs + nd], linkIdx < NL && d == d0 && (jt == 2u || jt == 4u));
   tapeF[off + 7u] = 0.0;
 }
 
@@ -291,9 +303,11 @@ fn tape_capture_rows(@builtin(global_invocation_id) gid: vec3u) {
 // ---------------------------------------------------------------------------
 
 export function backwardAdjointWGSL(C0 = {}) {
-  // Always compile backward's art_factor with DRIVE_ROWS: 0 so both implicit-drive and row-drive
-  // scenes factor the exact unsaturated drive diagonal (dt^2*kp + dt*kd) and respect effortLimit.
-  const C = { ...mergeTapeConstants(C0), DRIVE_ROWS: 0 };
+  // For implicit-drive scenes (DRIVE_ROWS == 0) keep DRIVE_ROWS: 0; for row-drive scenes
+  // (DRIVE_ROWS == 1) compile art_factor with DRIVE_ROWS: 2 so it honors the forward row's
+  // taped saturation flag (captured after solve in tapeF[off + 7u] and restored to art[A_DRV + d]).
+  const merged = mergeTapeConstants(C0);
+  const C = { ...merged, DRIVE_ROWS: merged.DRIVE_ROWS === 1 ? 2 : 0 };
 
   return (
     HEADER(C, ['statF', 'statU', 'art']) +
@@ -690,8 +704,8 @@ fn backward_pullback_dofs(@builtin(global_invocation_id) gid: vec3u) {
   let nDof = ai.w;
   if (nDof == 0u) { return; }
 
-  // Restore this substep's taped joint positions (for scalar/D6 joints), velocities, and targets
-  // before factoring so later control/state edits cannot affect the recorded rollout's gradients.
+  // Restore this substep's full taped joint coordinates (including JT_BALL / JT_FREE quaternions),
+  // velocities, targets, and (for row drives) post-solve saturation flags before factoring.
   for (var k = 0u; k < ai.y; k = k + 1u) {
     let l = ai.x + k;
     let jt = link_type(l);
@@ -701,12 +715,14 @@ fn backward_pullback_dofs(@builtin(global_invocation_id) gid: vec3u) {
     for (var r = 0u; r < n; r = r + 1u) {
       let d = d0 + r;
       let off = tape_dof_offset(step, d);
-      if (jt != JT_FREE && jt != JT_BALL) {
-        art[A_Q + qs + r] = tapeF[off + 0u];
-      }
+      art[A_Q + qs + r] = tapeF[off + 0u];
       art[A_QD + d] = tapeF[off + 1u];
       art[A_TGT + d] = tapeF[off + 2u];
       art[A_TGTV + d] = tapeF[off + 5u];
+      art[A_DRV + d] = tapeF[off + 7u];
+    }
+    if (jt == JT_BALL || jt == JT_FREE) {
+      art[A_Q + qs + n] = tapeF[tape_dof_offset(step, d0) + 6u];
     }
   }
 
@@ -740,10 +756,15 @@ fn backward_pullback_dofs(@builtin(global_invocation_id) gid: vec3u) {
       let kd = tapeF[off + 4u];
       let damp = dof_passive(d).x;
 
-      // Determine whether this DOF's drive saturated at effortLimit in art_factor(a).
+      // Determine whether this DOF's drive saturated at effortLimit during the forward substep.
       var effKp = kp;
       var effKd = kd;
-      if ((dr.y > 0.0 || dr.z > 0.0) && dr.w > 0.0) {
+      if (DRIVE_ROWS == 2u) {
+        if (tapeF[off + 7u] > 0.5) {
+          effKp = 0.0;
+          effKd = 0.0;
+        }
+      } else if ((dr.y > 0.0 || dr.z > 0.0) && dr.w > 0.0) {
         let m = max(sdot(ldS(l, r), ldU(l, r)) + dr.x + dt * damp, 1e-9);
         let q = art[A_Q + qs + r];
         let qd = art[A_QD + d];

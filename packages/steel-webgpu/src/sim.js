@@ -1,6 +1,6 @@
 // WebGPU port of SolverSteel's colored articulated contact path.
 import {
-  BUFFER_NAMES, shapesWGSL, broadWGSL, argsWGSL, narrowWGSL, csortWGSL, prepareWGSL, solveWGSL,
+  BUFFER_NAMES, shapesWGSL, broadWGSL, argsWGSL, narrowWGSL, narrowSdfWGSL, narrowSdfFlushWGSL, SDF_CHUNKS, csortWGSL, prepareWGSL, solveWGSL,
   CLOSURE_USES, closureBuildWGSL, closureSolveWGSL,
   pinchDetectWGSL, pinchSolveWGSL,
   rodTreeForwardWGSL, rodTreeFactorWGSL, rodTreeIntegrateWGSL, rodTreeSolveHooksWGSL, rodTreeBackwardABAWGSL,
@@ -844,11 +844,15 @@ export class Sim {
       shapes: [shapesWGSL, sweepVel ? ['statF', 'statU', 'poses', 'vel'] : ['statF', 'statU', 'poses']],
       broad: [broadWGSL, sweepVel ? ['statF', 'statU', 'poses', 'vel', 'counters', 'pairs'] : ['statF', 'statU', 'poses', 'counters', 'pairs']],
       args: [argsWGSL, ['counters', 'indirect']],
-      narrow: [narrowWGSL, ['statF', 'statU', 'poses', 'counters', 'pairs', 'contacts']],
+      narrow: [narrowWGSL, NSDF > 0 ? ['statF', 'statU', 'poses', 'counters', 'pairs', 'contacts', 'sched'] : ['statF', 'statU', 'poses', 'counters', 'pairs', 'contacts']],
       csort: [csortWGSL, ['counters', 'contacts', 'scratch', 'craw']],
       prepare: [prepareWGSL, ['statF', 'statU', 'poses', 'vel', 'counters', 'contacts', 'sched', 'rows', 'warm', 'art']],
       solve: [(C) => solveWGSL(C, hasCables ? { cablesWGSL: rodTreeSolveHooksWGSL(C) } : {}), ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'warm', 'art', 'stats']],
     };
+    if (NSDF > 0) {
+      kernels.narrowSdf = [narrowSdfWGSL, ['statF', 'statU', 'poses', 'counters', 'sched']];
+      kernels.narrowSdfFlush = [narrowSdfFlushWGSL, ['statF', 'statU', 'poses', 'counters', 'sched', 'craw']];
+    }
     if (directClosureOn) {
       kernels.closureBuild = [closureBuildWGSL, CLOSURE_USES];
       kernels.closureSolve = [closureSolveWGSL, CLOSURE_USES];
@@ -892,6 +896,24 @@ export class Sim {
           // One pipeline per sort stage; stage pipelines compile with the rest below.
           entry.stages = this.sortStages().map((st) => {
             const sd = { ...desc, compute: { module: shaderModule, entryPoint: st.entry, constants: st.constants } };
+            return { ...st, pipeline: this.opts.asyncCompile ? null : dev.createComputePipeline(sd), desc: sd };
+          });
+          entry.pipeline = true;
+        } else if (name === 'rodTreeForward') {
+          entry.stages = [
+            { entry: 'main_fk', groups: Math.max(1, Math.ceil(this.C.ROD_NA / 64)) },
+            { entry: 'main_prep', groups: Math.max(1, Math.ceil(this.C.ROD_NJ / 64)) },
+          ].map((st) => {
+            const sd = { ...desc, compute: { module: shaderModule, entryPoint: st.entry } };
+            return { ...st, pipeline: this.opts.asyncCompile ? null : dev.createComputePipeline(sd), desc: sd };
+          });
+          entry.pipeline = true;
+        } else if (name === 'rodTreeIntegrate') {
+          entry.stages = [
+            { entry: 'main_int', groups: Math.max(1, Math.ceil(this.C.ROD_NJ / 64)) },
+            { entry: 'main_fk_post', groups: Math.max(1, Math.ceil(this.C.ROD_NA / 64)) },
+          ].map((st) => {
+            const sd = { ...desc, compute: { module: shaderModule, entryPoint: st.entry } };
             return { ...st, pipeline: this.opts.asyncCompile ? null : dev.createComputePipeline(sd), desc: sd };
           });
           entry.pipeline = true;
@@ -1086,6 +1108,8 @@ export class Sim {
     if (name === 'shapes') pass.dispatchWorkgroups(Math.ceil(C.NS / 64));
     else if (name === 'broad') pass.dispatchWorkgroups(Math.ceil(C.NS / 16), Math.ceil(C.NS / 16));
     else if (name === 'narrow') pass.dispatchWorkgroupsIndirect(this.buffers.indirect, 0);
+    else if (name === 'narrowSdf') pass.dispatchWorkgroups(SDF_CHUNKS);
+    else if (name === 'narrowSdfFlush') pass.dispatchWorkgroups(1);
     else if (name === 'closureBuild' || name === 'closureSolve') pass.dispatchWorkgroups(C.NCLOS_BLOCKS);
     else if (name === 'rodTreeForward' || name === 'rodTreeIntegrate') pass.dispatchWorkgroups(Math.ceil(C.ROD_NA / 64));
     else if (name === 'rodTreeFactor') pass.dispatchWorkgroups(Math.ceil(C.ROD_NA / 10));
@@ -1144,6 +1168,10 @@ export class Sim {
       if (this.pipes.rodTreeFactor) this.dispatch(pass, 'rodTreeFactor', pg);
       for (const name of KERNELS) {
         this.dispatch(pass, name, pg);
+        if (name === 'narrow') {
+          if (this.pipes.narrowSdf) this.dispatch(pass, 'narrowSdf', pg);
+          if (this.pipes.narrowSdfFlush) this.dispatch(pass, 'narrowSdfFlush', pg);
+        }
         if (name === 'prepare') {
           if (captureThisStep && this.ND > 0) {
             const dp = this.diffPipes;
@@ -1167,7 +1195,7 @@ export class Sim {
         pass.setBindGroup(1, pg);
         pass.setBindGroup(2, tapeTc.tapeGroup2);
         pass.setPipeline(dp.capBodies.pipeline);
-        pass.dispatchWorkgroups(Math.ceil(Math.max(this.NB, 1) / 64));
+        pass.dispatchWorkgroups(Math.ceil(Math.max(this.NB, this.ND, 1) / 64));
         pass.setPipeline(dp.capRows.pipeline);
         pass.dispatchWorkgroups(Math.ceil(maxTapeContacts / 64));
         this.tapeSteps++;
