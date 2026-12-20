@@ -532,4 +532,37 @@ describe('WGSL closure shaders', () => {
     expect(sol).toContain('art_twists(tid);');
     expect(sol).toContain('storageBarrier();\n  workgroupBarrier();');
   });
+
+  test('fixed closure derives restRotation = parentQuat * conj(childQuat) for aligned non-identity welds', () => {
+    const s = Math.SQRT1_2;
+    const qZ90: [number, number, number, number] = [0, 0, s, s];
+    const arts = [{ linkStart: 0, linkCount: 1, dofStart: 0, dofCount: 1 }];
+    const plan = buildClosurePlan(
+      [
+        {
+          type: 'fixed',
+          parentLink: -1,
+          childLink: 0,
+          parentBody: -1,
+          childBody: 0,
+          art: 0,
+          rA: [0, 0, 0],
+          rB: [0, 0, 0],
+          parentQuat: qZ90,
+          childQuat: [0, 0, 0, 1],
+        },
+      ],
+      arts,
+    );
+    // Packed vec4 4 (indices 16..19) must store qZ90, not identity.
+    expect(plan.closureDescF[16]).toBeCloseTo(0, 6);
+    expect(plan.closureDescF[17]).toBeCloseTo(0, 6);
+    expect(plan.closureDescF[18]).toBeCloseTo(s, 6);
+    expect(plan.closureDescF[19]).toBeCloseTo(s, 6);
+
+    // Aligned child at qZ90 has zero angular error and does not veto sleep.
+    const res = evaluateClosureSleep(plan.closures, [{ p: [0, 0, 0], q: qZ90 }], { dt: 0.01 });
+    expect(res.veto).toBe(false);
+    expect(res.maxAngErr).toBeLessThan(1e-6);
+  });
 });

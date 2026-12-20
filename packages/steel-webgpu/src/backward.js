@@ -1335,7 +1335,7 @@ export function tapeBufferLayout(
   const adjMaxActive = Math.min(maxRows, 64);
 
   const TAPE_BODY_FLOATS = 14;
-  const TAPE_DOF_FLOATS = 6;
+  const TAPE_DOF_FLOATS = 8;
   const TAPE_ROW_FLOATS = 16;
 
   const TAPE_OFF_BODIES = 0;

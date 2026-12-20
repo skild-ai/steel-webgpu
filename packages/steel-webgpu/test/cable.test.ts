@@ -464,9 +464,10 @@ describe('WGSL shader generation', () => {
     expect(CABLE_COLORED_HELPERS).toContain('colored_cable_eval_3dof');
     expect(CABLE_COLORED_HELPERS).toContain('colored_cable_eval_6dof');
 
-    // Sleeping cables must check wake events (A_ROD_TOUCH, A_ROD_IMP, vel) before returning on A_ROD_SLP
+    // Sleeping cables must check wake events (A_ROD_TOUCH, A_ROD_IMP, isolated impact dv) before returning on A_ROD_SLP
     expect(fwd).toContain('var woke = art[A_ROD_TOUCH + a] > 0.5;');
     expect(bwd).toContain('var woke = art[A_ROD_TOUCH + a] > 0.5;');
+    expect(bwd).toContain('let dv_lin = v_post_lin - (v_pre_lin + gravity * dt);');
     expect(bwd).toContain('if (woke) {');
     expect(bwd).toContain('art[A_ROD_SLP + a * 2u + 1u] = 0.0;');
   });
@@ -521,6 +522,16 @@ describe('SceneBuilder cable compilation (world anchors, explicit frames, wake o
     expect(anchoredTree.parentBody[0]).toBe(-1);
     expect(shiftedTree.xp[7] - anchoredTree.xp[7]).toBeCloseTo(0.125, 6);
     expect(shiftedTree.xc[7] - anchoredTree.xc[7]).toBeCloseTo(0.125, 6);
+
+    // 3. Multiple world anchors on one connected component must throw an actionable error instead of silently dropping the 2nd anchor.
+    const bMulti = new SceneBuilder();
+    const m0 = bMulti.addBody({ xform: [0, 0, 1, 0, 0, 0, 1], mass: 0.05 });
+    const m1 = bMulti.addBody({ xform: [0.2, 0, 1, 0, 0, 0, 1], mass: 0.05 });
+    bMulti.addJointCable(-1, m0, { parentXform: [0, 0, 1, 0, 0, 0, 1], childXform: [0, 0, 0, 0, 0, 0, 1] });
+    bMulti.addJointCable(m0, m1, { parentXform: [0.1, 0, 0, 0, 0, 0, 1], childXform: [-0.1, 0, 0, 0, 0, 0, 1] });
+    bMulti.addJointCable(-1, m1, { parentXform: [0.2, 0, 1, 0, 0, 0, 1], childXform: [0, 0, 0, 0, 0, 0, 1] });
+    const SMulti = bMulti.finalize().json;
+    expect(() => compileRodTree(SMulti.cables!, SMulti.bodies, SMulti.joints)).toThrow(/world anchor/i);
   });
 
   test('settled sleeping cable wakes on external contact impulse without calling reset', () => {

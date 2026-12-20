@@ -159,7 +159,7 @@ fn tape_capture_bodies(@builtin(global_invocation_id) gid: vec3u) {
   tapeF[off + 13u] = body_inv_mass(i32(b));
 }
 
-// Capture articulated generalized coordinates, velocities, and PD targets.
+// Capture articulated generalized coordinates, velocities, PD targets, and gains (called right after prepare, before solve/integrate).
 @compute @workgroup_size(64)
 fn tape_capture_dofs(@builtin(global_invocation_id) gid: vec3u) {
   let d = gid.x;
@@ -174,10 +174,12 @@ fn tape_capture_dofs(@builtin(global_invocation_id) gid: vec3u) {
   let dof0 = statF[SF_DOF + d * 5u];
   tapeF[off + 0u] = art[A_Q + d];
   tapeF[off + 1u] = art[A_QD + d];
-  tapeF[off + 2u] = art[A_QD + d];
+  tapeF[off + 2u] = art[A_TGT + d];
   tapeF[off + 3u] = dof0.y;
   tapeF[off + 4u] = dof0.z;
-  tapeF[off + 5u] = art[A_TGT + d];
+  tapeF[off + 5u] = art[A_TGTV + d];
+  tapeF[off + 6u] = 0.0;
+  tapeF[off + 7u] = 0.0;
 }
 
 // Capture active contact rows (normal + 2 tangents) and classify sticking vs sliding.
@@ -185,10 +187,12 @@ fn tape_capture_dofs(@builtin(global_invocation_id) gid: vec3u) {
 fn tape_capture_rows(@builtin(global_invocation_id) gid: vec3u) {
   let c = gid.x;
   let activeContacts = atomicLoad(&sched[S_USTART + atomicLoad(&sched[S_META])]);
-  let nContacts = min(min(activeContacts, tapeCtrl.row_count), TAPE_MAX_CONTACTS);
+  let maxCap = min(tapeCtrl.row_count, TAPE_MAX_CONTACTS);
+  let nContacts = min(activeContacts, maxCap);
   if (c == 0u) {
     let ub = tape_step_ubase(tapeCtrl.step_index);
-    tapeU[ub + 0u] = min(nContacts * 3u, TAPE_MAX_ROWS);
+    // Record the unclamped row count so backward_solve_adjoint detects pre-clamp contact overflow.
+    tapeU[ub + 0u] = activeContacts * 3u;
     tapeU[ub + 1u] = 0u;
   }
   if (c >= nContacts) { return; }
@@ -493,14 +497,28 @@ fn backward_solve_adjoint(@builtin(local_invocation_id) lid: vec3u) {
   let tid = lid.x;
   let step = tapeCtrl.step_index;
   let ub = tape_step_ubase(step);
-  let nRows = min(tapeU[ub + 0u], TAPE_MAX_ROWS);
+  let rawRows = tapeU[ub + 0u];
+  let maxCapRows = min(tapeCtrl.row_count, TAPE_MAX_CONTACTS) * 3u;
+  let nRows = min(rawRows, maxCapRows);
 
-  // Compact active row indices on thread 0 and record overflow if active rows exceed ADJ_MAX_ACTIVE
+  // Compact active row indices on thread 0 and record:
+  //   ADJ_OFF_OVERFLOW + 0u: active rows > ADJ_MAX_ACTIVE
+  //   ADJ_OFF_OVERFLOW + 1u: unsupported active contact on articulated link (body_kind == 2u)
+  //   ADJ_OFF_OVERFLOW + 2u: pre-clamp contact tape overflow (rawRows > maxCapRows)
   if (tid == 0u) {
+    if (rawRows > maxCapRows) {
+      adjointF[ADJ_OFF_OVERFLOW + 2u] = max(adjointF[ADJ_OFF_OVERFLOW + 2u], f32(rawRows / 3u));
+    }
     var cnt = 0u;
     var totalAct = 0u;
     for (var r = 0u; r < nRows; r = r + 1u) {
       if (adjointF[adj_row_offset(r) + 10u] > 0.5) {
+        let ui = tape_row_uoffset(step, r);
+        let aBody = i32(tapeU[ui + 0u]) - 1;
+        let bBody = i32(tapeU[ui + 1u]) - 1;
+        if ((aBody >= 0 && body_kind(aBody) == 2u) || (bBody >= 0 && body_kind(bBody) == 2u)) {
+          adjointF[ADJ_OFF_OVERFLOW + 1u] = 1.0;
+        }
         totalAct = totalAct + 1u;
         if (cnt < ADJ_MAX_ACTIVE) {
           wgActiveRows[cnt] = r;
@@ -655,7 +673,7 @@ fn backward_solve_adjoint(@builtin(local_invocation_id) lid: vec3u) {
 }
 
 // Step 3: Pull back cotangents to initial velocities, joint forces (dtau), and PD targets
-// using the articulation's exact transposed effective-mass solve (H * w = dqd1, H symmetric).
+// using each recorded substep's exact effective mass and drive saturation branch.
 @compute @workgroup_size(64)
 fn backward_pullback_dofs(@builtin(global_invocation_id) gid: vec3u) {
   let a = gid.x;
@@ -666,7 +684,27 @@ fn backward_pullback_dofs(@builtin(global_invocation_id) gid: vec3u) {
   let nDof = ai.w;
   if (nDof == 0u) { return; }
 
-  // Factor the exact articulated effective mass H = M(q) + diag(arm + dt*(damp + kd) + dt^2*kp)
+  // Restore this substep's taped joint positions (for scalar/D6 joints), velocities, and targets
+  // before factoring so later control/state edits cannot affect the recorded rollout's gradients.
+  for (var k = 0u; k < ai.y; k = k + 1u) {
+    let l = ai.x + k;
+    let jt = link_type(l);
+    let n = link_ndof(l);
+    let d0 = link_dof(l);
+    let qs = link_qs(l);
+    for (var r = 0u; r < n; r = r + 1u) {
+      let d = d0 + r;
+      let off = tape_dof_offset(step, d);
+      if (jt != JT_FREE && jt != JT_BALL) {
+        art[A_Q + qs + r] = tapeF[off + 0u];
+      }
+      art[A_QD + d] = tapeF[off + 1u];
+      art[A_TGT + d] = tapeF[off + 2u];
+      art[A_TGTV + d] = tapeF[off + 5u];
+    }
+  }
+
+  // Factor the exact articulated effective mass H = M(q_step) + diag(arm + dt*(damp + effKd) + dt^2*effKp)
   art_fk(a);
   art_factor(a);
 
@@ -682,21 +720,50 @@ fn backward_pullback_dofs(@builtin(global_invocation_id) gid: vec3u) {
   // Exact symmetric effective-mass solve: w = H^-1 * dqd1
   art_solve_gen(a, &rhs, &w);
 
-  for (var i = 0u; i < nDof; i = i + 1u) {
-    let d = ai.z + i;
-    let off = tape_dof_offset(step, d);
-    let kp = tapeF[off + 3u];
-    let kd = tapeF[off + 4u];
-    let damp = dof_passive(d).x;
-    let dq1 = adjointF[ADJ_OFF_DQ + d];
-    let dqd1 = rhs[i];
-    let wi = w[i];
+  for (var k = 0u; k < ai.y; k = k + 1u) {
+    let l = ai.x + k;
+    let n = link_ndof(l);
+    let d0 = link_dof(l);
+    let qs = link_qs(l);
+    for (var r = 0u; r < n; r = r + 1u) {
+      let d = d0 + r;
+      let i = d - ai.z;
+      let off = tape_dof_offset(step, d);
+      let dr = dof_drive(d);
+      let kp = tapeF[off + 3u];
+      let kd = tapeF[off + 4u];
+      let damp = dof_passive(d).x;
 
-    adjointF[ADJ_OFF_DQ + d] = dq1 - dt * kp * wi;
-    adjointF[ADJ_OFF_DQD + d] = dqd1 - (dt * (damp + kd) + dt * dt * kp) * wi;
-    adjointF[ADJ_OFF_DTAU + d] += dt * wi;
-    adjointF[ADJ_OFF_DTGTQ + d] += dt * kp * wi;
-    adjointF[ADJ_OFF_DTGTQD + d] += dt * kd * wi;
+      // Determine whether this DOF's implicit drive saturated at effortLimit in art_factor(a).
+      var effKp = kp;
+      var effKd = kd;
+      if (DRIVE_ROWS == 1u) {
+        effKp = 0.0;
+        effKd = 0.0;
+      } else if ((dr.y > 0.0 || dr.z > 0.0) && dr.w > 0.0) {
+        let m = max(sdot(ldS(l, r), ldU(l, r)) + dr.x + dt * damp, 1e-9);
+        let q = art[A_Q + qs + r];
+        let qd = art[A_QD + d];
+        let err = art[A_TGT + d] - q;
+        let tv = art[A_TGTV + d];
+        let qdn = (m * qd + dt * (dr.y * err + dr.z * tv)) / (m + dt * dr.z + dt * dt * dr.y);
+        let ti = dr.y * (err - dt * qdn) + dr.z * (tv - qdn);
+        if (abs(ti) > dr.w) {
+          effKp = 0.0;
+          effKd = 0.0;
+        }
+      }
+
+      let dq1 = adjointF[ADJ_OFF_DQ + d];
+      let dqd1 = rhs[i];
+      let wi = w[i];
+
+      adjointF[ADJ_OFF_DQ + d] = dq1 - dt * effKp * wi;
+      adjointF[ADJ_OFF_DQD + d] = dqd1 - (dt * (damp + effKd) + dt * dt * effKp) * wi;
+      adjointF[ADJ_OFF_DTAU + d] += dt * wi;
+      adjointF[ADJ_OFF_DTGTQ + d] += dt * effKp * wi;
+      adjointF[ADJ_OFF_DTGTQD + d] += dt * effKd * wi;
+    }
   }
 }
 `

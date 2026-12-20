@@ -218,7 +218,11 @@ export function buildClosurePlan(loops = [], arts = [], opts = {}) {
       rB: loop.rB ?? loop.childAnchor ?? [0, 0, 0],
       axisA: normalize3(loop.axisA ?? loop.parentAxis ?? loop.hingeAxisA ?? [0, 0, 1]),
       axisB: normalize3(loop.axisB ?? loop.childAxis ?? loop.hingeAxisB ?? [0, 0, 1]),
-      restRotation: loop.restRotation ?? [0, 0, 0, 1],
+      restRotation: loop.restRotation ?? (
+        loop.parentQuat && loop.childQuat
+          ? qmul(loop.parentQuat, qconj(loop.childQuat))
+          : [0, 0, 0, 1]
+      ),
       restLength: loop.restLength ?? 0,
       followerDof: loop.followerDof ?? loop.f ?? 0,
       leaderDof: loop.leaderDof ?? loop.l ?? 0,

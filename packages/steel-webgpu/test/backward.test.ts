@@ -1005,17 +1005,29 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     // Active constraint overflow reporting (> ADJ_MAX_ACTIVE)
     expect(adjoint).toContain('ADJ_OFF_OVERFLOW');
     expect(adjoint).toContain('if (totalAct > ADJ_MAX_ACTIVE)');
-    // Exact articulated effective-mass solve in backward_pullback_dofs (no unit-mass shortcut)
+    // Exact articulated effective-mass solve from per-substep taped state + drive effort-limit saturation
+    expect(adjoint).toContain('art[A_TGT + d] = tapeF[off + 2u];');
     expect(adjoint).toContain('art_fk(a);');
     expect(adjoint).toContain('art_factor(a);');
     expect(adjoint).toContain('art_solve_gen(a, &rhs, &w);');
+    expect(adjoint).toContain('if (abs(ti) > dr.w)');
+    // Pre-clamp contact overflow and articulated-contact rejection
+    expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 2u]');
+    expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 1u] = 1.0;');
   });
 
-  it('rejects incomplete backward passes on tape step overflow and >64 active constraints', async () => {
+  it('rejects incomplete backward passes on tape step, contact, active-row, and articulated-contact overflows', async () => {
     const layout = tapeBufferLayout(4, 32, 4, 4);
-    const makeMockSim = (tapeOverflowed: boolean, overflowActiveRows: number) => {
+    const makeMockSim = (
+      tapeOverflowed: boolean,
+      overflowActiveRows: number,
+      artContactFlag = 0,
+      contactTapeOverflow = 0,
+    ) => {
       const outF = new Float32Array(layout.sizes.adjointFBytes / 4);
       outF[layout.constants.ADJ_OFF_OVERFLOW] = overflowActiveRows;
+      outF[layout.constants.ADJ_OFF_OVERFLOW + 1] = artContactFlag;
+      outF[layout.constants.ADJ_OFF_OVERFLOW + 2] = contactTapeOverflow;
       return {
         differentiable: true,
         tapeLayout: layout,
@@ -1067,6 +1079,14 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     // 66 active rows (> ADJ_MAX_ACTIVE=64) must reject instead of returning truncated gradients.
     const simActOv = makeMockSim(false, 66);
     await expect(Sim.prototype.backward.call(simActOv, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/active constraint overflow.*66/i);
+
+    // Pre-clamp contact tape overflow (e.g. 2 contacts > maxTapeContacts=1) must reject.
+    const simContactOv = makeMockSim(false, 0, 0, 2);
+    await expect(Sim.prototype.backward.call(simContactOv, { dBodyQd: [0, 0, 1, 0, 0, 0] })).rejects.toThrow(/contact tape overflow/i);
+
+    // Active contact on an articulated link (body_kind == 2) must reject instead of returning unconstrained gradients.
+    const simArtContact = makeMockSim(false, 0, 1, 0);
+    await expect(Sim.prototype.backward.call(simArtContact, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/articulated bodies/i);
   });
 
   it('prismatic body joint force gradient scales inversely with body mass (2 kg => dt / 2)', () => {

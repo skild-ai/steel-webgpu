@@ -248,6 +248,17 @@ export class Sim {
       const pl = world ? -1 : bodyLink[J.parent[j]], cl = bodyLink[J.child[j]];
       const xp = J.X_p[j], xc = J.X_c[j];
       const ax = J.axis[J.qd_start[j]] ?? [0, 0, 1];
+      const qP = [xp[3], xp[4], xp[5], xp[6]];
+      const qC = [xc[3], xc[4], xc[5], xc[6]];
+      // Fixed closure restRotation: aligned when qB * qC == qA * qP => qB == qA * (qP * conj(qC)).
+      const qCinv = [-qC[0], -qC[1], -qC[2], qC[3]];
+      const rq = [
+        qP[3] * qCinv[0] + qP[0] * qCinv[3] + qP[1] * qCinv[2] - qP[2] * qCinv[1],
+        qP[3] * qCinv[1] - qP[0] * qCinv[2] + qP[1] * qCinv[3] + qP[2] * qCinv[0],
+        qP[3] * qCinv[2] + qP[0] * qCinv[1] - qP[1] * qCinv[0] + qP[2] * qCinv[3],
+        qP[3] * qCinv[3] - qP[0] * qCinv[0] - qP[1] * qCinv[1] - qP[2] * qCinv[2],
+      ];
+      const rqn = Math.hypot(rq[0], rq[1], rq[2], rq[3]) || 1;
       return {
         type: t === JT.REVOLUTE ? 'revolute' : t === JT.FIXED ? 'fixed' : 'spherical',
         parentLink: pl, childLink: cl,
@@ -255,11 +266,12 @@ export class Sim {
         parentBody: J.parent[j], childBody: J.child[j],
         parentAnchor: [xp[0], xp[1], xp[2]], childAnchor: [xc[0], xc[1], xc[2]],
         rA: [xp[0], xp[1], xp[2]], rB: [xc[0], xc[1], xc[2]],
-        parentQuat: [xp[3], xp[4], xp[5], xp[6]], childQuat: [xc[3], xc[4], xc[5], xc[6]],
-        parentAxis: quatRotate([xp[3], xp[4], xp[5], xp[6]], ax),
-        childAxis: quatRotate([xc[3], xc[4], xc[5], xc[6]], ax),
-        axisA: quatRotate([xp[3], xp[4], xp[5], xp[6]], ax),
-        axisB: quatRotate([xc[3], xc[4], xc[5], xc[6]], ax),
+        parentQuat: qP, childQuat: qC,
+        restRotation: [rq[0] / rqn, rq[1] / rqn, rq[2] / rqn, rq[3] / rqn],
+        parentAxis: quatRotate(qP, ax),
+        childAxis: quatRotate(qC, ax),
+        axisA: quatRotate(qP, ax),
+        axisB: quatRotate(qC, ax),
       };
     });
     const closPlan = directClosureRequested && loopDescs.length > 0
@@ -1045,19 +1057,10 @@ export class Sim {
       ? { timestampWrites: { querySet: this.querySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } } : {});
     for (let s = 0; s < this.opts.substeps; s++) {
       const pg = this.nextSubstep(s);
-      if (this.pipes.rodTreeForward) this.dispatch(pass, 'rodTreeForward', pg);
-      for (const name of KERNELS) {
-        this.dispatch(pass, name, pg);
-        if (name === 'prepare') {
-          if (this.pipes.closureBuild) this.dispatch(pass, 'closureBuild', pg);
-          if (this.pipes.closureSolve) this.dispatch(pass, 'closureSolve', pg);
-          if (this.pipes.pinchDetect) this.dispatch(pass, 'pinchDetect', pg);
-          if (this.pipes.pinchSolve) this.dispatch(pass, 'pinchSolve', pg);
-        }
-      }
-      if (this.pipes.rodTreeBackward) this.dispatch(pass, 'rodTreeBackward', pg);
+      const captureThisStep = this.differentiable && this.diffPipes && this.tapeSteps < this.tapeLayout.constants.TAPE_MAX_STEPS;
+      let tapeTc = null;
       if (this.differentiable && this.diffPipes) {
-        if (this.tapeSteps < this.tapeLayout.constants.TAPE_MAX_STEPS) {
+        if (captureThisStep) {
           const dt = 1 / this.scene.json.fps / this.opts.substeps;
           const maxTapeContacts = this.tapeLayout.constants.TAPE_MAX_CONTACTS;
           const ctrlAb = new ArrayBuffer(32);
@@ -1070,24 +1073,42 @@ export class Sim {
           cf[5] = this.solver.contact_compliance ? 0 : this.opts.regularization;
           cu[6] = 0;
           cu[7] = 0;
-          const tc = this.tapeCtrlRing[(this.frameSlot * this.opts.substeps + s) % this.tapeCtrlRing.length];
-          this.device.queue.writeBuffer(tc.buf, 0, ctrlAb);
-          const dp = this.diffPipes;
-          pass.setBindGroup(0, dp.group0);
-          pass.setBindGroup(1, pg);
-          pass.setBindGroup(2, tc.tapeGroup2);
-          pass.setPipeline(dp.capBodies.pipeline);
-          pass.dispatchWorkgroups(Math.ceil(Math.max(this.NB, 1) / 64));
-          if (this.ND > 0) {
-            pass.setPipeline(dp.capDofs.pipeline);
-            pass.dispatchWorkgroups(Math.ceil(this.ND / 64));
-          }
-          pass.setPipeline(dp.capRows.pipeline);
-          pass.dispatchWorkgroups(Math.ceil(maxTapeContacts / 64));
-          this.tapeSteps++;
+          tapeTc = this.tapeCtrlRing[(this.frameSlot * this.opts.substeps + s) % this.tapeCtrlRing.length];
+          this.device.queue.writeBuffer(tapeTc.buf, 0, ctrlAb);
         } else {
           this.tapeOverflowed = true;
         }
+      }
+      if (this.pipes.rodTreeForward) this.dispatch(pass, 'rodTreeForward', pg);
+      for (const name of KERNELS) {
+        this.dispatch(pass, name, pg);
+        if (name === 'prepare') {
+          if (captureThisStep && this.ND > 0) {
+            const dp = this.diffPipes;
+            pass.setBindGroup(0, dp.group0);
+            pass.setBindGroup(1, pg);
+            pass.setBindGroup(2, tapeTc.tapeGroup2);
+            pass.setPipeline(dp.capDofs.pipeline);
+            pass.dispatchWorkgroups(Math.ceil(this.ND / 64));
+          }
+          if (this.pipes.closureBuild) this.dispatch(pass, 'closureBuild', pg);
+          if (this.pipes.closureSolve) this.dispatch(pass, 'closureSolve', pg);
+          if (this.pipes.pinchDetect) this.dispatch(pass, 'pinchDetect', pg);
+          if (this.pipes.pinchSolve) this.dispatch(pass, 'pinchSolve', pg);
+        }
+      }
+      if (this.pipes.rodTreeBackward) this.dispatch(pass, 'rodTreeBackward', pg);
+      if (captureThisStep) {
+        const maxTapeContacts = this.tapeLayout.constants.TAPE_MAX_CONTACTS;
+        const dp = this.diffPipes;
+        pass.setBindGroup(0, dp.group0);
+        pass.setBindGroup(1, pg);
+        pass.setBindGroup(2, tapeTc.tapeGroup2);
+        pass.setPipeline(dp.capBodies.pipeline);
+        pass.dispatchWorkgroups(Math.ceil(Math.max(this.NB, 1) / 64));
+        pass.setPipeline(dp.capRows.pipeline);
+        pass.dispatchWorkgroups(Math.ceil(maxTapeContacts / 64));
+        this.tapeSteps++;
       }
     }
     pass.end();
@@ -1249,6 +1270,16 @@ export class Sim {
     const reg = opts.regularization ?? (this.solver.contact_compliance ? 0 : this.opts.regularization);
     const dp = this.diffPipes;
     const pg = this.params[0].group;
+    // Snapshot live art buffer on GPU so restoring per-substep taped q/qd/targets during backward never mutates live state.
+    const artSize = this.buffers.art?.size ?? 0;
+    const artBackup = artSize > 0 && typeof this.device.createBuffer === 'function'
+      ? this.device.createBuffer({ size: artSize, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST })
+      : null;
+    if (artBackup) {
+      const saveEnc = this.device.createCommandEncoder();
+      saveEnc.copyBufferToBuffer(this.buffers.art, 0, artBackup, 0, artSize);
+      this.device.queue.submit([saveEnc.finish()]);
+    }
     for (let s = steps - 1; s >= 0; s--) {
       const ctrlAb = new ArrayBuffer(32);
       const cu = new Uint32Array(ctrlAb), cf = new Float32Array(ctrlAb);
@@ -1272,8 +1303,22 @@ export class Sim {
       pass.end();
       this.device.queue.submit([enc.finish()]);
     }
+    if (artBackup) {
+      const restEnc = this.device.createCommandEncoder();
+      restEnc.copyBufferToBuffer(artBackup, 0, this.buffers.art, 0, artSize);
+      this.device.queue.submit([restEnc.finish()]);
+    }
     await this.device.queue.onSubmittedWorkDone();
+    if (artBackup) artBackup.destroy();
     const outF = new Float32Array(await this.read('adjointF', this.tapeLayout.sizes.adjointFBytes));
+    const contactOverflow = outF[tl.ADJ_OFF_OVERFLOW + 2];
+    if (contactOverflow > 0) {
+      throw new Error(`Sim.backward(): contact tape overflow (${contactOverflow} contacts > maxTapeContacts=${tl.TAPE_MAX_CONTACTS}); incomplete backward pass rejected`);
+    }
+    const artContactFlag = outF[tl.ADJ_OFF_OVERFLOW + 1];
+    if (artContactFlag > 0) {
+      throw new Error('Sim.backward(): active contact rows on articulated bodies are not yet supported in GPU backward; refusing to return unconstrained gradients');
+    }
     const overflowCount = outF[tl.ADJ_OFF_OVERFLOW];
     if (overflowCount > 0) {
       throw new Error(`Sim.backward(): active constraint overflow (${overflowCount} active rows > ADJ_MAX_ACTIVE=${tl.ADJ_MAX_ACTIVE}); incomplete backward pass rejected`);

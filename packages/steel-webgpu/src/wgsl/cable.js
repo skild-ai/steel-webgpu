@@ -340,7 +340,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let j_start = rod_art_jstart(a);
   let j_end = rod_art_jend(a);
 
-  // Skip sleeping cable articulations unless woken by an external impulse or contact velocity
+  // Skip sleeping cable articulations unless woken by an external impulse (A_ROD_TOUCH / A_ROD_IMP)
   if (ROD_SLEEP_ON == 1u && art[A_ROD_SLP + a * 2u + 1u] > 0.5) {
     var woke = art[A_ROD_TOUCH + a] > 0.5;
     if (!woke) {
@@ -353,16 +353,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
           imp_sq += v * v;
         }
         if (imp_sq > 1.0e-12) { woke = true; break; }
-        let m_raw = rod_b_mass(child);
-        if (m_raw > 0.0 && m_raw < 1.0e5) {
-          let csb = rod_b_scene(child);
-          let vl = vel[csb * 2u].xyz;
-          let va = vel[csb * 2u + 1u].xyz;
-          if (length(vl) > F_ROD_SLEEP_LIN || length(va) > F_ROD_SLEEP_ANG) {
-            woke = true;
-            break;
-          }
-        }
       }
     }
     if (!woke) { return; }
@@ -765,16 +755,53 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let j_start = rod_art_jstart(a);
   let j_end = rod_art_jend(a);
   let dt = P.dt;
+  let gravity = P.gravity.xyz;
 
   // Check for wake events BEFORE skipping a sleeping cable articulation.
-  // If woken during solve (while rodTreeForward was skipped), harvest the impact
-  // velocity delta into A_ROD_IMP and clear A_ROD_SLP so the next substep runs
-  // Pass 1..5 cleanly with fresh A_ROD_ACC.
+  // Always restore the constrained FK pose and zero gravity-integrated velocity while asleep,
+  // and subtract gravity * dt before testing/harvesting an actual impact impulse.
   if (ROD_SLEEP_ON == 1u && art[A_ROD_SLP + a * 2u + 1u] > 0.5) {
     var woke = art[A_ROD_TOUCH + a] > 0.5;
     var wake_max_j = j_start;
     for (var j = j_start; j < j_end; j = j + 1u) {
+      let parent = rod_j_pbody(j);
       let child = rod_j_cbody(j);
+      let csb = rod_b_scene(child);
+      let t = rod_j_type(j);
+      let dc = rod_j_dcount(j);
+      let cs = rod_j_cstart(j);
+
+      // Restore constrained FK pose so gravity in solve/integrate cannot drift a sleeping cable.
+      var xwpj = rod_j_xp(j);
+      if (parent >= 0) {
+        let pb = u32(parent);
+        let psb = rod_b_scene(pb);
+        let p_com = poses[P_BODY + psb * 2u].xyz;
+        let p_q = poses[P_BODY + psb * 2u + 1u];
+        let p_pos = p_com - qrot(p_q, rod_b_com(pb));
+        xwpj = rod_xmul(RodXForm(p_pos, p_q), xwpj);
+      }
+      var mp = vec3f(0.0);
+      var mq = vec4f(0.0, 0.0, 0.0, 1.0);
+      if (t == JT_FREE || (t == JT_CABLE && dc == 6u)) {
+        mp = vec3f(art[A_ROD_Q + cs], art[A_ROD_Q + cs + 1u], art[A_ROD_Q + cs + 2u]);
+        mq = normalize(vec4f(art[A_ROD_Q + cs + 3u], art[A_ROD_Q + cs + 4u], art[A_ROD_Q + cs + 5u], art[A_ROD_Q + cs + 6u]));
+      } else if (t == JT_BALL || (t == JT_CABLE && dc == 3u)) {
+        mq = normalize(vec4f(art[A_ROD_Q + cs], art[A_ROD_Q + cs + 1u], art[A_ROD_Q + cs + 2u], art[A_ROD_Q + cs + 3u]));
+      } else if (t == JT_REVOLUTE) {
+        mq = qaxis(rod_j_axis(j), art[A_ROD_Q + cs]);
+      } else if (t == JT_PRISMATIC) {
+        mp = rod_j_axis(j) * art[A_ROD_Q + cs];
+      }
+      let xw_cj = rod_xmul(xwpj, RodXForm(mp, mq));
+      let xc = rod_j_xc(j);
+      let xc_inv_q = qconj(xc.q);
+      let xc_inv_p = qrot(xc_inv_q, -xc.p);
+      let x_child = rod_xmul(xw_cj, RodXForm(xc_inv_p, xc_inv_q));
+      let com_world = x_child.p + qrot(x_child.q, rod_b_com(child));
+      poses[P_BODY + csb * 2u] = vec4f(com_world, 0.0);
+      poses[P_BODY + csb * 2u + 1u] = x_child.q;
+
       let imp_c = A_ROD_IMP + child * 6u;
       var imp_sq = 0.0;
       for (var k = 0u; k < 6u; k = k + 1u) {
@@ -787,30 +814,35 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       }
       let m_raw = rod_b_mass(child);
       if (m_raw > 0.0 && m_raw < 1.0e5) {
-        let csb = rod_b_scene(child);
         let tw_c = A_ROD_TWIST + child * 6u;
         let v_pre_lin = vec3f(art[tw_c], art[tw_c + 1u], art[tw_c + 2u]);
         let v_pre_ang = vec3f(art[tw_c + 3u], art[tw_c + 4u], art[tw_c + 5u]);
         let v_post_lin = vel[csb * 2u].xyz;
         let v_post_ang = vel[csb * 2u + 1u].xyz;
-        if (length(v_post_lin) > F_ROD_SLEEP_LIN || length(v_post_ang) > F_ROD_SLEEP_ANG) {
-          let dv_lin = v_post_lin - v_pre_lin;
+        // Only treat non-zero post-solve velocities as potential impacts (rigid-asleep bodies stay 0),
+        // and subtract gravity * dt so free-body gravity integration alone never wakes a sleeping cable.
+        if (dot(v_post_lin, v_post_lin) > 1.0e-12 || dot(v_post_ang, v_post_ang) > 1.0e-12) {
+          let dv_lin = v_post_lin - (v_pre_lin + gravity * dt);
           let dv_ang = v_post_ang - v_pre_ang;
-          let prin_raw = rod_b_inertia(child);
-          let q_c = poses[P_BODY + csb * 2u + 1u];
-          let R_c = qmat(q_c);
-          let Iw_c = mat3x3f(R_c[0] * prin_raw.x, R_c[1] * prin_raw.y, R_c[2] * prin_raw.z) * transpose(R_c);
-          let imp_lin = dv_lin * m_raw;
-          let imp_ang = Iw_c * dv_ang;
-          art[imp_c + 0u] += imp_lin.x;
-          art[imp_c + 1u] += imp_lin.y;
-          art[imp_c + 2u] += imp_lin.z;
-          art[imp_c + 3u] += imp_ang.x;
-          art[imp_c + 4u] += imp_ang.y;
-          art[imp_c + 5u] += imp_ang.z;
-          woke = true;
-          wake_max_j = j;
+          if (length(dv_lin) > F_ROD_SLEEP_LIN || length(dv_ang) > F_ROD_SLEEP_ANG) {
+            let prin_raw = rod_b_inertia(child);
+            let R_c = qmat(x_child.q);
+            let Iw_c = mat3x3f(R_c[0] * prin_raw.x, R_c[1] * prin_raw.y, R_c[2] * prin_raw.z) * transpose(R_c);
+            let imp_lin = dv_lin * m_raw;
+            let imp_ang = Iw_c * dv_ang;
+            art[imp_c + 0u] += imp_lin.x;
+            art[imp_c + 1u] += imp_lin.y;
+            art[imp_c + 2u] += imp_lin.z;
+            art[imp_c + 3u] += imp_ang.x;
+            art[imp_c + 4u] += imp_ang.y;
+            art[imp_c + 5u] += imp_ang.z;
+            woke = true;
+            wake_max_j = j;
+          }
         }
+        // Reset velocity so gravity never accumulates across sleeping substeps.
+        vel[csb * 2u] = vec4f(v_pre_lin, 0.0);
+        vel[csb * 2u + 1u] = vec4f(v_pre_ang, 0.0);
       }
     }
     if (woke) {
@@ -822,7 +854,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
 
-  let gravity = P.gravity.xyz;
   let lin_scale = 1.0 + dt * max(F_ROD_LDAMP, 0.0);
   let ang_scale = 1.0 + dt * max(F_ROD_ADAMP, 0.0);
 

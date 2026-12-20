@@ -745,6 +745,15 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
           if (!visitedBody[v]) { visitedBody[v] = 1; qComp.push(v); }
         }
       }
+      // Count world anchors in this connected component; RodTree supports at most 1 world anchor per tree.
+      let compWorldAnchorCount = 0;
+      for (const rb of comp) compWorldAnchorCount += (worldAnchors.get(rb)?.length ?? 0);
+      if (compWorldAnchorCount > 1) {
+        throw new Error(
+          `compileRodTree: cable component has ${compWorldAnchorCount} world anchors; ` +
+          `at most one world anchor per connected cable component is supported (multiple world anchors form a closed loop)`,
+        );
+      }
       // Prefer a world-anchored body, then a pinned body, else an original root (not in origChildSet).
       let rootRb = comp.find((rb) => worldAnchors.has(rb));
       if (rootRb === undefined) rootRb = comp.find((rb) => rbPinned[rb]);
