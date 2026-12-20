@@ -692,11 +692,27 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
       return rb;
     };
 
-    // Build undirected adjacency of cable edges.
+    const parseXf = (arr) => {
+      if (!arr || arr.length < 7) return null;
+      return { p: [arr[0], arr[1], arr[2]], q: quatNorm([arr[3], arr[4], arr[5], arr[6]]) };
+    };
+
+    // Build undirected adjacency of cable edges and record world-anchored cable joints (parent < 0).
     const adj = new Map();
+    const worldAnchors = new Map();
     const origChildSet = new Set();
     for (const cj of cables) {
-      if (cj.parent < 0 || cj.child < 0) continue;
+      if (cj.child < 0) continue;
+      if (cj.parent < 0) {
+        const cRb = ensureBody(cj.child);
+        const frames = sceneJointFrames.get(`-1:${cj.child}`);
+        const xfC = getBodyXf(cj.child);
+        const xp = parseXf(cj.X_p) ?? frames?.xp ?? xfC;
+        const xc = parseXf(cj.X_c) ?? frames?.xc ?? { p: [0, 0, 0], q: [0, 0, 0, 1] };
+        if (!worldAnchors.has(cRb)) worldAnchors.set(cRb, []);
+        worldAnchors.get(cRb).push({ xp, xc, cj });
+        continue;
+      }
       const pRb = ensureBody(cj.parent);
       const cRb = ensureBody(cj.child);
       origChildSet.add(cRb);
@@ -704,8 +720,8 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
       const xfP = getBodyXf(cj.parent);
       const xfC = getBodyXf(cj.child);
       const midWorld = v3Scale(v3Add(xfP.p, xfC.p), 0.5);
-      const xp = frames?.xp ?? { p: xformInvPoint(xfP, midWorld), q: [0, 0, 0, 1] };
-      const xc = frames?.xc ?? { p: xformInvPoint(xfC, midWorld), q: [0, 0, 0, 1] };
+      const xp = parseXf(cj.X_p) ?? frames?.xp ?? { p: xformInvPoint(xfP, midWorld), q: [0, 0, 0, 1] };
+      const xc = parseXf(cj.X_c) ?? frames?.xc ?? { p: xformInvPoint(xfC, midWorld), q: [0, 0, 0, 1] };
       const edge = { pRb, cRb, xp, xc, cj };
       if (!adj.has(pRb)) adj.set(pRb, []);
       if (!adj.has(cRb)) adj.set(cRb, []);
@@ -713,7 +729,7 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
       adj.get(cRb).push(edge);
     }
 
-    // Orient each connected component from a pinned body (if any) or original root.
+    // Orient each connected component from a world-anchored or pinned body (if any), else an original root.
     const visitedBody = new Uint8Array(rawBodies.length);
     for (let startRb = 0; startRb < rawBodies.length; startRb++) {
       if (visitedBody[startRb]) continue;
@@ -729,12 +745,49 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
           if (!visitedBody[v]) { visitedBody[v] = 1; qComp.push(v); }
         }
       }
-      // Prefer a pinned body as component root; else an original root (not in origChildSet).
-      let rootRb = comp.find((rb) => rbPinned[rb]);
+      // Prefer a world-anchored body, then a pinned body, else an original root (not in origChildSet).
+      let rootRb = comp.find((rb) => worldAnchors.has(rb));
+      if (rootRb === undefined) rootRb = comp.find((rb) => rbPinned[rb]);
       if (rootRb === undefined) rootRb = comp.find((rb) => !origChildSet.has(rb)) ?? comp[0];
 
       const rootXf = getBodyXf(rawBodies[rootRb].sceneBody);
-      if (rbPinned[rootRb]) {
+      if (worldAnchors.has(rootRb)) {
+        const wa = worldAnchors.get(rootRb)[0];
+        const cj = wa.cj;
+        const extensible = Boolean(cj.extensible);
+        const dofCount = extensible ? 6 : 3;
+        const coordCount = extensible ? 7 : 4;
+        const ks = cj.stretch_stiffness ?? 1e4;
+        const kdS = cj.stretch_damping ?? 0;
+        const kb = cj.bend_stiffness ?? 1;
+        const kdB = cj.bend_damping ?? 0.05;
+        const kt = cj.twist_stiffness ?? kb;
+        const kdT = cj.twist_damping ?? kdB;
+        const xwcj = xformMul(rootXf, wa.xc);
+        const xRel = xformMul(xformInv(wa.xp), xwcj);
+        rawJoints.push({
+          type: JOINT_CABLE,
+          extensible,
+          parentBody: -1,
+          childBody: rootRb,
+          dofCount,
+          coordCount,
+          xp: wa.xp,
+          xc: wa.xc,
+          axis: [0, 0, 1],
+          keLin: extensible ? [ks, ks, ks] : [0, 0, 0],
+          kdLin: extensible ? [kdS, kdS, kdS] : [0, 0, 0],
+          keAng: [kb, kb, kt],
+          kdAng: [kdB, kdB, kdT],
+          restRotation: xRel.q,
+          dahlEpsMax: 0,
+          dahlTau: 0,
+          armature: new Array(dofCount).fill(0),
+          segmentLength: cj.rest_length ?? 0.05,
+          initQ: extensible ? [...xRel.p, ...xRel.q] : [...xRel.q],
+          initQd: null,
+        });
+      } else if (rbPinned[rootRb]) {
         rawJoints.push({
           type: JT_FIXED,
           extensible: false,
@@ -1700,11 +1753,29 @@ export function stepRodTreeCPU(tree, state, dt, opts = {}) {
   let steppedArticulations = 0;
 
   for (let a = 0; a < articulationCount; a++) {
-    if (enableSleep && state.asleep[a]) continue;
-    steppedArticulations++;
-
     const jStart = artJointStart[a];
     const jEnd = artJointEnd[a];
+    if (enableSleep && state.asleep[a]) {
+      let woke = false;
+      const contactImpulses = opts.contactImpulses ?? null;
+      for (let j = jStart; j < jEnd; j++) {
+        const b = childBody[j];
+        if (externalWrenches) {
+          for (let k = 0; k < 6; k++) {
+            if (Math.abs(externalWrenches[b * 6 + k]) > 1e-10) { woke = true; break; }
+          }
+          if (woke) break;
+        }
+        if (contactImpulses) {
+          const imp = contactImpulses.get(b);
+          if (imp && imp.some((v) => Math.abs(v) > 1e-10)) { woke = true; break; }
+        }
+      }
+      if (!woke) continue;
+      state.asleep[a] = 0;
+      state.sleepSteps[a] = 0;
+    }
+    steppedArticulations++;
 
     // -----------------------------------------------------------------------
     // Pass 1: Root-to-leaf twists, bias wrenches, and cable material forces

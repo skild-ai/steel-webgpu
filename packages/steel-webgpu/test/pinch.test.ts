@@ -529,5 +529,8 @@ describe('WGSL generation (pinchDetectWGSL & pinchSolveWGSL)', () => {
     expect(solveCode).toContain('fn pinch_solve(');
     expect(solveCode).toContain('33u');
     expect(solveCode).toContain('sDy');
+    // Articulated pinch impulse must update A_QDH (consumed by solve) as well as A_QD.
+    expect(solveCode).toContain('art[A_QDH + link_dof(l) + r] += dq[r];');
+    expect(solveCode).toContain('art[A_QD + link_dof(l) + r] += dq[r];');
   });
 });

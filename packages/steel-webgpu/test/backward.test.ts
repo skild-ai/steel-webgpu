@@ -17,6 +17,7 @@ import {
 import { solveClosureBlockCPU } from '../src/closure.js';
 import { solvePinchBlockAPGCPU } from '../src/pinch.js';
 import { backwardAdjointWGSL, tapeCaptureWGSL } from '../src/wgsl/backward.js';
+import { Sim } from '../src/sim.js';
 
 function quatMul(a: number[], b: number[]): number[] {
   return [
@@ -999,5 +1000,87 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     expect(adjoint).toContain('fn backward_pullback_dofs(');
     expect(adjoint).toContain('@group(2) @binding(2) var<storage, read_write> adjointF');
     expect(adjoint).toContain('F_TAPE_FALLBACK_REG');
+    // Cross-lane storageBarrier() handoffs on adjointF
+    expect(adjoint.match(/storageBarrier\(\);\s*\n\s*workgroupBarrier\(\);/g)?.length ?? 0).toBeGreaterThanOrEqual(4);
+    // Active constraint overflow reporting (> ADJ_MAX_ACTIVE)
+    expect(adjoint).toContain('ADJ_OFF_OVERFLOW');
+    expect(adjoint).toContain('if (totalAct > ADJ_MAX_ACTIVE)');
+    // Exact articulated effective-mass solve in backward_pullback_dofs (no unit-mass shortcut)
+    expect(adjoint).toContain('art_fk(a);');
+    expect(adjoint).toContain('art_factor(a);');
+    expect(adjoint).toContain('art_solve_gen(a, &rhs, &w);');
+  });
+
+  it('rejects incomplete backward passes on tape step overflow and >64 active constraints', async () => {
+    const layout = tapeBufferLayout(4, 32, 4, 4);
+    const makeMockSim = (tapeOverflowed: boolean, overflowActiveRows: number) => {
+      const outF = new Float32Array(layout.sizes.adjointFBytes / 4);
+      outF[layout.constants.ADJ_OFF_OVERFLOW] = overflowActiveRows;
+      return {
+        differentiable: true,
+        tapeLayout: layout,
+        tapeSteps: 4,
+        tapeOverflowed,
+        NB: 4,
+        NA: 1,
+        ND: 4,
+        scene: { json: { fps: 60 } },
+        opts: { substeps: 1, regularization: 1e-4 },
+        solver: { contact_compliance: false },
+        params: [{ group: {} }],
+        buffers: { adjointF: {} },
+        tapeCtrlRing: [{ buf: {}, adjGroup2: {} }],
+        diffPipes: {
+          adjGroup0: {},
+          classify: { pipeline: {} },
+          solveAdj: { pipeline: {} },
+          pullDofs: { pipeline: {} },
+        },
+        device: {
+          queue: {
+            writeBuffer() {},
+            submit() {},
+            async onSubmittedWorkDone() {},
+          },
+          createCommandEncoder() {
+            return {
+              beginComputePass() {
+                return {
+                  setBindGroup() {},
+                  setPipeline() {},
+                  dispatchWorkgroups() {},
+                  end() {},
+                };
+              },
+              finish() { return {}; },
+            };
+          },
+        },
+        async read() { return outF.buffer; },
+      };
+    };
+
+    // Rollout one substep beyond tape capacity must reject.
+    const simTapeOv = makeMockSim(true, 0);
+    await expect(Sim.prototype.backward.call(simTapeOv, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/tape capacity exceeded/i);
+
+    // 66 active rows (> ADJ_MAX_ACTIVE=64) must reject instead of returning truncated gradients.
+    const simActOv = makeMockSim(false, 66);
+    await expect(Sim.prototype.backward.call(simActOv, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/active constraint overflow.*66/i);
+  });
+
+  it('prismatic body joint force gradient scales inversely with body mass (2 kg => dt / 2)', () => {
+    const dt = 0.01;
+    const tape = createStepTape({
+      dt,
+      nDofs: 1,
+      massDiag: [2.0],
+      qd0: [0],
+      qdFree: [0],
+      qd1: [0],
+    });
+    const res = backwardStepCPU(tape, { dqd1: new Float64Array([1.0]) });
+    expect(res.dtau[0]).toBeCloseTo(dt / 2.0, 10);
+    expect(res.dqd0[0]).toBeCloseTo(1.0, 10);
   });
 });

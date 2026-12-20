@@ -337,13 +337,39 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let a = gid.x;
   if (a >= ROD_NA) { return; }
 
-  // Skip sleeping cable articulations when sleep is enabled
-  if (ROD_SLEEP_ON == 1u && art[A_ROD_SLP + a * 2u + 1u] > 0.5) {
-    return;
-  }
-
   let j_start = rod_art_jstart(a);
   let j_end = rod_art_jend(a);
+
+  // Skip sleeping cable articulations unless woken by an external impulse or contact velocity
+  if (ROD_SLEEP_ON == 1u && art[A_ROD_SLP + a * 2u + 1u] > 0.5) {
+    var woke = art[A_ROD_TOUCH + a] > 0.5;
+    if (!woke) {
+      for (var j = j_start; j < j_end; j = j + 1u) {
+        let child = rod_j_cbody(j);
+        let imp_c = A_ROD_IMP + child * 6u;
+        var imp_sq = 0.0;
+        for (var k = 0u; k < 6u; k = k + 1u) {
+          let v = art[imp_c + k];
+          imp_sq += v * v;
+        }
+        if (imp_sq > 1.0e-12) { woke = true; break; }
+        let m_raw = rod_b_mass(child);
+        if (m_raw > 0.0 && m_raw < 1.0e5) {
+          let csb = rod_b_scene(child);
+          let vl = vel[csb * 2u].xyz;
+          let va = vel[csb * 2u + 1u].xyz;
+          if (length(vl) > F_ROD_SLEEP_LIN || length(va) > F_ROD_SLEEP_ANG) {
+            woke = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!woke) { return; }
+    art[A_ROD_SLP + a * 2u] = 0.0;
+    art[A_ROD_SLP + a * 2u + 1u] = 0.0;
+  }
+
   let dt = P.dt;
   let gravity = P.gravity.xyz;
 
@@ -736,14 +762,66 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let a = gid.x;
   if (a >= ROD_NA) { return; }
 
-  // Skip sleeping cable articulations when sleep is enabled
-  if (ROD_SLEEP_ON == 1u && art[A_ROD_SLP + a * 2u + 1u] > 0.5) {
-    return;
-  }
-
   let j_start = rod_art_jstart(a);
   let j_end = rod_art_jend(a);
   let dt = P.dt;
+
+  // Check for wake events BEFORE skipping a sleeping cable articulation.
+  // If woken during solve (while rodTreeForward was skipped), harvest the impact
+  // velocity delta into A_ROD_IMP and clear A_ROD_SLP so the next substep runs
+  // Pass 1..5 cleanly with fresh A_ROD_ACC.
+  if (ROD_SLEEP_ON == 1u && art[A_ROD_SLP + a * 2u + 1u] > 0.5) {
+    var woke = art[A_ROD_TOUCH + a] > 0.5;
+    var wake_max_j = j_start;
+    for (var j = j_start; j < j_end; j = j + 1u) {
+      let child = rod_j_cbody(j);
+      let imp_c = A_ROD_IMP + child * 6u;
+      var imp_sq = 0.0;
+      for (var k = 0u; k < 6u; k = k + 1u) {
+        let v = art[imp_c + k];
+        imp_sq += v * v;
+      }
+      if (imp_sq > 1.0e-12) {
+        woke = true;
+        wake_max_j = j;
+      }
+      let m_raw = rod_b_mass(child);
+      if (m_raw > 0.0 && m_raw < 1.0e5) {
+        let csb = rod_b_scene(child);
+        let tw_c = A_ROD_TWIST + child * 6u;
+        let v_pre_lin = vec3f(art[tw_c], art[tw_c + 1u], art[tw_c + 2u]);
+        let v_pre_ang = vec3f(art[tw_c + 3u], art[tw_c + 4u], art[tw_c + 5u]);
+        let v_post_lin = vel[csb * 2u].xyz;
+        let v_post_ang = vel[csb * 2u + 1u].xyz;
+        if (length(v_post_lin) > F_ROD_SLEEP_LIN || length(v_post_ang) > F_ROD_SLEEP_ANG) {
+          let dv_lin = v_post_lin - v_pre_lin;
+          let dv_ang = v_post_ang - v_pre_ang;
+          let prin_raw = rod_b_inertia(child);
+          let q_c = poses[P_BODY + csb * 2u + 1u];
+          let R_c = qmat(q_c);
+          let Iw_c = mat3x3f(R_c[0] * prin_raw.x, R_c[1] * prin_raw.y, R_c[2] * prin_raw.z) * transpose(R_c);
+          let imp_lin = dv_lin * m_raw;
+          let imp_ang = Iw_c * dv_ang;
+          art[imp_c + 0u] += imp_lin.x;
+          art[imp_c + 1u] += imp_lin.y;
+          art[imp_c + 2u] += imp_lin.z;
+          art[imp_c + 3u] += imp_ang.x;
+          art[imp_c + 4u] += imp_ang.y;
+          art[imp_c + 5u] += imp_ang.z;
+          woke = true;
+          wake_max_j = j;
+        }
+      }
+    }
+    if (woke) {
+      art[A_ROD_SLP + a * 2u] = 0.0;
+      art[A_ROD_SLP + a * 2u + 1u] = 0.0;
+      art[A_ROD_TOUCH + a] = 1.0;
+      art[A_ROD_MAXJ + a] = f32(wake_max_j);
+    }
+    return;
+  }
+
   let gravity = P.gravity.xyz;
   let lin_scale = 1.0 + dt * max(F_ROD_LDAMP, 0.0);
   let ang_scale = 1.0 + dt * max(F_ROD_ADAMP, 0.0);

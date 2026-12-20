@@ -25,6 +25,8 @@ export function prepareWGSL(C) {
     A_SLP_POSE: 0,
     SPARSE_TORS: 0,
     DIRECT_CLOSURE: 0,
+    NCLOS: 0,
+    SF_CLOS: 0,
     MAXTORS: 1,
     A_TORS: 0,
     S_UTORS: 0,
@@ -333,6 +335,56 @@ fn sleep_displacement_quiet(dispSq: f32, thresholdSq: f32) -> bool {
   return dispSq >= 0.0 && dispSq < thresholdSq;
 }
 
+// Closed-loop sleeping misalignment veto (0d77c88): evaluated inside sleep_islands BEFORE
+// island ages and sleep flags are committed so a misaligned closure can never be put to sleep.
+fn clos_check_misaligned_prep(c: u32) -> bool {
+  let m = statF[SF_CLOS + c * 6u];
+  let rA4 = statF[SF_CLOS + c * 6u + 1u];
+  let rB4 = statF[SF_CLOS + c * 6u + 2u];
+  let axA4 = statF[SF_CLOS + c * 6u + 3u];
+  let axB4 = statF[SF_CLOS + c * 6u + 4u];
+  let tgt4 = statF[SF_CLOS + c * 6u + 5u];
+  let flags = u32(tgt4.w);
+  if ((flags & 3u) != 0u) { return false; }
+  if (tgt4.x != 0.0 || tgt4.y != 0.0 || tgt4.z != 0.0) { return true; }
+  let kind = u32(rA4.w);
+  if (kind == 4u) { return false; } // CLOS_MIMIC
+  let pl = i32(m.x);
+  let cl = i32(m.y);
+  var pA = rA4.xyz;
+  var qA = vec4f(0.0, 0.0, 0.0, 1.0);
+  if (pl >= 0) {
+    qA = link_rot(u32(pl));
+    pA = ld3(lo(u32(pl)) + L_POS) + qrot(qA, rA4.xyz);
+  }
+  var pB = rB4.xyz;
+  var qB = vec4f(0.0, 0.0, 0.0, 1.0);
+  if (cl >= 0) {
+    qB = link_rot(u32(cl));
+    pB = ld3(lo(u32(cl)) + L_POS) + qrot(qB, rB4.xyz);
+  }
+  let pos_tol = max(1e-4, F_SLEEP_LIN * P.dt);
+  let pos_tol_sq = pos_tol * pos_tol;
+  let ang_tol = max(1e-3, F_SLEEP_ANG * P.dt);
+  let ang_tol_sq = ang_tol * ang_tol;
+  let dP = pB - pA;
+  if (kind == 3u) { // CLOS_DISTANCE
+    return abs(length(dP) - rB4.w) > pos_tol;
+  }
+  if (dot(dP, dP) > pos_tol_sq) { return true; }
+  if (kind == 2u) { // CLOS_FIXED
+    let qErr = qmul(qB, qconj(qmul(qA, axB4)));
+    return 4.0 * dot(qErr.xyz, qErr.xyz) > ang_tol_sq;
+  }
+  if (kind == 1u) { // CLOS_REVOLUTE
+    let axisA = qrot(qA, axA4.xyz);
+    let axisB = qrot(qB, axB4.xyz);
+    let cAxis = cross(axisA, axisB);
+    return dot(axisA, axisB) < 0.0 || dot(cAxis, cAxis) > ang_tol_sq;
+  }
+  return false;
+}
+
 // Sleep islands over contacts, in parallel: roots hook to the smaller root (atomicMin) and paths
 // are compressed until no contact joins two islands, so each island's root is its lowest node, as
 // in a serial union-find. Island flags (OR over members) land on the root: 1 supported, 2 vetoed
@@ -428,6 +480,17 @@ ${sleepMotion ? `          let invMass = body_inv_mass(i32(b));
     }
     let f = select(0u, 1u, fixed) | select(0u, 2u, moving || veto) | (atomicLoad(&sched[S_UFF + n]) & 1u);
     atomicOr(&sched[S_UFF + atomicLoad(&sched[S_UF + n])], f);
+  }
+  if (DIRECT_CLOSURE == 1u && NCLOS > 0u) {
+    for (var c = tid; c < NCLOS; c += WG) {
+      if (clos_check_misaligned_prep(c)) {
+        let m = statF[SF_CLOS + c * 6u];
+        let artA = i32(m.z);
+        let artB = i32(m.w);
+        if (artA >= 0) { atomicOr(&sched[S_UFF + atomicLoad(&sched[S_UF + NB + u32(artA)])], 2u); }
+        if (artB >= 0) { atomicOr(&sched[S_UFF + atomicLoad(&sched[S_UF + NB + u32(artB)])], 2u); }
+      }
+    }
   }
   storageBarrier(); workgroupBarrier();
   // Ages: reset in vetoed or unsupported islands, else grow to the quiet time; an island sleeps

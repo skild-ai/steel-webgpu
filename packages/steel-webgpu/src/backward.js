@@ -1357,7 +1357,8 @@ export function tapeBufferLayout(
   const ADJ_OFF_ROWS = ADJ_OFF_WRENCH + bodies * 6;
   const ADJ_ROW_STRIDE = 12;
   const ADJ_OFF_MAT = ADJ_OFF_ROWS + maxRows * ADJ_ROW_STRIDE;
-  const ADJ_TOTAL_FLOATS = ADJ_OFF_MAT + adjMaxActive * adjMaxActive + adjMaxActive * 4;
+  const ADJ_OFF_OVERFLOW = ADJ_OFF_MAT + adjMaxActive * adjMaxActive + adjMaxActive * 4;
+  const ADJ_TOTAL_FLOATS = ADJ_OFF_OVERFLOW + 4;
 
   const tapeFCount = steps * TAPE_STEP_FLOATS;
   const tapeUCount = steps * TAPE_STEP_UINTS;
@@ -1394,6 +1395,7 @@ export function tapeBufferLayout(
     ADJ_OFF_ROWS,
     ADJ_ROW_STRIDE,
     ADJ_OFF_MAT,
+    ADJ_OFF_OVERFLOW,
     F_TAPE_SLIDE_EPS: BACKWARD_DEFAULTS.slideTol,
     F_TAPE_ACTIVE_EPS: BACKWARD_DEFAULTS.activeTol,
     F_TAPE_FALLBACK_REG: BACKWARD_DEFAULTS.fallbackReg,

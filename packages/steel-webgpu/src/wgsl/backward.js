@@ -11,6 +11,7 @@
 // Ported from steel-metal commits 2afa45a (PR #53), 282031a (PR #89), 6d9f689 (PR #90),
 // and 15ddbeb.
 
+import { ART } from '../artwgsl.js';
 import { tapeBufferLayout } from '../backward.js';
 import { HEADER, BODY } from './common.js';
 
@@ -18,18 +19,35 @@ const DEFAULT_TAPE_CONSTS = tapeBufferLayout().constants;
 
 const FALLBACK_SCENE_CONSTS = {
   NB: 64,
+  NA: 1,
+  NL: 1,
   ND: 64,
+  NDA: 12,
+  JM: 6,
+  MAXLP: 12,
+  MAXPATH: 12,
   ROWS: 24,
   SF_BODY: 0,
+  SF_LINK: 0,
   SF_DOF: 0,
+  SU_ART: 0,
+  SU_LINK: 0,
+  SU_ACON: 0,
   S_META: 0,
   S_USTART: 0,
   S_RUNIT: 0,
   S_UKEY: 0,
   A_Q: 0,
   A_QD: 64,
-  A_TGT: 128,
-  A_TGTV: 192,
+  A_QDH: 128,
+  A_TGT: 192,
+  A_TGTV: 256,
+  A_BF: 320,
+  A_JF: 384,
+  A_LINK: 448,
+  DRIVE_ROWS: 0,
+  FUSE_VLIM: 1,
+  JFL: 0,
 };
 
 function mergeTapeConstants(C) {
@@ -270,6 +288,7 @@ export function backwardAdjointWGSL(C0 = {}) {
   return (
     HEADER(C, ['statF', 'statU', 'art']) +
     BODY +
+    ART +
     TAPE_BINDINGS +
     TAPE_HELPERS +
     /* wgsl */ `
@@ -476,18 +495,26 @@ fn backward_solve_adjoint(@builtin(local_invocation_id) lid: vec3u) {
   let ub = tape_step_ubase(step);
   let nRows = min(tapeU[ub + 0u], TAPE_MAX_ROWS);
 
-  // Compact active row indices on thread 0
+  // Compact active row indices on thread 0 and record overflow if active rows exceed ADJ_MAX_ACTIVE
   if (tid == 0u) {
     var cnt = 0u;
+    var totalAct = 0u;
     for (var r = 0u; r < nRows; r = r + 1u) {
-      if (adjointF[adj_row_offset(r) + 10u] > 0.5 && cnt < ADJ_MAX_ACTIVE) {
-        wgActiveRows[cnt] = r;
-        cnt = cnt + 1u;
+      if (adjointF[adj_row_offset(r) + 10u] > 0.5) {
+        totalAct = totalAct + 1u;
+        if (cnt < ADJ_MAX_ACTIVE) {
+          wgActiveRows[cnt] = r;
+          cnt = cnt + 1u;
+        }
       }
     }
     wgCount = cnt;
-    tapeU[ub + 1u] = cnt;
+    tapeU[ub + 1u] = totalAct;
+    if (totalAct > ADJ_MAX_ACTIVE) {
+      adjointF[ADJ_OFF_OVERFLOW] = max(adjointF[ADJ_OFF_OVERFLOW], f32(totalAct));
+    }
   }
+  storageBarrier();
   workgroupBarrier();
 
   let k = workgroupUniformLoad(&wgCount);
@@ -542,6 +569,7 @@ fn backward_solve_adjoint(@builtin(local_invocation_id) lid: vec3u) {
     wgRhs[tid] = adjointF[ao + 2u] * adjointF[ao + 3u];
     wgSol[tid] = 0.0;
   }
+  storageBarrier();
   workgroupBarrier();
 
   // Damped Gauss-Seidel / Kaczmarz solve on regularized normal equations (A^T)^T (A^T) z = (A^T)^T rhs
@@ -572,6 +600,7 @@ fn backward_solve_adjoint(@builtin(local_invocation_id) lid: vec3u) {
     let z = wgSol[tid] / max(adjointF[ao + 3u], 1e-12);
     adjointF[ao + 0u] = z;
   }
+  storageBarrier();
   workgroupBarrier();
 
   // Compute speedBar = -(B^T z) for each active row
@@ -590,6 +619,7 @@ fn backward_solve_adjoint(@builtin(local_invocation_id) lid: vec3u) {
     }
     adjointF[ao + 1u] = sb;
   }
+  storageBarrier();
   workgroupBarrier();
 
   // Scatter solved speedBar cotangents back into body velocity cotangents (ADJ_OFF_WRENCH).
@@ -624,32 +654,50 @@ fn backward_solve_adjoint(@builtin(local_invocation_id) lid: vec3u) {
   }
 }
 
-// Step 3: Pull back cotangents to initial velocities, joint forces (dtau), and PD targets.
+// Step 3: Pull back cotangents to initial velocities, joint forces (dtau), and PD targets
+// using the articulation's exact transposed effective-mass solve (H * w = dqd1, H symmetric).
 @compute @workgroup_size(64)
 fn backward_pullback_dofs(@builtin(global_invocation_id) gid: vec3u) {
-  let d = gid.x;
+  let a = gid.x;
+  if (a >= NA) { return; }
   let step = tapeCtrl.step_index;
-  let ub = tape_step_ubase(step);
-  let nDofs = min(tapeU[ub + 3u], TAPE_MAX_DOFS);
-  if (d >= nDofs) { return; }
-
   let dt = tapeCtrl.dt;
-  let off = tape_dof_offset(step, d);
-  let kp = tapeF[off + 3u];
-  let kd = tapeF[off + 4u];
+  let ai = art_info(a);
+  let nDof = ai.w;
+  if (nDof == 0u) { return; }
 
-  let dq1 = adjointF[ADJ_OFF_DQ + d];
-  let dqd1 = adjointF[ADJ_OFF_DQD + d] + dt * dq1;
+  // Factor the exact articulated effective mass H = M(q) + diag(arm + dt*(damp + kd) + dt^2*kp)
+  art_fk(a);
+  art_factor(a);
 
-  // Implicit diagonal effective mass pullback (full articulated mass solved on host or via art_solve_gen)
-  let hDiag = max(1.0 + dt * kd + dt * dt * kp, 1e-8);
-  let w = dqd1 / hDiag;
+  var rhs: array<f32, NDA>;
+  var w: array<f32, NDA>;
+  for (var i = 0u; i < NDA; i = i + 1u) { rhs[i] = 0.0; w[i] = 0.0; }
+  for (var i = 0u; i < nDof; i = i + 1u) {
+    let d = ai.z + i;
+    let dq1 = adjointF[ADJ_OFF_DQ + d];
+    rhs[i] = adjointF[ADJ_OFF_DQD + d] + dt * dq1;
+  }
 
-  adjointF[ADJ_OFF_DQ + d] = dq1 - dt * kp * w;
-  adjointF[ADJ_OFF_DQD + d] = w;
-  adjointF[ADJ_OFF_DTAU + d] += dt * w;
-  adjointF[ADJ_OFF_DTGTQ + d] += dt * kp * w;
-  adjointF[ADJ_OFF_DTGTQD + d] += dt * kd * w;
+  // Exact symmetric effective-mass solve: w = H^-1 * dqd1
+  art_solve_gen(a, &rhs, &w);
+
+  for (var i = 0u; i < nDof; i = i + 1u) {
+    let d = ai.z + i;
+    let off = tape_dof_offset(step, d);
+    let kp = tapeF[off + 3u];
+    let kd = tapeF[off + 4u];
+    let damp = dof_passive(d).x;
+    let dq1 = adjointF[ADJ_OFF_DQ + d];
+    let dqd1 = rhs[i];
+    let wi = w[i];
+
+    adjointF[ADJ_OFF_DQ + d] = dq1 - dt * kp * wi;
+    adjointF[ADJ_OFF_DQD + d] = dqd1 - (dt * (damp + kd) + dt * dt * kp) * wi;
+    adjointF[ADJ_OFF_DTAU + d] += dt * wi;
+    adjointF[ADJ_OFF_DTGTQ + d] += dt * kp * wi;
+    adjointF[ADJ_OFF_DTGTQD + d] += dt * kd * wi;
+  }
 }
 `
   );

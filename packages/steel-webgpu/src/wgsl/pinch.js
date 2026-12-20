@@ -772,6 +772,7 @@ fn pinch_art_apply(a: u32) {
     }
     for (var r = 0u; r < n; r++) {
       dv = sadd(dv, sscale(ldS(l, r), dq[r]));
+      art[A_QDH + link_dof(l) + r] += dq[r];
       art[A_QD + link_dof(l) + r] += dq[r];
     }
     stsv(L + L_DV, dv);

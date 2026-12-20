@@ -17,6 +17,8 @@ import {
   closureSolveWGSL,
   closureWGSL,
 } from '../src/wgsl/closure.js';
+import { prepareWGSL } from '../src/wgsl/prepare.js';
+import { solveWGSL } from '../src/wgsl/solve.js';
 import { BUFFER_NAMES } from '../src/wgsl/common.js';
 
 function makeBaseC(planConstants: Record<string, number> = {}) {
@@ -512,5 +514,22 @@ describe('WGSL closure shaders', () => {
     expect(wgsl).toContain('fn build_closures(');
     expect(wgsl).toContain('fn solve_closures(');
     expect(CLOSURE_HELPERS).toContain('fn clos_row_norm_valid(');
+  });
+
+  test('closure misalignment sleep veto runs in prepare before sleep commit and solve refreshes twists after closure update', () => {
+    const prep = prepareWGSL({ ...C, DIRECT_CLOSURE: 1, SLEEP: 1, NCOL: 8, NCOLW: 1, NBP: 16, NBP2: 32, NLP: 16, NDP: 16, UH: 64, ROWS: 24, MAXC: 64, TGT_HELD: 0, CTRL_KIND: 0, CTRL_A: 0, CTRL_B: 0, PATCH: 0, EXTRA: 0, COMPL: 0, FRIC: 0, SG: 0, SG32: 0, HAS_CABLES: 0, PINCH_BLOCKS: 0 });
+    expect(prep).toContain('fn clos_check_misaligned_prep(');
+    const vetoIdx = prep.indexOf('clos_check_misaligned_prep(c)');
+    const ageIdx = prep.indexOf('// Ages: reset in vetoed or unsupported islands');
+    expect(vetoIdx).toBeGreaterThan(0);
+    expect(ageIdx).toBeGreaterThan(vetoIdx);
+
+    const build = closureBuildWGSL(C);
+    expect(build).toContain('let misaligned = clos_check_misaligned(c);');
+    expect(build).toContain('art[A_SLP + na * 4u + 1u] = 0.0;');
+
+    const sol = solveWGSL({ ...C, DIRECT_CLOSURE: 1, NCOL: 8, NCOLW: 1, NBP: 16, NBP2: 32, NLP: 16, NDP: 16, UH: 64, ROWS: 24, MAXC: 64, PATCH: 0, EXTRA: 0, COMPL: 0, FRIC: 0, SG: 0, SG32: 0, HAS_CABLES: 0, PINCH_BLOCKS: 0 });
+    expect(sol).toContain('art_twists(tid);');
+    expect(sol).toContain('storageBarrier();\n  workgroupBarrier();');
   });
 });

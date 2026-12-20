@@ -236,11 +236,23 @@ fn clos_build_one(c: u32) {
 
   // Closed-loop sleeping check (0d77c88): veto sleep on misalignment; skip rows if both endpoints at rest.
   if (SLEEP == 1u) {
-    if (clos_check_misaligned(c)) {
-      if (artA >= 0) { atomicOr(&sched[S_UFF + NB + u32(artA)], 2u); }
-      if (artB >= 0) { atomicOr(&sched[S_UFF + NB + u32(artB)], 2u); }
+    let misaligned = clos_check_misaligned(c);
+    if (misaligned) {
+      if (artA >= 0) {
+        let na = NB + u32(artA);
+        atomicOr(&sched[S_UFF + na], 2u);
+        art[A_SLP + na * 4u] = 0.0;
+        art[A_SLP + na * 4u + 1u] = 0.0;
+      }
+      if (artB >= 0) {
+        let nb = NB + u32(artB);
+        atomicOr(&sched[S_UFF + nb], 2u);
+        art[A_SLP + nb * 4u] = 0.0;
+        art[A_SLP + nb * 4u + 1u] = 0.0;
+      }
     }
-    let at_rest = clos_endpoint_at_rest(artA, (flags & 4u) != 0u) &&
+    let at_rest = !misaligned &&
+                  clos_endpoint_at_rest(artA, (flags & 4u) != 0u) &&
                   clos_endpoint_at_rest(artB, (flags & 8u) != 0u);
     if (at_rest || (flags & 3u) != 0u) {
       art[A_CLOS_SKIP + c] = 1.0;

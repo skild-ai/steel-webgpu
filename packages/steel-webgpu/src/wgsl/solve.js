@@ -119,7 +119,12 @@ fn solve_direct_closures(tid: u32, it: u32) {
     }
     workgroupBarrier();
   }
-  if (tid < NA) { art_propagate(tid, false, true); }
+  if (tid < NA) {
+    art_twists(tid);
+    art_propagate(tid, false, true);
+  }
+  storageBarrier();
+  workgroupBarrier();
 }
 ` : 'fn solve_direct_closures(tid: u32, it: u32) {}\n';
   const hookDecls = [

@@ -2,6 +2,7 @@ import { describe, expect, test } from 'vite-plus/test';
 import {
   JOINT_CABLE,
   JT_FIXED,
+  JT_FREE,
   compileRodTree,
   createRodTreeState,
   parseCableScene,
@@ -18,6 +19,8 @@ import {
   rodTreeBackwardABAWGSL,
   rodTreeForwardWGSL,
 } from '../src/wgsl/cable.js';
+
+import { SceneBuilder } from '../src/builder.js';
 
 function makeStraightPoints(nSegments: number, segLen: number, axis: [number, number, number] = [1, 0, 0]) {
   const pts: [number, number, number][] = [];
@@ -460,5 +463,105 @@ describe('WGSL shader generation', () => {
 
     expect(CABLE_COLORED_HELPERS).toContain('colored_cable_eval_3dof');
     expect(CABLE_COLORED_HELPERS).toContain('colored_cable_eval_6dof');
+
+    // Sleeping cables must check wake events (A_ROD_TOUCH, A_ROD_IMP, vel) before returning on A_ROD_SLP
+    expect(fwd).toContain('var woke = art[A_ROD_TOUCH + a] > 0.5;');
+    expect(bwd).toContain('var woke = art[A_ROD_TOUCH + a] > 0.5;');
+    expect(bwd).toContain('if (woke) {');
+    expect(bwd).toContain('art[A_ROD_SLP + a * 2u + 1u] = 0.0;');
+  });
+});
+
+describe('SceneBuilder cable compilation (world anchors, explicit frames, wake on impact)', () => {
+  test('preserves world-anchored cable joints and explicit X_p / X_c frames through compileRodTree', () => {
+    // 1. Single world-anchored cable compiles to 1 JOINT_CABLE joint (not 0).
+    const bSingle = new SceneBuilder();
+    const s0 = bSingle.addBody({ xform: [0, 0, 1, 0, 0, 0, 1], mass: 0.05 });
+    bSingle.addJointCable(-1, s0, {
+      parentXform: [0.1, 0.2, 1.5, 0, 0, 0, 1],
+      childXform: [0, 0, 0.125, 0, 0, 0, 1],
+      bendStiffness: 1.5,
+      bendDamping: 0.05,
+    });
+    const S1 = bSingle.finalize().json;
+    const t1 = compileRodTree(S1.cables!, S1.bodies, S1.joints);
+    expect(t1.jointCount).toBe(1);
+    expect(t1.parentBody[0]).toBe(-1);
+    expect(t1.jointType[0]).toBe(JOINT_CABLE);
+    expect(t1.xp[0]).toBeCloseTo(0.1, 6);
+    expect(t1.xp[1]).toBeCloseTo(0.2, 6);
+    expect(t1.xp[2]).toBeCloseTo(1.5, 6);
+    expect(t1.xc[0]).toBeCloseTo(0, 6);
+    expect(t1.xc[1]).toBeCloseTo(0, 6);
+    expect(t1.xc[2]).toBeCloseTo(0.125, 6);
+
+    // 2. With a second body attached, adding a world anchor replaces the JT_FREE root with JOINT_CABLE,
+    //    and moving the body-to-body attachment by 0.125 m updates both compiled frames.
+    const buildTwo = (withWorldAnchor: boolean, offset: number) => {
+      const b = new SceneBuilder();
+      const a0 = b.addBody({ xform: [0, 0, 1, 0, 0, 0, 1], mass: 0.05 });
+      const a1 = b.addBody({ xform: [0.2, 0, 1, 0, 0, 0, 1], mass: 0.05 });
+      if (withWorldAnchor) {
+        b.addJointCable(-1, a0, { parentXform: [0, 0, 1.2, 0, 0, 0, 1], childXform: [0, 0, 0, 0, 0, 0, 1] });
+      }
+      b.addJointCable(a0, a1, {
+        parentXform: [0.05 + offset, 0, 0, 0, 0, 0, 1],
+        childXform: [-0.05 + offset, 0, 0, 0, 0, 0, 1],
+      });
+      const S = b.finalize().json;
+      return compileRodTree(S.cables!, S.bodies, S.joints);
+    };
+
+    const freeTree = buildTwo(false, 0);
+    const anchoredTree = buildTwo(true, 0);
+    const shiftedTree = buildTwo(true, 0.125);
+
+    expect(freeTree.jointType[0]).toBe(JT_FREE);
+    expect(anchoredTree.jointType[0]).toBe(JOINT_CABLE);
+    expect(anchoredTree.parentBody[0]).toBe(-1);
+    expect(shiftedTree.xp[7] - anchoredTree.xp[7]).toBeCloseTo(0.125, 6);
+    expect(shiftedTree.xc[7] - anchoredTree.xc[7]).toBeCloseTo(0.125, 6);
+  });
+
+  test('settled sleeping cable wakes on external contact impulse without calling reset', () => {
+    const tree = compileRodTree([
+      {
+        name: 'sleep_wake_cable',
+        extensible: false,
+        pinnedRoot: true,
+        radius: 0.005,
+        density: 1200,
+        points: makeStraightPoints(3, 0.1, [0, 0, -1]),
+        bendStiffness: 0.5,
+        twistStiffness: 0.5,
+        bendDamping: 0.5,
+        twistDamping: 0.5,
+      },
+    ]);
+    const state = createRodTreeState(tree);
+    // Let the hanging cable settle until asleep.
+    for (let s = 0; s < 400 && state.asleep[0] === 0; s++) {
+      stepRodTreeCPU(tree, state, 1 / 240, {
+        gravity: [0, 0, -9.81],
+        enableSleep: true,
+        sleepSteps: 20,
+      });
+    }
+    expect(state.asleep[0]).toBe(1);
+    const tip = tree.bodyCount - 1;
+    const posBeforeX = state.bodyPos[tip * 3];
+
+    // Strike the tip segment with an external wrench (impact) without calling reset.
+    const wrenches = new Float64Array(tree.bodyCount * 6);
+    wrenches[tip * 6 + 0] = 5.0;
+    const res = stepRodTreeCPU(tree, state, 1 / 240, {
+      gravity: [0, 0, -9.81],
+      enableSleep: true,
+      sleepSteps: 20,
+      externalWrenches: wrenches,
+    });
+    expect(res.steppedArticulations).toBe(1);
+    expect(state.asleep[0]).toBe(0);
+    expect(Math.abs(state.bodyPos[tip * 3] - posBeforeX)).toBeGreaterThan(1e-4);
   });
 });
