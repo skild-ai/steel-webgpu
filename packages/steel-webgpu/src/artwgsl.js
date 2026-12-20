@@ -38,12 +38,13 @@ fn link_qs(l: u32) -> u32 { return u32(statF[SF_LINK + l * 6u + 3u].w); }
 fn dof_drive(d: u32) -> vec4f { return statF[SF_DOF + d * 5u]; }    // armature, ke, kd, effort
 fn dof_limit(d: u32) -> vec4f { return statF[SF_DOF + d * 5u + 1u]; } // lower, upper, limited, link
 fn dof_passive(d: u32) -> vec4f { return statF[SF_DOF + d * 5u + 2u]; } // damping, friction, velocity limit (<0 none)
-// Sleep state per node (free body b -> b, articulation a -> NB + a): age, asleep, union-find parent, flags.
+// Sleep state per node (free body b -> b, articulation a -> NB + a, cable a -> NB + NA + a): age, asleep, union-find parent, flags.
 fn body_node(b: i32) -> i32 {
   if (b < 0) { return -1; }
   let k = body_kind(b);
-  if (k == 1u || k == 4u) { return b; }
+  if (k == 1u) { return b; }
   if (k == 2u || k == 3u) { return i32(NB) + body_art(b); }
+  if (k == 4u) { return i32(NB + NA) + body_art(b); }
   return -1;
 }
 fn art_has_constraint(a: u32) -> bool { return statU[SU_ACON + a] != 0u; }

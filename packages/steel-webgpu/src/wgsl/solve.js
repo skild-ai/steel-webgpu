@@ -39,13 +39,19 @@ export function solveWGSL(C, hooks = {}) {
     PINCH_BLOCKS: 0,
     S_PINCH_OWNED: 0,
     HAS_CABLES: 0,
+    ROD_NB: 0,
+    ROD_PROP_INT: 1,
+    RU_SB: 0,
+    A_ROD_ACT: 0,
   });
   const baseSramBytes = (C.NBP2 ?? 2) * 32 + (C.NDP ?? 1) * 4 + ((C.NCOL ?? 64) + 2) * 4 + 1024 + (C.MAX_BLOCK_ROWS ?? 1) * 8 + 384;
-  const dirSramCache = (C.NCLOS_BLOCKS ?? 0) > 0 && baseSramBytes + 9400 <= 32768;
-  const dirSpCache = dirSramCache && baseSramBytes + 9400 + 4400 <= 32768;
+  const rodClampSramBytes = (C.ROD_NCLOS ?? 0) > 0 ? Math.max(C.ROD_NCLOS ?? 1, 1) * 84 : 0;
+  const rodChunkSramBytes = ((C.ROD_CHUNK_ON ?? 0) === 1 ? (C.ROD_NCHUNK ?? 0) * 48 + Math.max(C.ROD_NA ?? 1, 1) * 28 + 192 : 0) + rodClampSramBytes;
+  const dirSramCache = (C.NCLOS_BLOCKS ?? 0) > 0 && baseSramBytes + rodChunkSramBytes + 9400 <= 32768;
+  const dirSpCache = dirSramCache && baseSramBytes + rodChunkSramBytes + 9400 + 4400 <= 32768;
   const nlp = C.NLP ?? 1;
   const artParBytes = nlp * 176 + 64;
-  const usedBeforeArtPar = baseSramBytes + (dirSramCache ? 9400 : 0) + (dirSpCache ? 4400 : 0);
+  const usedBeforeArtPar = baseSramBytes + rodChunkSramBytes + (dirSramCache ? 9400 : 0) + (dirSpCache ? 4400 : 0);
   const artPar = (C.NA ?? 0) > 0 && (C.NA ?? 0) <= 4 && (C.MAXPATH ?? 16) <= 8 && nlp <= 128 && usedBeforeArtPar + artParBytes <= 32000;
   const defaultDirectClosureWGSL =
     (C.NCLOS_BLOCKS ?? 0) > 0
@@ -889,9 +895,10 @@ fn add_imp(b: i32, f: vec3f, t: vec3f) {
 
 fn acc_shared(b: u32, field: u32, v: vec3f, q: f32) {
   let base = S_SHACC + b * 12u + field;
-  atomicAdd(&sched[base], bitcast<u32>(i32(round(v.x / q))));
-  atomicAdd(&sched[base + 1u], bitcast<u32>(i32(round(v.y / q))));
-  atomicAdd(&sched[base + 2u], bitcast<u32>(i32(round(v.z / q))));
+  let s = clamp(round(v / q), vec3f(-2.0e9), vec3f(2.0e9));
+  atomicAdd(&sched[base], bitcast<u32>(i32(s.x)));
+  atomicAdd(&sched[base + 1u], bitcast<u32>(i32(s.y)));
+  atomicAdd(&sched[base + 2u], bitcast<u32>(i32(s.z)));
 }
 
 fn add_imp_s(b: i32, m: u32, f: vec3f, t: vec3f) {
@@ -1914,10 +1921,12 @@ fn sweep_converged(tid: u32) -> bool {
 fn momentum_unit(us: u32, row: u32, beta: f32, init: bool, col: u32) {
   let o = row * ROWS;
   let lam = rows[o + 6u];
-  if (init) { rows[o + MO] = vec4f(lam.xyz, 0.0); rows[o + MO + 1u] = vec4f(0.0); return; }
-  let y = lam.xyz + beta * (lam.xyz - rows[o + MO].xyz);
+  if (init) { rows[o + MO] = vec4f(lam.xyz, 0.0); rows[o + MO + 1u] = vec4f(lam.xyz, 0.0); return; }
+  var y = lam.xyz + beta * (lam.xyz - rows[o + MO].xyz);
+  // Clamp extrapolated normal impulse to >= 0 (Newton _project_contact_impulse): never pull bodies together.
+  if (y.x <= 0.0) { y = vec3f(0.0); }
   let e = y - lam.xyz;
-  rows[o + MO] = vec4f(lam.xyz, 0.0); rows[o + MO + 1u] = vec4f(e, 0.0);
+  rows[o + MO] = vec4f(lam.xyz, 0.0); rows[o + MO + 1u] = vec4f(y, 0.0);
   if (all(e == vec3f(0.0))) { return; }
   rows[o + 6u] = vec4f(y, lam.w);
   let key = atomicLoad(&sched[S_UKEY + us]);
@@ -1955,26 +1964,41 @@ fn momentum_unit(us: u32, row: u32, beta: f32, init: bool, col: u32) {
   }
 }
 
-// One momentum step at the start of a position sweep: O'Donoghue-Candes restart when the last
-// sweep's correction opposed its extrapolation, or when friction switches on.
+// One momentum step at the start of a position sweep (Newton propagation_momentum_world):
+// dual restart test (gradient + turn) with FISTA t_next = 0.5 * (1 + sqrt(1 + 4 t^2)).
 fn momentum_step(tid: u32, ncol: u32, it: u32) {
   let nrows = wcs[NCOL + 1u];
   if (it > 0u) {
-    var dot_ = 0.0;
+    var grad_d = 0.0;
+    var turn_d = 0.0;
     for (var u = tid; u < nrows; u += WG) {
       let o = atomicLoad(&sched[S_PORD + u]) * ROWS;
-      let e = rows[o + MO + 1u].xyz;
-      dot_ += dot(rows[o + 6u].xyz - rows[o + MO].xyz - e, e);
+      let x = rows[o + 6u].xyz;
+      let xp = rows[o + MO].xyz;
+      let yp = rows[o + MO + 1u].xyz;
+      let dx = x - xp;
+      grad_d += dot(x - yp, dx);
+      turn_d += dot(dx, yp - xp);
     }
-    wred[tid] = dot_;
+    wred[tid] = grad_d;
+    workgroupBarrier();
+    var total_grad = 0.0;
+    if (tid == 0u) { for (var i = 0u; i < WG; i++) { total_grad += wred[i]; } }
+    workgroupBarrier();
+    wred[tid] = turn_d;
     workgroupBarrier();
     if (tid == 0u) {
-      var total = 0.0;
-      for (var i = 0u; i < WG; i++) { total += wred[i]; }
-      let k = select(wmom.x + 1.0, 0.0, total < 0.0 || it == FSTART);
-      wmom = vec2f(k, select(0.0, (k - 1.0) / (k + 2.0), k > 1.0));
+      var total_turn = 0.0;
+      for (var i = 0u; i < WG; i++) { total_turn += wred[i]; }
+      if (total_grad < 0.0 || total_turn < 0.0 || it == FSTART) {
+        wmom = vec2f(1.0, 0.0);
+      } else {
+        let tk = wmom.x;
+        let tn = 0.5 * (1.0 + sqrt(1.0 + 4.0 * tk * tk));
+        wmom = vec2f(tn, (tk - 1.0) / tn);
+      }
     }
-  } else if (tid == 0u) { wmom = vec2f(0.0); }
+  } else if (tid == 0u) { wmom = vec2f(1.0, 0.0); }
   let beta = workgroupUniformLoad(&wmom).y;
   let exact_c = workgroupUniformLoad(&wexact);
   let nsh_c = workgroupUniformLoad(&wsh);
@@ -1988,11 +2012,184 @@ fn momentum_step(tid: u32, ncol: u32, it: u32) {
     for (var u = wcs[NCOL]; u < wcs[NCOL + 1u]; u++) { let row = atomicLoad(&sched[S_PORD + u]); momentum_unit(atomicLoad(&sched[S_RUNIT + row]), row, beta, it == 0u, NCOL); }
   }
   workgroupBarrier();
-${hasCables ? '  solve_cables(tid, it); workgroupBarrier();\n' : ''}${
-      artPar
-        ? `  if (workgroupUniformLoad(&wLpOk) != 0u) { art_contact_impulses_wg(tid); if (tid < NA) { art_propagate(tid, true, false); } } else if (tid < NA) { art_contact_impulses(tid); art_propagate(tid, true, false); }`
-        : `  if (tid < NA) { art_contact_impulses(tid); art_propagate(tid, true, false); }`
+${
+  artPar
+    ? `  if (workgroupUniformLoad(&wLpOk) != 0u) { art_contact_impulses_wg(tid); if (tid < NA) { art_propagate(tid, true, false); } } else if (tid < NA) { art_contact_impulses(tid); art_propagate(tid, true, false); }`
+    : `  if (tid < NA) { art_contact_impulses(tid); art_propagate(tid, true, false); }`
+}
+  workgroupBarrier();
+}
+
+// Post-sweep cable momentum (Newton solver_steel.py:18227): joins sweep's pending imp so ONE solve_cables installs both.
+fn momentum_init_cables(tid: u32) {
+  let nrows = wcs[NCOL + 1u];
+  if (tid == 0u) { wmom = vec2f(1.0, 0.0); }
+  for (var u = tid; u < nrows; u += WG) {
+    let o = u32(rows[MAXC * ROWS + 2u * u].x) * ROWS;
+    let lam = rows[o + 6u].xyz;
+    rows[o + MO] = vec4f(lam, 0.0);
+    rows[o + MO + 1u] = vec4f(lam, 0.0);
+  }
+  for (var k = tid; k < NB * 12u; k += WG) { atomicStore(&sched[S_SHACC + k], 0u); }
+  storageBarrier(); workgroupBarrier();
+}
+
+fn momentum_post_cables(tid: u32, ncol: u32, it: u32) {
+  let nrows = wcs[NCOL + 1u];
+  var grad_d = 0.0;
+  var turn_d = 0.0;
+  for (var u = tid; u < nrows; u += WG) {
+    let o = u32(rows[MAXC * ROWS + 2u * u].x) * ROWS;
+    let x = rows[o + 6u].xyz;
+    let xp = rows[o + MO].xyz;
+    let yp = rows[o + MO + 1u].xyz;
+    let dx = x - xp;
+    grad_d += dot(x - yp, dx);
+    turn_d += dot(dx, yp - xp);
+  }
+${
+  C.SG32
+    ? `  let sg_g = subgroupAdd(grad_d);
+  let sg_t = subgroupAdd(turn_d);
+  if ((tid & 31u) == 0u) {
+    wred[tid >> 5u] = sg_g;
+    wred[8u + (tid >> 5u)] = sg_t;
+  }
+  workgroupBarrier();
+  if (tid == 0u) {
+    var total_grad = 0.0;
+    var total_turn = 0.0;
+    for (var i = 0u; i < 8u; i++) { total_grad += wred[i]; total_turn += wred[8u + i]; }
+    if (total_grad < 0.0 || total_turn < 0.0 || it + 1u == FSTART) {
+      wmom = vec2f(1.0, 0.0);
+    } else {
+      let tk = wmom.x;
+      let tn = 0.5 * (1.0 + sqrt(1.0 + 4.0 * tk * tk));
+      wmom = vec2f(tn, (tk - 1.0) / tn);
     }
+  }`
+    : `  wred[tid] = grad_d;
+  workgroupBarrier();
+  var total_grad = 0.0;
+  if (tid == 0u) { for (var i = 0u; i < WG; i++) { total_grad += wred[i]; } }
+  workgroupBarrier();
+  wred[tid] = turn_d;
+  workgroupBarrier();
+  if (tid == 0u) {
+    var total_turn = 0.0;
+    for (var i = 0u; i < WG; i++) { total_turn += wred[i]; }
+    if (total_grad < 0.0 || total_turn < 0.0 || it + 1u == FSTART) {
+      wmom = vec2f(1.0, 0.0);
+    } else {
+      let tk = wmom.x;
+      let tn = 0.5 * (1.0 + sqrt(1.0 + 4.0 * tk * tk));
+      wmom = vec2f(tn, (tk - 1.0) / tn);
+    }
+  }`
+}
+  let beta = workgroupUniformLoad(&wmom).y;
+  if (beta == 0.0) {
+    for (var u = tid; u < nrows; u += WG) {
+      let o = u32(rows[MAXC * ROWS + 2u * u].x) * ROWS;
+      let lam = rows[o + 6u].xyz;
+      rows[o + MO] = vec4f(lam, 0.0);
+      rows[o + MO + 1u] = vec4f(lam, 0.0);
+    }
+    workgroupBarrier();
+    return;
+  }
+  let exact_c = workgroupUniformLoad(&wexact);
+  let nsh_c = workgroupUniformLoad(&wsh);
+  if (nsh_c == 0u) {
+    // Pure Jacobi momentum extrapolation across all exact-colored rows in ONE flat pass (0 color barriers!).
+    for (var u = tid; u < nrows; u += WG) {
+      let sl = rows[MAXC * ROWS + 2u * u];
+      let o = u32(sl.x) * ROWS;
+      let lam = rows[o + 6u];
+      var y = lam.xyz + beta * (lam.xyz - rows[o + MO].xyz);
+      if (y.x <= 0.0) { y = vec3f(0.0); }
+      let e = y - lam.xyz;
+      rows[o + MO] = vec4f(lam.xyz, 0.0);
+      rows[o + MO + 1u] = vec4f(y, 0.0);
+      if (all(e == vec3f(0.0))) { continue; }
+      rows[o + 6u] = vec4f(y, lam.w);
+      let a = i32(sl.z);
+      let b = i32(sl.w);
+      let ra = rows[o + 3u].xyz;
+      let rb = rows[o + 4u].xyz;
+      var fa = ra;
+      var fb = rb;
+      if (EXTRA == 1u) { fa = rows[o + PO].xyz; fb = rows[o + PO + 1u].xyz; }
+      let fn_ = rows[o].xyz * e.x;
+      let ft = rows[o + 1u].xyz * e.y + rows[o + 2u].xyz * e.z;
+      if (a >= 0) {
+        let dva = rows[o + 7u].xyz * e.x + rows[o + 11u].xyz * e.y + rows[o + 15u].xyz * e.z;
+        let dwa = rows[o + 8u].xyz * e.x + rows[o + 12u].xyz * e.y + rows[o + 16u].xyz * e.z;
+        acc_shared(u32(a), 0u, dva, 1.0e-6);
+        acc_shared(u32(a), 3u, dwa, 1.0e-6);
+        let ka = body_kind(a);
+        if (ka == 2u || ka == 4u) {
+          let ma_q = max(1.0 / max(body_inv_mass(a), 1e-12), 0.1) * 1.0e-7;
+          acc_shared(u32(a), 6u, -fn_ - ft, ma_q);
+          acc_shared(u32(a), 9u, -cross(ra, fn_) - cross(fa, ft), ma_q * max(body_radius(a), 0.05));
+        }
+      }
+      if (b >= 0) {
+        let dvb = rows[o + 9u].xyz * e.x + rows[o + 13u].xyz * e.y + rows[o + 17u].xyz * e.z;
+        let dwb = rows[o + 10u].xyz * e.x + rows[o + 14u].xyz * e.y + rows[o + 18u].xyz * e.z;
+        acc_shared(u32(b), 0u, dvb, 1.0e-6);
+        acc_shared(u32(b), 3u, dwb, 1.0e-6);
+        let kb = body_kind(b);
+        if (kb == 2u || kb == 4u) {
+          let mb_q = max(1.0 / max(body_inv_mass(b), 1e-12), 0.1) * 1.0e-7;
+          acc_shared(u32(b), 6u, fn_ + ft, mb_q);
+          acc_shared(u32(b), 9u, cross(rb, fn_) + cross(fb, ft), mb_q * max(body_radius(b), 0.05));
+        }
+      }
+    }
+    storageBarrier(); workgroupBarrier();
+    for (var b = tid; b < NB; b += WG) {
+      let base = S_SHACC + b * 12u;
+      let vx = atomicExchange(&sched[base], 0u);
+      let vy = atomicExchange(&sched[base + 1u], 0u);
+      let vz = atomicExchange(&sched[base + 2u], 0u);
+      let wx = atomicExchange(&sched[base + 3u], 0u);
+      let wy = atomicExchange(&sched[base + 4u], 0u);
+      let wz = atomicExchange(&sched[base + 5u], 0u);
+      if ((vx | vy | vz | wx | wy | wz) != 0u) {
+        let dv = vec3f(f32(bitcast<i32>(vx)), f32(bitcast<i32>(vy)), f32(bitcast<i32>(vz))) * 1.0e-6;
+        let dw = vec3f(f32(bitcast<i32>(wx)), f32(bitcast<i32>(wy)), f32(bitcast<i32>(wz))) * 1.0e-6;
+        tw[b * 2u] += vec4f(dv, 0.0);
+        tw[b * 2u + 1u] += vec4f(dw, 0.0);
+      }
+      let k = body_kind(i32(b));
+      if (k == 2u || k == 4u) {
+        let fx = atomicExchange(&sched[base + 6u], 0u);
+        let fy = atomicExchange(&sched[base + 7u], 0u);
+        let fz = atomicExchange(&sched[base + 8u], 0u);
+        let tx = atomicExchange(&sched[base + 9u], 0u);
+        let ty = atomicExchange(&sched[base + 10u], 0u);
+        let tz = atomicExchange(&sched[base + 11u], 0u);
+        if ((fx | fy | fz | tx | ty | tz) != 0u) {
+          let qf = max(1.0 / max(body_inv_mass(i32(b)), 1e-12), 0.1) * 1.0e-7;
+          let qt = qf * max(body_radius(i32(b)), 0.05);
+          imp[b * 2u] += vec4f(vec3f(f32(bitcast<i32>(fx)), f32(bitcast<i32>(fy)), f32(bitcast<i32>(fz))) * qf, 0.0);
+          imp[b * 2u + 1u] += vec4f(vec3f(f32(bitcast<i32>(tx)), f32(bitcast<i32>(ty)), f32(bitcast<i32>(tz))) * qt, 0.0);
+        }
+      }
+    }
+    storageBarrier(); workgroupBarrier();
+    return;
+  }
+  for (var c = 0u; c < NCOL; c++) {
+    if (c >= ncol) { break; }
+    for (var u = wcs[c] + tid; u < wcs[c + 1u]; u += WG) { let row = atomicLoad(&sched[S_PORD + u]); momentum_unit(atomicLoad(&sched[S_RUNIT + row]), row, beta, false, c); }
+    workgroupBarrier();
+    if (c >= exact_c && nsh_c > 0u) { storageBarrier(); fold_shared(tid, nsh_c); }
+  }
+  if (tid == 0u) {
+    for (var u = wcs[NCOL]; u < wcs[NCOL + 1u]; u++) { let row = atomicLoad(&sched[S_PORD + u]); momentum_unit(atomicLoad(&sched[S_RUNIT + row]), row, beta, false, NCOL); }
+  }
   workgroupBarrier();
 }
 
@@ -2091,7 +2288,7 @@ ${convOn ? '              record_dv(tb[0] - start_b[0]); record_dv(tb[1] - start
     }
   }
   workgroupBarrier();
-${hasCables ? '  if (ph != 2u) { solve_cables(tid, it); workgroupBarrier(); }\n' : ''}${
+${hasCables ? '  if (ph != 2u) {\n    let prop_cab = (mode == 0u) || (ROD_PROP_INT <= 1u) || (((it + 1u) % ROD_PROP_INT) == 0u) || (it + 1u >= P.iterations);\n    if (NEST == 1u && mode == 1u && prop_cab && (it + 1u < P.iterations)) { momentum_post_cables(tid, ncol, it); }\n    if (prop_cab) { solve_cables(tid, it); workgroupBarrier(); }\n  }\n' : ''}${
       artPar
         ? `  if (workgroupUniformLoad(&wLpOk) != 0u) { art_contact_impulses_wg(tid); if (tid < NA && ph != 1u) { art_propagate(tid, true, false); } } else if (tid < NA) { art_contact_impulses(tid); if (ph != 1u) { art_propagate(tid, true, false); } }`
         : `  if (tid < NA) { art_contact_impulses(tid); if (ph != 1u) { art_propagate(tid, true, false); } }`
@@ -2191,8 +2388,9 @@ ${dirSramCache && directClosure && !hooks.directClosureWGSL ? '    wDirCachedBlk
       tw[b * 2u] = vec4f(v, 0.0);
       tw[b * 2u + 1u] = vec4f(w, 0.0);
     } else if (kind == 4u) {
-      let v = vel[b * 2u].xyz;
-      let w = vel[b * 2u + 1u].xyz;
+      let slp = node_asleep(body_node(i32(b)));
+      let v = select(vel[b * 2u].xyz, vec3f(0.0), slp);
+      let w = select(vel[b * 2u + 1u].xyz, vec3f(0.0), slp);
       tw[b * 2u] = vec4f(v, 0.0);
       tw[b * 2u + 1u] = vec4f(w, 0.0);
       if (P.pick_target.w > 0.5 && u32(P.pick_local.w) == b) {
@@ -2224,19 +2422,17 @@ ${
   dense_phase(tid, 0u, 0u, 0u);
   let ws = workgroupUniformLoad(&wn);
   sweep(tid, 0u, ws.y, 0u, 0u);
-${convOn ? '  var pos_sweeps = 0u;\n' : ''}  if (CTI == 1u) {
+${hasCables ? '  if (NEST == 1u) { momentum_init_cables(tid); }\n' : ''}${convOn ? '  var pos_sweeps = 0u;\n' : ''}  if (CTI == 1u) {
     // row_schedule="contact_then_internal": all contact iterations, then the joint-internal rows.
     for (var it = 0u; it < P.iterations; it++) {
-${convOn ? '      sweep_max_dv = 0.0;\n      pos_sweeps = it + 1u;\n' : ''}      if (NEST == 1u) { momentum_step(tid, ws.y, it); }
-      sweep(tid, 1u, ws.y, it, 1u);
+${convOn ? '      sweep_max_dv = 0.0;\n      pos_sweeps = it + 1u;\n' : ''}${hasCables ? '' : '      if (NEST == 1u) { momentum_step(tid, ws.y, it); }\n'}      sweep(tid, 1u, ws.y, it, 1u);
 ${convOn ? '      if (it >= FSTART && sweep_converged(tid)) { break; }\n' : ''}    }
     for (var it = 0u; it < P.iterations; it++) {
 ${convOn ? '      sweep_max_dv = 0.0;\n' : ''}      sweep(tid, 1u, ws.y, it, 2u);
 ${convOn ? '      if (sweep_converged(tid)) { break; }\n' : ''}    }
   } else {
     for (var it = 0u; it < P.iterations; it++) {
-${convOn ? '      sweep_max_dv = 0.0;\n      pos_sweeps = it + 1u;\n' : ''}      if (NEST == 1u) { momentum_step(tid, ws.y, it); }
-      sweep(tid, 1u, ws.y, it, 0u);
+${convOn ? '      sweep_max_dv = 0.0;\n      pos_sweeps = it + 1u;\n' : ''}${hasCables ? '' : '      if (NEST == 1u) { momentum_step(tid, ws.y, it); }\n'}      sweep(tid, 1u, ws.y, it, 0u);
 ${convOn ? '      if (it >= FSTART && sweep_converged(tid)) { break; }\n' : ''}    }
   }
 ${pinchBlocks ? '  solve_pinch_blocks(tid, P.iterations);\n  workgroupBarrier();\n' : ''}  // Velocity pass (velocity_iterations): positions integrate with the velocities reached here;
@@ -2308,6 +2504,29 @@ ${convOn ? '      if (sweep_converged(tid)) { break; }\n' : ''}    }
     atomicStore(&warm[vo + 1u], bitcast<u32>(v.y));
     atomicStore(&warm[vo + 2u], bitcast<u32>(v.z));
     atomicStore(&warm[vo + 3u], bitcast<u32>(v.w));
+  }
+  // Record per-rod-body normal impulse activity for next substep's weighted mass splitting.
+  if (HAS_CABLES == 1u && ROD_NB > 0u) {
+    for (var b = tid; b < NB; b += WG) { atomicStore(&sched[S_SHLIST + b], 0u); }
+    storageBarrier(); workgroupBarrier();
+    for (var i = tid; i < nc; i += WG) {
+      let ln = max(rows[i * ROWS + 6u].x, 0.0);
+      if (ln <= 0.0) { continue; }
+      let us = atomicLoad(&sched[S_RUNIT + i]);
+      let pk = atomicLoad(&sched[S_UKEY + us]);
+      let a = i32(pk & 0xffffu) - 1;
+      let b = i32(pk >> 16u) - 1;
+      let q = u32(min(ln, 50.0) * 1.0e7);
+      if (q > 0u) {
+        if (a >= 0 && body_kind(a) == 4u) { atomicAdd(&sched[S_SHLIST + u32(a)], q); }
+        if (b >= 0 && body_kind(b) == 4u) { atomicAdd(&sched[S_SHLIST + u32(b)], q); }
+      }
+    }
+    storageBarrier(); workgroupBarrier();
+    for (var rb = tid; rb < ROD_NB; rb += WG) {
+      let sb = statU[RU_SB + rb];
+      art[A_ROD_ACT + rb] = f32(atomicLoad(&sched[S_SHLIST + sb])) * 1.0e-7;
+    }
   }
   // Integrate (anchors need the start poses afterwards).
   if (PATCH == 1u) {

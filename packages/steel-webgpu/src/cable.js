@@ -22,6 +22,8 @@ export const CABLE_FLAG_INEXTENSIBLE = 1;
 export const CABLE_FLAG_EXTENSIBLE = 2;
 export const CABLE_FLAG_CLOSED = 4;
 export const CABLE_FLAG_PINNED_ROOT = 8;
+export const CABLE_FLAG_CHAIN = 16;
+export const CABLE_FLAG_SPATIAL = 32;
 
 // Default sleep thresholds (matching steel-metal cable sleeping).
 export const ROD_SLEEP_LIN_THRESH = 0.01;
@@ -1401,18 +1403,28 @@ export function compileRodTree(cables = [], bodies = [], joints = [], extra = {}
     artDofStart[a] = jointDofStart[j0];
     let hasInext = false;
     let hasExt = false;
+    let allSpatial = true;
+    let isChain = j1 > j0 && subtreeEnd[j0] === j1 - 1;
     for (let j = j0; j < j1; j++) {
       jointArticulation[j] = a;
       bodyArt[childBody[j]] = a;
-      if (jointType[j] === JOINT_CABLE) {
+      if (j > j0 && (parentBody[j] !== childBody[j - 1] || subtreeEnd[j] !== j1 - 1)) {
+        isChain = false;
+      }
+      const jt = jointType[j];
+      if (jt === JOINT_CABLE) {
         if (jointExtensible[j]) hasExt = true;
-        else hasInext = true;
+        else { hasInext = true; allSpatial = false; }
+      } else if (jt !== JT_FIXED && jt !== JT_FREE) {
+        allSpatial = false;
       }
     }
     let flags = 0;
     if (hasInext) flags |= CABLE_FLAG_INEXTENSIBLE;
     if (hasExt) flags |= CABLE_FLAG_EXTENSIBLE;
     if (closures.length > 0) flags |= CABLE_FLAG_CLOSED;
+    if (isChain) flags |= CABLE_FLAG_CHAIN;
+    if (hasExt && allSpatial) flags |= CABLE_FLAG_SPATIAL;
     artFlags[a] = flags;
   }
   artDofStart[articulationCount] = dofCount;
@@ -1591,21 +1603,89 @@ export function compileRodTree(cables = [], bodies = [], joints = [], extra = {}
     }
   }
 
+  // Build parallel chunk-scan plan for chain cables (fits <= 40 chunks in 1 solve WG wave).
+  const artChunkStart = new Uint32Array(Math.max(articulationCount, 1));
+  const artChunkCount = new Uint32Array(Math.max(articulationCount, 1));
+  const chunks = [];
+  const chunkable = [];
+  for (let a = 0; a < articulationCount; a++) {
+    const j0 = artJointStart[a];
+    const j1 = artJointEnd[a];
+    const rj0 = orderedJoints[j0];
+    const anchorSb = rj0?.rootAnchor && typeof rj0.rootAnchor.anchorSceneBody === 'number' ? rj0.rootAnchor.anchorSceneBody : -1;
+    if ((artFlags[a] & CABLE_FLAG_CHAIN) !== 0 && (j1 - j0) >= 12 && (anchorSb < 0 || jointDofCount[j0] === 0)) {
+      chunkable.push(a);
+    }
+  }
+  let chunk2Lvl = 0;
+  if (chunkable.length > 0 && chunkable.length <= 2) {
+    // Align each long cable to 5*g chunks (g in 2..5) on subgroup boundaries for 2-level subgroup-shuffle scans.
+    const maxGroupsPerArt = chunkable.length === 1 ? 5 : 4;
+    let allAligned = true;
+    const cand = [];
+    for (const a of chunkable) {
+      const j0 = artJointStart[a];
+      const j1 = artJointEnd[a];
+      const len = j1 - j0;
+      const g = Math.min(maxGroupsPerArt, Math.floor(len / 15));
+      if (g >= 2) {
+        cand.push({ a, j0, len, m: g * 5 });
+      } else {
+        allAligned = false;
+      }
+    }
+    if (allAligned && cand.length > 0) {
+      chunk2Lvl = 1;
+      for (const { a, j0, len, m } of cand) {
+        artChunkStart[a] = chunks.length;
+        artChunkCount[a] = m;
+        for (let k = 0; k < m; k++) {
+          const jLo = j0 + Math.floor((k * len) / m);
+          const jHi = j0 + Math.floor(((k + 1) * len) / m) - 1;
+          chunks.push({ artIdx: a, jLo, jHi, localIdx: k, artChunks: m });
+        }
+      }
+    }
+  }
+  if (chunks.length === 0 && chunkable.length > 0 && chunkable.length <= 20) {
+    const maxPerArt = Math.min(16, Math.max(2, Math.floor(40 / chunkable.length)));
+    for (const a of chunkable) {
+      const j0 = artJointStart[a];
+      const j1 = artJointEnd[a];
+      const len = j1 - j0;
+      const m = Math.min(maxPerArt, Math.floor(len / 4), 40 - chunks.length);
+      if (m < 2) continue;
+      artChunkStart[a] = chunks.length;
+      artChunkCount[a] = m;
+      for (let k = 0; k < m; k++) {
+        const jLo = j0 + Math.floor((k * len) / m);
+        const jHi = j0 + Math.floor(((k + 1) * len) / m) - 1;
+        chunks.push({ artIdx: a, jLo, jHi, localIdx: k, artChunks: m });
+      }
+    }
+  }
+  const chunkCount = chunks.length;
+  const chunkSlots = Math.max(chunkCount, 1);
+
   // Layout of rodStatU (u32 array):
-  //   Header (8 u32): [articulationCount, jointCount, bodyCount, dofCount, coordCount, closureCount, 0, 0]
-  //   RU_ART    (4 u32 per art): [jointStart, jointEnd, dofStart, flags]
-  //   RU_JOINT  (8 u32 per joint): [type, parentJoint+1, parentBody+1, childBody, dofStart, dofCount, coordStart, subtreeEnd]
-  //   RU_BJ     (bodyCount u32): bodyJoint[b] + 1
-  //   RU_SB     (bodyCount u32): global sceneBody index for each rod body b
-  //   RU_ANCHOR (max(articulationCount, 1) * 2 u32): [anchorSceneBody + 1, flags]
-  //   RU_CLOS   (max(closures.length, 1) * 4 u32): [artIdx, bodyB, kind, flags]
+  //   Header (8 u32): [articulationCount, jointCount, bodyCount, dofCount, coordCount, closureCount, chunkCount, 0]
+  //   RU_ART       (4 u32 per art): [jointStart, jointEnd, dofStart, flags]
+  //   RU_JOINT     (8 u32 per joint): [type, parentJoint+1, parentBody+1, childBody, dofStart, dofCount, coordStart, subtreeEnd]
+  //   RU_BJ        (bodyCount u32): bodyJoint[b] + 1
+  //   RU_SB        (bodyCount u32): global sceneBody index for each rod body b
+  //   RU_ANCHOR    (max(articulationCount, 1) * 2 u32): [anchorSceneBody + 1, flags]
+  //   RU_CLOS      (max(closures.length, 1) * 4 u32): [artIdx, bodyB, kind, flags]
+  //   RU_CHUNK_ART (max(articulationCount, 1) * 2 u32): [chunkStart, chunkCount]
+  //   RU_CHUNK     (max(chunkCount, 1) * 4 u32): [artIdx, jLo, jHi, localIdx | (artChunks << 16)]
   const RU_ART = 8;
   const RU_JOINT = RU_ART + articulationCount * 4;
   const RU_BJ = RU_JOINT + jointCount * 8;
   const RU_SB = RU_BJ + bodyCount;
   const RU_ANCHOR = RU_SB + bodyCount;
   const RU_CLOS = RU_ANCHOR + anchorCount * 2;
-  const rodStatU = new Uint32Array(Math.max(RU_CLOS + closSlots * 4, 8));
+  const RU_CHUNK_ART = RU_CLOS + closSlots * 4;
+  const RU_CHUNK = RU_CHUNK_ART + anchorCount * 2;
+  const rodStatU = new Uint32Array(Math.max(RU_CHUNK + chunkSlots * 4, 8));
   const sceneBody = new Int32Array(bodyCount);
   for (let b = 0; b < bodyCount; b++) {
     sceneBody[b] = rawBodies[b].sceneBody ?? b;
@@ -1616,6 +1696,7 @@ export function compileRodTree(cables = [], bodies = [], joints = [], extra = {}
   rodStatU[3] = dofCount;
   rodStatU[4] = coordCount;
   rodStatU[5] = closures.length;
+  rodStatU[6] = chunkCount;
   for (let a = 0; a < articulationCount; a++) {
     const o = RU_ART + a * 4;
     rodStatU[o + 0] = artJointStart[a];
@@ -1644,6 +1725,8 @@ export function compileRodTree(cables = [], bodies = [], joints = [], extra = {}
     const anchorSb = ra && typeof ra.anchorSceneBody === 'number' && ra.anchorSceneBody >= 0 ? ra.anchorSceneBody : -1;
     rodStatU[RU_ANCHOR + a * 2 + 0] = (anchorSb + 1) >>> 0;
     rodStatU[RU_ANCHOR + a * 2 + 1] = (ra?.flags ?? 0) >>> 0;
+    rodStatU[RU_CHUNK_ART + a * 2 + 0] = artChunkStart[a] >>> 0;
+    rodStatU[RU_CHUNK_ART + a * 2 + 1] = artChunkCount[a] >>> 0;
   }
   for (let c = 0; c < closures.length; c++) {
     const cl = closures[c];
@@ -1653,6 +1736,14 @@ export function compileRodTree(cables = [], bodies = [], joints = [], extra = {}
     rodStatU[o + 2] = (cl.type === 'world_clamp' ? 0 : 1) >>> 0;
     rodStatU[o + 3] = (cl.flags ?? 0) >>> 0;
   }
+  for (let c = 0; c < chunkCount; c++) {
+    const ch = chunks[c];
+    const o = RU_CHUNK + c * 4;
+    rodStatU[o + 0] = ch.artIdx >>> 0;
+    rodStatU[o + 1] = ch.jLo >>> 0;
+    rodStatU[o + 2] = ch.jHi >>> 0;
+    rodStatU[o + 3] = ((ch.localIdx & 0xffff) | ((ch.artChunks & 0xffff) << 16)) >>> 0;
+  }
 
   return {
     articulationCount,
@@ -1660,6 +1751,8 @@ export function compileRodTree(cables = [], bodies = [], joints = [], extra = {}
     bodyCount,
     dofCount,
     coordCount,
+    chunkCount,
+    chunk2Lvl,
     sceneBody,
     bodyArt,
     artJointStart: Int32Array.from(artJointStart),
@@ -1700,7 +1793,7 @@ export function compileRodTree(cables = [], bodies = [], joints = [], extra = {}
     closures,
     rodStatF,
     rodStatU,
-    layout: { RF_BODY, RF_JOINT, RF_ARM, RF_ANCHOR, RF_CLOS, RU_ART, RU_JOINT, RU_BJ, RU_SB, RU_ANCHOR, RU_CLOS },
+    layout: { RF_BODY, RF_JOINT, RF_ARM, RF_ANCHOR, RF_CLOS, RU_ART, RU_JOINT, RU_BJ, RU_SB, RU_ANCHOR, RU_CLOS, RU_CHUNK_ART, RU_CHUNK },
   };
 }
 

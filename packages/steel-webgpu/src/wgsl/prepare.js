@@ -33,15 +33,36 @@ export function prepareWGSL(C) {
     S_TMEM: 0,
     HAS_CABLES: 0,
     ROD_NA: 0,
+    ROD_NB: 0,
     ROD_NCLOS: 0,
     RU_ART: 0,
     RU_JOINT: 0,
+    RU_BJ: 0,
     RU_SB: 0,
+    RU_ANCHOR: 0,
     RU_CLOS: 0,
+    RU_CHUNK_ART: 0,
+    RU_CHUNK: 0,
+    ROD_NCHUNK: 0,
+    ROD_CHUNK_ON: 0,
+    ROD_CHUNK_LEVELS: 0,
+    ROD_CHUNK_2LVL: 0,
+    ROD_ALL_SPATIAL: 0,
+    ROD_SPLIT_SAME: 1,
+    ROD_SLEEP_ON: 0,
+    CTRL_KIND: 0,
+    A_ROD_QD: 0,
+    A_ROD_VHAT: 0,
+    A_ROD_TWIST: 0,
+    A_ROD_SLP: 0,
     A_ROD_REC: 0,
     A_ROD_ACC: 0,
     A_ROD_TOUCH: 0,
     A_ROD_RESP: 0,
+    A_ROD_RESP_EXACT: 0,
+    A_ROD_ACT: 0,
+    A_ROD_WGT: 0,
+    A_ROD_CHUNK: 0,
   });
   return (
     (C.SG ? 'enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n' : '') +
@@ -227,7 +248,424 @@ var<workgroup> wnc: u32;
 var<workgroup> wjsplit: array<atomic<u32>, NLP>;
 ${
   C.HAS_CABLES
+    ? C.SG32
+      ? /* wgsl */ `
+struct RodPRow6 { lo: vec3f, hi: vec3f };
+fn rod_p_r6_zero() -> RodPRow6 { return RodPRow6(vec3f(0.0), vec3f(0.0)); }
+fn rod_p_r6_load(base: u32) -> RodPRow6 {
+  return RodPRow6(
+    vec3f(art[base + 0u], art[base + 1u], art[base + 2u]),
+    vec3f(art[base + 3u], art[base + 4u], art[base + 5u]),
+  );
+}
+fn rod_p_r6_store(base: u32, m: RodPRow6) {
+  art[base + 0u] = m.lo.x; art[base + 1u] = m.lo.y; art[base + 2u] = m.lo.z;
+  art[base + 3u] = m.hi.x; art[base + 4u] = m.hi.y; art[base + 5u] = m.hi.z;
+}
+fn rod_p_r6_get(m: RodPRow6, idx: u32) -> f32 {
+  let lv = select(select(m.lo.z, m.lo.y, idx == 1u), m.lo.x, idx == 0u);
+  let hv = select(select(m.hi.z, m.hi.y, idx == 4u), m.hi.x, idx == 3u);
+  return select(hv, lv, idx < 3u);
+}
+fn rod_p_r6_matmul(a: RodPRow6, b: RodPRow6, bl: u32) -> RodPRow6 {
+  var lo = a.lo.x * subgroupShuffle(b.lo, bl + 0u);
+  var hi = a.lo.x * subgroupShuffle(b.hi, bl + 0u);
+  lo = fma(vec3f(a.lo.y), subgroupShuffle(b.lo, bl + 1u), lo);
+  hi = fma(vec3f(a.lo.y), subgroupShuffle(b.hi, bl + 1u), hi);
+  lo = fma(vec3f(a.lo.z), subgroupShuffle(b.lo, bl + 2u), lo);
+  hi = fma(vec3f(a.lo.z), subgroupShuffle(b.hi, bl + 2u), hi);
+  lo = fma(vec3f(a.hi.x), subgroupShuffle(b.lo, bl + 3u), lo);
+  hi = fma(vec3f(a.hi.x), subgroupShuffle(b.hi, bl + 3u), hi);
+  lo = fma(vec3f(a.hi.y), subgroupShuffle(b.lo, bl + 4u), lo);
+  hi = fma(vec3f(a.hi.y), subgroupShuffle(b.hi, bl + 4u), hi);
+  lo = fma(vec3f(a.hi.z), subgroupShuffle(b.lo, bl + 5u), lo);
+  hi = fma(vec3f(a.hi.z), subgroupShuffle(b.hi, bl + 5u), hi);
+  return RodPRow6(lo, hi);
+}
+fn rod_p_r6_transpose(a: RodPRow6, r: u32, bl: u32) -> RodPRow6 {
+  let v0 = rod_p_r6_get(a, r);
+  let v1 = subgroupShuffle(rod_p_r6_get(a, (r + 1u) % 6u), bl + (r + 5u) % 6u);
+  let v2 = subgroupShuffle(rod_p_r6_get(a, (r + 2u) % 6u), bl + (r + 4u) % 6u);
+  let v3 = subgroupShuffle(rod_p_r6_get(a, (r + 3u) % 6u), bl + (r + 3u) % 6u);
+  let v4 = subgroupShuffle(rod_p_r6_get(a, (r + 4u) % 6u), bl + (r + 2u) % 6u);
+  let v5 = subgroupShuffle(rod_p_r6_get(a, (r + 5u) % 6u), bl + (r + 1u) % 6u);
+  let v = RodPRow6(vec3f(v0, v1, v2), vec3f(v3, v4, v5));
+  return RodPRow6(
+    vec3f(rod_p_r6_get(v, r), rod_p_r6_get(v, (r + 5u) % 6u), rod_p_r6_get(v, (r + 4u) % 6u)),
+    vec3f(rod_p_r6_get(v, (r + 3u) % 6u), rod_p_r6_get(v, (r + 2u) % 6u), rod_p_r6_get(v, (r + 1u) % 6u)),
+  );
+}
+fn rod_p_r6_sym(m: RodPRow6, r: u32, bl: u32) -> RodPRow6 {
+  let mt = rod_p_r6_transpose(m, r, bl);
+  return RodPRow6(0.5 * (m.lo + mt.lo), 0.5 * (m.hi + mt.hi));
+}
+fn rod_p_r6_shuf(m: RodPRow6, src_slot: u32, r: u32) -> RodPRow6 {
+  return RodPRow6(subgroupShuffle(m.lo, src_slot * 6u + r), subgroupShuffle(m.hi, src_slot * 6u + r));
+}
+fn rod_p_r6_sw(rec_base: u32, dc: u32, r: u32, bl: u32) -> RodPRow6 {
+  if (dc == 0u) { return rod_p_r6_zero(); }
+  let rowW = rod_p_r6_load(rec_base + 36u + r * 6u);
+  if (ROD_ALL_SPATIAL == 1u && dc == 6u) {
+    // World-frame spatial path stores SW = -M_inv directly in rec_base + 36 (0 shuffles, 0 FMAs!).
+    return rowW;
+  }
+  if (dc == 6u) {
+    // Orthogonal block-diagonal S = blockdiag(Rp, Rp): only 3 nonzeros & 6 vec3f shuffles.
+    let half = select(0u, 3u, r >= 3u);
+    let so = rec_base + 72u + r * 6u + half;
+    let s0 = art[so]; let s1 = art[so + 1u]; let s2 = art[so + 2u];
+    let lo = fma(vec3f(s2), subgroupShuffle(rowW.lo, bl + half + 2u),
+             fma(vec3f(s1), subgroupShuffle(rowW.lo, bl + half + 1u),
+                 s0 * subgroupShuffle(rowW.lo, bl + half)));
+    let hi = fma(vec3f(s2), subgroupShuffle(rowW.hi, bl + half + 2u),
+             fma(vec3f(s1), subgroupShuffle(rowW.hi, bl + half + 1u),
+                 s0 * subgroupShuffle(rowW.hi, bl + half)));
+    return RodPRow6(lo, hi);
+  }
+  return rod_p_r6_matmul(rod_p_r6_load(rec_base + 72u + r * 6u), rowW, bl);
+}
+
+// Activity-weighted mass-split 6x6 cable body response (and unsplit exact R_exact when reg > 0),
+// zero-barrier SG32 Row6 implementation matching Newton SolverSteel compute_propagation_body_split_weight.
+fn rod_build_split_response(tid: u32) {
+  for (var cl = tid; cl < ROD_NCLOS; cl += WG) {
+    let cb = statU[RU_CLOS + cl * 4u + 1u];
+    atomicOr(&wlinkhit[statU[RU_SB + cb]], 2u);
+  }
+  workgroupBarrier();
+  for (var a = tid; a < ROD_NA; a += WG) {
+    let j_start = statU[RU_ART + a * 4u];
+    let j_end = statU[RU_ART + a * 4u + 1u];
+    var top_act = 0.0;
+    var top_pen = 0.0;
+    for (var j = j_start; j < j_end; j++) {
+      let child = statU[RU_JOINT + j * 8u + 3u];
+      art[A_ROD_ACC + child * 48u] = 0.0;
+      art[A_ROD_ACC + child * 48u + 1u] = 0.0;
+      let hit = atomicLoad(&wlinkhit[statU[RU_SB + child]]);
+      if (hit != 0u) {
+        top_act = max(top_act, art[A_ROD_ACT + child]);
+        top_pen = max(top_pen, f32(hit >> 2u) * 1.0e-6);
+      }
+    }
+    var any_hit = false;
+    for (var jj = j_end; jj > j_start; jj--) {
+      let j = jj - 1u;
+      let parent = i32(statU[RU_JOINT + j * 8u + 2u]) - 1;
+      let child = statU[RU_JOINT + j * 8u + 3u];
+      let hit = atomicLoad(&wlinkhit[statU[RU_SB + child]]);
+      var w_b = 1.0;
+      if (hit != 0u) {
+        // World clamps (bit 1) get full weight 16; contacts combine impulse activity (Newton
+        // compute_propagation_body_split_weight) with current penetration urgency so sudden new
+        // impacts are not starved at w_b = 1 while already-loaded contacts carry high activity.
+        let act_f = select(0.0, select(art[A_ROD_ACT + child], top_act, (hit & 2u) != 0u) / top_act, top_act > 0.0);
+        let pen_m = f32(hit >> 2u) * 1.0e-6;
+        let pen_f = select(0.0, pen_m / max(top_pen, 0.002), pen_m > 0.0);
+        let urgency = select(max(act_f, pen_f), 1.0, (hit & 2u) != 0u);
+        w_b = 1.0 + round(15.0 * clamp(urgency, 0.0, 1.0));
+      }
+      art[A_ROD_WGT + child] = w_b;
+      let share = select(0.0, w_b, hit != 0u) + art[A_ROD_ACC + child * 48u];
+      art[A_ROD_ACC + child * 48u + 1u] = share;
+      if (share > 0.5) { any_hit = true; }
+      if (parent >= 0) {
+        art[A_ROD_ACC + u32(parent) * 48u] += share;
+      }
+    }
+    art[A_ROD_TOUCH + a] = select(0.0, 1.0, any_hit);
+  }
+  storageBarrier(); workgroupBarrier();
+
+  let sg_idx = tid >> 5u;
+  let sg_lane = tid & 31u;
+  let slot = sg_lane / 6u;
+  let r = sg_lane - slot * 6u;
+  let bl = slot * 6u;
+  let cables_per_wave = (WG >> 5u) * 5u;
+  let need_exact = (P.reg > 0.0) || (HERTZ == 1u) || (ROD_SPLIT_SAME == 0u);
+${
+  C.ROD_CHUNK_ON
     ? /* wgsl */ `
+  // Parallel 3-phase chunked prefix scan (2-level 5x5 subgroup-shuffle or 1-level Kogge-Stone).
+  let cid_p = sg_idx * 5u + slot;
+  let s_cl = min(slot, 4u);
+  var ch_act = false;
+  var ch_lo = 0u;
+  var ch_hi = 0u;
+  var ch_idx = 0u;
+  var ch_cnt = 0u;
+  var ch_hi_body = 0u;
+  if (slot < 5u && cid_p < ROD_NCHUNK) {
+    let co = RU_CHUNK + cid_p * 4u;
+    let a = statU[co];
+    if (art[A_ROD_TOUCH + a] > 0.5) {
+      ch_act = true;
+      ch_lo = statU[co + 1u];
+      ch_hi = statU[co + 2u];
+      let cmeta = statU[co + 3u];
+      ch_idx = cmeta & 0xffffu;
+      ch_cnt = cmeta >> 16u;
+      ch_hi_body = statU[RU_JOINT + ch_hi * 8u + 3u];
+    }
+  }
+  // Phase 1: chunk 0 computes final responses [ch_lo..ch_hi]; interior chunks 1..m-2 compute local Ns_c.
+  var p2_Rs = rod_p_r6_zero();
+  var p2_Re = rod_p_r6_zero();
+  if (ch_act && (ch_idx + 1u < ch_cnt)) {
+    for (var j = ch_lo; j <= ch_hi; j++) {
+      let child = statU[RU_JOINT + j * 8u + 3u];
+      let dc = statU[RU_JOINT + j * 8u + 5u];
+      let rec_base = A_ROD_REC + j * 148u;
+      let rowSW = rod_p_r6_sw(rec_base, dc, r, bl);
+      let wgt = max(art[A_ROD_ACC + child * 48u + 1u], 1.0);
+      var rowRs = RodPRow6(-wgt * rowSW.lo, -wgt * rowSW.hi);
+      var rowRe = RodPRow6(-rowSW.lo, -rowSW.hi);
+      if (j > ch_lo) {
+        let rowB = rod_p_r6_load(rec_base + r * 6u);
+        let rowBT = rod_p_r6_transpose(rowB, r, bl);
+        let rowBtRpB = rod_p_r6_matmul(rod_p_r6_matmul(rowBT, p2_Rs, bl), rowB, bl);
+        rowRs = RodPRow6(rowBtRpB.lo - wgt * rowSW.lo, rowBtRpB.hi - wgt * rowSW.hi);
+        if (need_exact) {
+          let rowBtReB = rod_p_r6_matmul(rod_p_r6_matmul(rowBT, p2_Re, bl), rowB, bl);
+          rowRe = RodPRow6(rowBtReB.lo - rowSW.lo, rowBtReB.hi - rowSW.hi);
+        }
+      }
+      p2_Rs = rod_p_r6_sym(rowRs, r, bl);
+      if (need_exact) { p2_Re = rod_p_r6_sym(rowRe, r, bl); }
+      if (ch_idx == 0u || (ROD_CHUNK_2LVL == 0u && j == ch_hi)) {
+        rod_p_r6_store(A_ROD_RESP + child * 36u + r * 6u, p2_Rs);
+        if (need_exact) { rod_p_r6_store(A_ROD_RESP_EXACT + child * 36u + r * 6u, p2_Re); }
+      }
+    }
+  }
+${
+  C.ROD_CHUNK_2LVL
+    ? /* wgsl */ `
+  // Phase 2a: Intra-subgroup 5-chunk matrix scan via subgroupShuffle (0 storage/workgroup barriers!).
+  let src1_s = rod_p_r6_shuf(p2_Rs, select(0u, s_cl - 1u, s_cl > 0u), r);
+  let src1_e = rod_p_r6_shuf(p2_Re, select(0u, s_cl - 1u, s_cl > 0u), r);
+  if (ch_act && slot >= 1u && (ch_idx + 1u < ch_cnt)) {
+    let rowM = rod_p_r6_load(A_ROD_CHUNK + cid_p * 180u + 0u + r * 6u);
+    let rowMT = rod_p_r6_transpose(rowM, r, bl);
+    let prodS = rod_p_r6_matmul(rod_p_r6_matmul(rowMT, src1_s, bl), rowM, bl);
+    p2_Rs = rod_p_r6_sym(RodPRow6(p2_Rs.lo + prodS.lo, p2_Rs.hi + prodS.hi), r, bl);
+    if (need_exact) {
+      let prodE = rod_p_r6_matmul(rod_p_r6_matmul(rowMT, src1_e, bl), rowM, bl);
+      p2_Re = rod_p_r6_sym(RodPRow6(p2_Re.lo + prodE.lo, p2_Re.hi + prodE.hi), r, bl);
+    }
+  }
+  let src2_s = rod_p_r6_shuf(p2_Rs, select(0u, s_cl - 2u, s_cl >= 2u), r);
+  let src2_e = rod_p_r6_shuf(p2_Re, select(0u, s_cl - 2u, s_cl >= 2u), r);
+  if (ch_act && slot >= 2u && (ch_idx + 1u < ch_cnt)) {
+    let rowM = rod_p_r6_load(A_ROD_CHUNK + (cid_p - 1u) * 180u + 36u + r * 6u);
+    let rowMT = rod_p_r6_transpose(rowM, r, bl);
+    let prodS = rod_p_r6_matmul(rod_p_r6_matmul(rowMT, src2_s, bl), rowM, bl);
+    p2_Rs = rod_p_r6_sym(RodPRow6(p2_Rs.lo + prodS.lo, p2_Rs.hi + prodS.hi), r, bl);
+    if (need_exact) {
+      let prodE = rod_p_r6_matmul(rod_p_r6_matmul(rowMT, src2_e, bl), rowM, bl);
+      p2_Re = rod_p_r6_sym(RodPRow6(p2_Re.lo + prodE.lo, p2_Re.hi + prodE.hi), r, bl);
+    }
+  }
+  let src4_s = rod_p_r6_shuf(p2_Rs, 0u, r);
+  let src4_e = rod_p_r6_shuf(p2_Re, 0u, r);
+  if (ch_act && slot == 4u && (ch_idx + 1u < ch_cnt)) {
+    let rowM = rod_p_r6_load(A_ROD_CHUNK + (cid_p - 3u) * 180u + 72u + r * 6u);
+    let rowMT = rod_p_r6_transpose(rowM, r, bl);
+    let prodS = rod_p_r6_matmul(rod_p_r6_matmul(rowMT, src4_s, bl), rowM, bl);
+    p2_Rs = rod_p_r6_sym(RodPRow6(p2_Rs.lo + prodS.lo, p2_Rs.hi + prodS.hi), r, bl);
+    if (need_exact) {
+      let prodE = rod_p_r6_matmul(rod_p_r6_matmul(rowMT, src4_e, bl), rowM, bl);
+      p2_Re = rod_p_r6_sym(RodPRow6(p2_Re.lo + prodE.lo, p2_Re.hi + prodE.hi), r, bl);
+    }
+  }
+  if (ch_act && (ch_idx + 1u < ch_cnt)) {
+    rod_p_r6_store(A_ROD_RESP + ch_hi_body * 36u + r * 6u, p2_Rs);
+    if (need_exact) { rod_p_r6_store(A_ROD_RESP_EXACT + ch_hi_body * 36u + r * 6u, p2_Re); }
+  }
+  storageBarrier(); workgroupBarrier();
+
+  // Phase 2b: Superchunk matrix scan in 1 subgroup per cable (0 extra barriers!).
+  for (var a_g = sg_idx; a_g < ROD_NA; a_g += (WG >> 5u)) {
+    if (art[A_ROD_TOUCH + a_g] <= 0.5) { continue; }
+    let m_g = statU[RU_CHUNK_ART + a_g * 2u + 1u];
+    if (m_g < 10u) { continue; }
+    let c0_g = statU[RU_CHUNK_ART + a_g * 2u];
+    let g_cnt = m_g / 5u;
+    var end_body = 0u;
+    var g_Rs = rod_p_r6_zero();
+    var g_Re = rod_p_r6_zero();
+    if (slot < 5u && slot + 1u < g_cnt) {
+      end_body = statU[RU_JOINT + statU[RU_CHUNK + (c0_g + slot * 5u + 4u) * 4u + 2u] * 8u + 3u];
+      g_Rs = rod_p_r6_load(A_ROD_RESP + end_body * 36u + r * 6u);
+      if (need_exact) { g_Re = rod_p_r6_load(A_ROD_RESP_EXACT + end_body * 36u + r * 6u); }
+    }
+    let g1_s = rod_p_r6_shuf(g_Rs, select(0u, s_cl - 1u, s_cl > 0u), r);
+    let g1_e = rod_p_r6_shuf(g_Re, select(0u, s_cl - 1u, s_cl > 0u), r);
+    if (slot < 5u && slot >= 1u && slot + 1u < g_cnt) {
+      let rowM = rod_p_r6_load(A_ROD_CHUNK + (c0_g + slot * 5u) * 180u + 72u + r * 6u);
+      let rowMT = rod_p_r6_transpose(rowM, r, bl);
+      let prodS = rod_p_r6_matmul(rod_p_r6_matmul(rowMT, g1_s, bl), rowM, bl);
+      g_Rs = rod_p_r6_sym(RodPRow6(g_Rs.lo + prodS.lo, g_Rs.hi + prodS.hi), r, bl);
+      if (need_exact) {
+        let prodE = rod_p_r6_matmul(rod_p_r6_matmul(rowMT, g1_e, bl), rowM, bl);
+        g_Re = rod_p_r6_sym(RodPRow6(g_Re.lo + prodE.lo, g_Re.hi + prodE.hi), r, bl);
+      }
+    }
+    let g2_s = rod_p_r6_shuf(g_Rs, select(0u, s_cl - 2u, s_cl >= 2u), r);
+    let g2_e = rod_p_r6_shuf(g_Re, select(0u, s_cl - 2u, s_cl >= 2u), r);
+    if (slot < 5u && slot >= 2u && slot + 1u < g_cnt) {
+      let rowM = rod_p_r6_load(A_ROD_CHUNK + (c0_g + (slot - 1u) * 5u) * 180u + 144u + r * 6u);
+      let rowMT = rod_p_r6_transpose(rowM, r, bl);
+      let prodS = rod_p_r6_matmul(rod_p_r6_matmul(rowMT, g2_s, bl), rowM, bl);
+      g_Rs = rod_p_r6_sym(RodPRow6(g_Rs.lo + prodS.lo, g_Rs.hi + prodS.hi), r, bl);
+      if (need_exact) {
+        let prodE = rod_p_r6_matmul(rod_p_r6_matmul(rowMT, g2_e, bl), rowM, bl);
+        g_Re = rod_p_r6_sym(RodPRow6(g_Re.lo + prodE.lo, g_Re.hi + prodE.hi), r, bl);
+      }
+    }
+    if (slot < 5u && slot >= 1u && slot + 1u < g_cnt) {
+      rod_p_r6_store(A_ROD_RESP + end_body * 36u + r * 6u, g_Rs);
+      if (need_exact) { rod_p_r6_store(A_ROD_RESP_EXACT + end_body * 36u + r * 6u, g_Re); }
+    }
+  }
+  storageBarrier(); workgroupBarrier();
+
+  // Phase 3: parallel per-chunk finish for chunks 1..m-1 (fuses superchunk inflow + updates prev_ch!).
+  if (ch_act && ch_idx > 0u) {
+    let j_end_p3 = select(ch_hi, ch_hi + 1u, ch_idx + 1u == ch_cnt);
+    let prev_ch = statU[RU_JOINT + (ch_lo - 1u) * 8u + 3u];
+    var prev_Rs = rod_p_r6_load(A_ROD_RESP + prev_ch * 36u + r * 6u);
+    var prev_Re = rod_p_r6_zero();
+    if (need_exact) { prev_Re = rod_p_r6_load(A_ROD_RESP_EXACT + prev_ch * 36u + r * 6u); }
+    if (slot > 0u && ch_idx >= 5u) {
+      let grp_prev_body = statU[RU_JOINT + statU[RU_CHUNK + (cid_p - slot - 1u) * 4u + 2u] * 8u + 3u];
+      let rowM = rod_p_r6_load(A_ROD_CHUNK + (cid_p - 1u) * 180u + 108u + r * 6u);
+      let rowMT = rod_p_r6_transpose(rowM, r, bl);
+      let gRs = rod_p_r6_load(A_ROD_RESP + grp_prev_body * 36u + r * 6u);
+      let prodS = rod_p_r6_matmul(rod_p_r6_matmul(rowMT, gRs, bl), rowM, bl);
+      prev_Rs = rod_p_r6_sym(RodPRow6(prev_Rs.lo + prodS.lo, prev_Rs.hi + prodS.hi), r, bl);
+      rod_p_r6_store(A_ROD_RESP + prev_ch * 36u + r * 6u, prev_Rs);
+      if (need_exact) {
+        let gRe = rod_p_r6_load(A_ROD_RESP_EXACT + grp_prev_body * 36u + r * 6u);
+        let prodE = rod_p_r6_matmul(rod_p_r6_matmul(rowMT, gRe, bl), rowM, bl);
+        prev_Re = rod_p_r6_sym(RodPRow6(prev_Re.lo + prodE.lo, prev_Re.hi + prodE.hi), r, bl);
+        rod_p_r6_store(A_ROD_RESP_EXACT + prev_ch * 36u + r * 6u, prev_Re);
+      }
+    }`
+    : /* wgsl */ `
+  storageBarrier(); workgroupBarrier();
+
+  // Phase 2: Parallel log2(M)-step Kogge-Stone matrix scan R[k] += P_s[k-d+1]^T * R[k-d] * P_s[k-d+1].
+  for (var s = 0u; s < ROD_CHUNK_LEVELS; s++) {
+    let d = 1u << s;
+    let do_upd = ch_act && (ch_idx + 1u < ch_cnt) && (ch_idx >= d);
+    if (do_upd) {
+      let ch_src = statU[RU_JOINT + statU[RU_CHUNK + (cid_p - d) * 4u + 2u] * 8u + 3u];
+      let rowM = rod_p_r6_load(A_ROD_CHUNK + (cid_p - d + 1u) * 180u + s * 36u + r * 6u);
+      let rowMT = rod_p_r6_transpose(rowM, r, bl);
+      let src_Rs = rod_p_r6_load(A_ROD_RESP + ch_src * 36u + r * 6u);
+      let prodS = rod_p_r6_matmul(rod_p_r6_matmul(rowMT, src_Rs, bl), rowM, bl);
+      p2_Rs = rod_p_r6_sym(RodPRow6(p2_Rs.lo + prodS.lo, p2_Rs.hi + prodS.hi), r, bl);
+      if (need_exact) {
+        let src_Re = rod_p_r6_load(A_ROD_RESP_EXACT + ch_src * 36u + r * 6u);
+        let prodE = rod_p_r6_matmul(rod_p_r6_matmul(rowMT, src_Re, bl), rowM, bl);
+        p2_Re = rod_p_r6_sym(RodPRow6(p2_Re.lo + prodE.lo, p2_Re.hi + prodE.hi), r, bl);
+      }
+    }
+    storageBarrier(); workgroupBarrier();
+    if (do_upd) {
+      rod_p_r6_store(A_ROD_RESP + ch_hi_body * 36u + r * 6u, p2_Rs);
+      if (need_exact) { rod_p_r6_store(A_ROD_RESP_EXACT + ch_hi_body * 36u + r * 6u, p2_Re); }
+    }
+    storageBarrier(); workgroupBarrier();
+  }
+
+  // Phase 3: parallel per-chunk finish for chunks 1..m-1 (interior chunks stop at ch_hi - 1).
+  if (ch_act && ch_idx > 0u) {
+    let j_end_p3 = select(ch_hi, ch_hi + 1u, ch_idx + 1u == ch_cnt);
+    let prev_ch = statU[RU_JOINT + (ch_lo - 1u) * 8u + 3u];
+    var prev_Rs = rod_p_r6_load(A_ROD_RESP + prev_ch * 36u + r * 6u);
+    var prev_Re = rod_p_r6_zero();
+    if (need_exact) { prev_Re = rod_p_r6_load(A_ROD_RESP_EXACT + prev_ch * 36u + r * 6u); }`
+}
+    for (var j = ch_lo; j < j_end_p3; j++) {
+      let child = statU[RU_JOINT + j * 8u + 3u];
+      let dc = statU[RU_JOINT + j * 8u + 5u];
+      let rec_base = A_ROD_REC + j * 148u;
+      let rowB = rod_p_r6_load(rec_base + r * 6u);
+      let rowBT = rod_p_r6_transpose(rowB, r, bl);
+      let rowSW = rod_p_r6_sw(rec_base, dc, r, bl);
+      let wgt = max(art[A_ROD_ACC + child * 48u + 1u], 1.0);
+      let rowBtRpB = rod_p_r6_matmul(rod_p_r6_matmul(rowBT, prev_Rs, bl), rowB, bl);
+      prev_Rs = rod_p_r6_sym(RodPRow6(rowBtRpB.lo - wgt * rowSW.lo, rowBtRpB.hi - wgt * rowSW.hi), r, bl);
+      rod_p_r6_store(A_ROD_RESP + child * 36u + r * 6u, prev_Rs);
+      if (need_exact) {
+        let rowBtReB = rod_p_r6_matmul(rod_p_r6_matmul(rowBT, prev_Re, bl), rowB, bl);
+        prev_Re = rod_p_r6_sym(RodPRow6(rowBtReB.lo - rowSW.lo, rowBtReB.hi - rowSW.hi), r, bl);
+        rod_p_r6_store(A_ROD_RESP_EXACT + child * 36u + r * 6u, prev_Re);
+      }
+    }
+  }
+  storageBarrier(); workgroupBarrier();
+`
+    : ''
+}
+  // Serial fallback for non-chunked articulations (branched trees, short cables, or ROD_CHUNK_ON == 0).
+  if (slot < 5u) {
+    for (var a = sg_idx * 5u + slot; a < ROD_NA; a += cables_per_wave) {
+      if (art[A_ROD_TOUCH + a] <= 0.5) { continue; }
+      if (ROD_CHUNK_ON == 1u && statU[RU_CHUNK_ART + a * 2u + 1u] >= 2u) { continue; }
+      let j_start = statU[RU_ART + a * 4u];
+      let j_end = statU[RU_ART + a * 4u + 1u];
+      var prev_child: i32 = -1;
+      var prev_Rs = rod_p_r6_zero();
+      var prev_Re = rod_p_r6_zero();
+      for (var j = j_start; j < j_end; j++) {
+        let parent = i32(statU[RU_JOINT + j * 8u + 2u]) - 1;
+        let child = statU[RU_JOINT + j * 8u + 3u];
+        let dc = statU[RU_JOINT + j * 8u + 5u];
+        let rec_base = A_ROD_REC + j * 148u;
+        let rowSW = rod_p_r6_sw(rec_base, dc, r, bl);
+        let wgt = max(art[A_ROD_ACC + child * 48u + 1u], 1.0);
+        var rowRs = RodPRow6(-wgt * rowSW.lo, -wgt * rowSW.hi);
+        var rowRe = RodPRow6(-rowSW.lo, -rowSW.hi);
+        if (parent >= 0) {
+          let rowB = rod_p_r6_load(rec_base + r * 6u);
+          let rowBT = rod_p_r6_transpose(rowB, r, bl);
+          var rowRp = prev_Rs;
+          if (parent != prev_child) { rowRp = rod_p_r6_load(A_ROD_RESP + u32(parent) * 36u + r * 6u); }
+          let rowBtRpB = rod_p_r6_matmul(rod_p_r6_matmul(rowBT, rowRp, bl), rowB, bl);
+          rowRs = RodPRow6(rowBtRpB.lo - wgt * rowSW.lo, rowBtRpB.hi - wgt * rowSW.hi);
+          if (need_exact) {
+            var rowRep = prev_Re;
+            if (parent != prev_child) { rowRep = rod_p_r6_load(A_ROD_RESP_EXACT + u32(parent) * 36u + r * 6u); }
+            let rowBtReB = rod_p_r6_matmul(rod_p_r6_matmul(rowBT, rowRep, bl), rowB, bl);
+            rowRe = RodPRow6(rowBtReB.lo - rowSW.lo, rowBtReB.hi - rowSW.hi);
+          }
+        }
+        let rowRsSym = rod_p_r6_sym(rowRs, r, bl);
+        rod_p_r6_store(A_ROD_RESP + child * 36u + r * 6u, rowRsSym);
+        prev_Rs = rowRsSym;
+        if (need_exact) {
+          let rowReSym = rod_p_r6_sym(rowRe, r, bl);
+          rod_p_r6_store(A_ROD_RESP_EXACT + child * 36u + r * 6u, rowReSym);
+          prev_Re = rowReSym;
+        }
+        prev_child = i32(child);
+      }
+    }
+  }
+  storageBarrier(); workgroupBarrier();
+  // Divide each body's split response by its activity weight w_b (Newton scale_propagation_split_response).
+  for (var i = tid; i < ROD_NB * 36u; i += WG) {
+    let w_b = art[A_ROD_WGT + i / 36u];
+    if (w_b > 1.0) { art[A_ROD_RESP + i] /= w_b; }
+  }
+  storageBarrier(); workgroupBarrier();
+}
+`
+      : /* wgsl */ `
 var<workgroup> wRodMat: array<f32, 360>;
 var<workgroup> wRodMaxAtomic: atomic<u32>;
 var<workgroup> wRodMaxVal: u32;
@@ -278,30 +716,47 @@ fn rod_p_symmetrize(active60: bool, slot: u32, r: u32, rowM: array<f32, 6>) -> a
   return out;
 }
 
-// Mass-split 6x6 cable body response R_split[child] = B^T * R_split[parent] * B + wgt * (-S * W),
-// matching steel-metal RodTree.metal steel_rod_aba_response so simultaneous contacts across a cable
-// converge without overshoot or oscillation.
+// Activity-weighted mass-split 6x6 cable body response (and unsplit R_exact when reg > 0).
 fn rod_build_split_response(tid: u32) {
   for (var cl = tid; cl < ROD_NCLOS; cl += WG) {
     let cb = statU[RU_CLOS + cl * 4u + 1u];
-    atomicStore(&wlinkhit[statU[RU_SB + cb]], 1u);
+    atomicOr(&wlinkhit[statU[RU_SB + cb]], 2u);
   }
   workgroupBarrier();
   for (var a = tid; a < ROD_NA; a += WG) {
     let j_start = statU[RU_ART + a * 4u];
     let j_end = statU[RU_ART + a * 4u + 1u];
+    var top_act = 0.0;
+    var top_pen = 0.0;
     for (var j = j_start; j < j_end; j++) {
       let child = statU[RU_JOINT + j * 8u + 3u];
       art[A_ROD_ACC + child * 48u] = 0.0;
       art[A_ROD_ACC + child * 48u + 1u] = 0.0;
+      let hit = atomicLoad(&wlinkhit[statU[RU_SB + child]]);
+      if (hit != 0u) {
+        top_act = max(top_act, art[A_ROD_ACT + child]);
+        top_pen = max(top_pen, f32(hit >> 2u) * 1.0e-6);
+      }
     }
     var any_hit = false;
     for (var jj = j_end; jj > j_start; jj--) {
       let j = jj - 1u;
       let parent = i32(statU[RU_JOINT + j * 8u + 2u]) - 1;
       let child = statU[RU_JOINT + j * 8u + 3u];
-      let csb = statU[RU_SB + child];
-      let share = f32(atomicLoad(&wlinkhit[csb])) + art[A_ROD_ACC + child * 48u];
+      let hit = atomicLoad(&wlinkhit[statU[RU_SB + child]]);
+      var w_b = 1.0;
+      if (hit != 0u) {
+        // World clamps (bit 1) get full weight 16; contacts combine impulse activity (Newton
+        // compute_propagation_body_split_weight) with current penetration urgency so sudden new
+        // impacts are not starved at w_b = 1 while already-loaded contacts carry high activity.
+        let act_f = select(0.0, select(art[A_ROD_ACT + child], top_act, (hit & 2u) != 0u) / top_act, top_act > 0.0);
+        let pen_m = f32(hit >> 2u) * 1.0e-6;
+        let pen_f = select(0.0, pen_m / max(top_pen, 0.002), pen_m > 0.0);
+        let urgency = select(max(act_f, pen_f), 1.0, (hit & 2u) != 0u);
+        w_b = 1.0 + round(15.0 * clamp(urgency, 0.0, 1.0));
+      }
+      art[A_ROD_WGT + child] = w_b;
+      let share = select(0.0, w_b, hit != 0u) + art[A_ROD_ACC + child * 48u];
       art[A_ROD_ACC + child * 48u + 1u] = share;
       if (share > 0.5) { any_hit = true; }
       if (parent >= 0) {
@@ -314,6 +769,7 @@ fn rod_build_split_response(tid: u32) {
   let active60 = tid < 60u;
   let slot = tid / 6u;
   let r = tid % 6u;
+  let need_exact = (P.reg > 0.0) || (HERTZ == 1u) || (ROD_SPLIT_SAME == 0u);
   for (var a_base = 0u; a_base < ROD_NA; a_base += 10u) {
     let a = a_base + slot;
     var j_start = 0u;
@@ -339,6 +795,7 @@ fn rod_build_split_response(tid: u32) {
       var rowW: array<f32, 6>;
       var rowS: array<f32, 6>;
       var rowRp: array<f32, 6>;
+      var rowRep: array<f32, 6>;
       var wgt = 1.0;
       if (valid) {
         let j = j_start + step;
@@ -353,6 +810,10 @@ fn rod_build_split_response(tid: u32) {
         if (parent >= 0) {
           let resp_p = A_ROD_RESP + u32(parent) * 36u;
           for (var c = 0u; c < 6u; c++) { rowRp[c] = art[resp_p + r * 6u + c]; }
+          if (need_exact) {
+            let ex_p = A_ROD_RESP_EXACT + u32(parent) * 36u;
+            for (var c = 0u; c < 6u; c++) { rowRep[c] = art[ex_p + r * 6u + c]; }
+          }
         }
         wgt = max(art[A_ROD_ACC + child * 48u + 1u], 1.0);
       }
@@ -370,7 +831,27 @@ fn rod_build_split_response(tid: u32) {
         let resp_c = A_ROD_RESP + child * 36u;
         for (var c = 0u; c < 6u; c++) { art[resp_c + r * 6u + c] = rowRsSym[c]; }
       }
+      if (need_exact) {
+        let rowBtRe = rod_p_matmul_AT(active60, slot, r, rowB, rowRep);
+        let rowBtReB = rod_p_matmul(active60, slot, r, rowBtRe, rowB);
+        var rowRe: array<f32, 6>;
+        if (valid) {
+          for (var c = 0u; c < 6u; c++) {
+            rowRe[c] = select(0.0, rowBtReB[c], parent >= 0) - rowSW[c];
+          }
+        }
+        let rowReSym = rod_p_symmetrize(active60, slot, r, rowRe);
+        if (valid) {
+          let ex_c = A_ROD_RESP_EXACT + child * 36u;
+          for (var c = 0u; c < 6u; c++) { art[ex_c + r * 6u + c] = rowReSym[c]; }
+        }
+      }
     }
+  }
+  storageBarrier(); workgroupBarrier();
+  for (var i = tid; i < ROD_NB * 36u; i += WG) {
+    let w_b = art[A_ROD_WGT + i / 36u];
+    if (w_b > 1.0) { art[A_ROD_RESP + i] /= w_b; }
   }
   storageBarrier(); workgroupBarrier();
 }
@@ -409,9 +890,21 @@ ${
 `
 }
 // Body response: twist change for a unit (force, torque) impulse.
-// As body_response, with a link's unsplit (exact tree) response.
+// As body_response, with a link's or cable body's unsplit (exact tree) response.
 fn body_response_unsplit(b: i32, f: vec3f, t: vec3f) -> array<vec3f, 2> {
-  if (b < 0 || body_kind(b) != 2u) { return body_response(b, f, t); }
+  if (b < 0) { return array<vec3f, 2>(vec3f(0.0), vec3f(0.0)); }
+  if (HAS_CABLES == 1u && body_kind(b) == 4u) {
+    let wo = A_ROD_RESP_EXACT + u32(body_link(b)) * 36u;
+    let x = array<f32, 6>(f.x, f.y, f.z, t.x, t.y, t.z);
+    var o: array<f32, 6>;
+    for (var r = 0u; r < 6u; r++) {
+      var s = 0.0;
+      for (var c = 0u; c < 6u; c++) { s += art[wo + r * 6u + c] * x[c]; }
+      o[r] = s;
+    }
+    return array<vec3f, 2>(vec3f(o[0], o[1], o[2]), vec3f(o[3], o[4], o[5]));
+  }
+  if (body_kind(b) != 2u) { return body_response(b, f, t); }
   let wo = lo(u32(body_link(b))) + L_W2;
   let x = array<f32, 6>(f.x, f.y, f.z, t.x, t.y, t.z);
   var o: array<f32, 6>;
@@ -421,6 +914,211 @@ fn body_response_unsplit(b: i32, f: vec3f, t: vec3f) -> array<vec3f, 2> {
     o[r] = s;
   }
   return array<vec3f, 2>(vec3f(o[0], o[1], o[2]), vec3f(o[3], o[4], o[5]));
+}
+
+fn rod_mat6_vec(base: u32, v0: vec3f, v1: vec3f) -> array<vec3f, 2> {
+  let x0 = v0.x; let x1 = v0.y; let x2 = v0.z; let x3 = v1.x; let x4 = v1.y; let x5 = v1.z;
+  let o0 = fma(art[base + 0u], x0, fma(art[base + 1u], x1, fma(art[base + 2u], x2, fma(art[base + 3u], x3, fma(art[base + 4u], x4, art[base + 5u] * x5)))));
+  let o1 = fma(art[base + 6u], x0, fma(art[base + 7u], x1, fma(art[base + 8u], x2, fma(art[base + 9u], x3, fma(art[base + 10u], x4, art[base + 11u] * x5)))));
+  let o2 = fma(art[base + 12u], x0, fma(art[base + 13u], x1, fma(art[base + 14u], x2, fma(art[base + 15u], x3, fma(art[base + 16u], x4, art[base + 17u] * x5)))));
+  let o3 = fma(art[base + 18u], x0, fma(art[base + 19u], x1, fma(art[base + 20u], x2, fma(art[base + 21u], x3, fma(art[base + 22u], x4, art[base + 23u] * x5)))));
+  let o4 = fma(art[base + 24u], x0, fma(art[base + 25u], x1, fma(art[base + 26u], x2, fma(art[base + 27u], x3, fma(art[base + 28u], x4, art[base + 29u] * x5)))));
+  let o5 = fma(art[base + 30u], x0, fma(art[base + 31u], x1, fma(art[base + 32u], x2, fma(art[base + 33u], x3, fma(art[base + 34u], x4, art[base + 35u] * x5)))));
+  return array<vec3f, 2>(vec3f(o0, o1, o2), vec3f(o3, o4, o5));
+}
+
+fn rod_mat6_T_vec(base: u32, v0: vec3f, v1: vec3f) -> array<vec3f, 2> {
+  let x0 = v0.x; let x1 = v0.y; let x2 = v0.z; let x3 = v1.x; let x4 = v1.y; let x5 = v1.z;
+  let o0 = fma(art[base + 0u], x0, fma(art[base + 6u], x1, fma(art[base + 12u], x2, fma(art[base + 18u], x3, fma(art[base + 24u], x4, art[base + 30u] * x5)))));
+  let o1 = fma(art[base + 1u], x0, fma(art[base + 7u], x1, fma(art[base + 13u], x2, fma(art[base + 19u], x3, fma(art[base + 25u], x4, art[base + 31u] * x5)))));
+  let o2 = fma(art[base + 2u], x0, fma(art[base + 8u], x1, fma(art[base + 14u], x2, fma(art[base + 20u], x3, fma(art[base + 26u], x4, art[base + 32u] * x5)))));
+  let o3 = fma(art[base + 3u], x0, fma(art[base + 9u], x1, fma(art[base + 15u], x2, fma(art[base + 21u], x3, fma(art[base + 27u], x4, art[base + 33u] * x5)))));
+  let o4 = fma(art[base + 4u], x0, fma(art[base + 10u], x1, fma(art[base + 16u], x2, fma(art[base + 22u], x3, fma(art[base + 28u], x4, art[base + 34u] * x5)))));
+  let o5 = fma(art[base + 5u], x0, fma(art[base + 11u], x1, fma(art[base + 17u], x2, fma(art[base + 23u], x3, fma(art[base + 29u], x4, art[base + 35u] * x5)))));
+  return array<vec3f, 2>(vec3f(o0, o1, o2), vec3f(o3, o4, o5));
+}
+
+fn is_same_rod_chain(a: i32, b: i32) -> bool {
+  if (HAS_CABLES == 0u || a < 0 || b < 0 || a == b) { return false; }
+  if (body_kind(a) != 4u || body_kind(b) != 4u) { return false; }
+  let art_a = body_art(a);
+  if (art_a != body_art(b)) { return false; }
+  return (statU[RU_ART + u32(art_a) * 4u + 3u] & 16u) != 0u;
+}
+
+// Exact cross-coupled response for two links of the same chain-shaped cable
+// (Newton SolverSteel _refine_chain_row): ds = R_s (f_s + G f_d), dd = G^T R_s f_s + R_d f_d.
+fn rod_refine_chain_pair(
+  a: i32, b: i32, fa_l: vec3f, fa_a: vec3f, fb_l: vec3f, fb_a: vec3f, use_exact: bool
+) -> array<array<vec3f, 2>, 2> {
+  let rb_a = u32(body_link(a));
+  let rb_b = u32(body_link(b));
+  let ja = statU[RU_BJ + rb_a] - 1u;
+  let jb = statU[RU_BJ + rb_b] - 1u;
+  let swapped = ja > jb;
+  let s_body = select(rb_a, rb_b, swapped);
+  let d_body = select(rb_b, rb_a, swapped);
+  let s_j = select(ja, jb, swapped);
+  let d_j = select(jb, ja, swapped);
+  let fs_l = select(fa_l, fb_l, swapped);
+  let fs_a = select(fa_a, fb_a, swapped);
+  let fd_l = select(fb_l, fa_l, swapped);
+  let fd_a = select(fb_a, fa_a, swapped);
+  var g = array<vec3f, 2>(fd_l, fd_a);
+  if (ROD_CHUNK_ON == 1u) {
+    let art_id = u32(body_art(a));
+    let c0 = statU[RU_CHUNK_ART + art_id * 2u];
+    let c_cnt = statU[RU_CHUNK_ART + art_id * 2u + 1u];
+    if (c_cnt >= 2u) {
+      var ci = c0 + c_cnt - 1u;
+      while (ci > c0 && statU[RU_CHUNK + ci * 4u + 1u] > d_j) { ci = ci - 1u; }
+      var k = d_j;
+      while (k > s_j) {
+        let j_lo = statU[RU_CHUNK + ci * 4u + 1u];
+        let j_hi = statU[RU_CHUNK + ci * 4u + 2u];
+        let lidx = statU[RU_CHUNK + ci * 4u + 3u] & 0xffffu;
+        if (lidx > 0u && lidx + 1u < c_cnt && k == j_hi && j_lo > s_j) {
+          var jumped = false;
+          if (ROD_CHUNK_2LVL == 1u) {
+            let sl = lidx % 5u;
+            if (sl == 4u && lidx >= 5u && statU[RU_CHUNK + (ci - 4u) * 4u + 1u] > s_j) {
+              g = rod_mat6_vec(A_ROD_CHUNK + (ci - 4u) * 180u + 72u, g[0], g[1]);
+              k = statU[RU_CHUNK + (ci - 4u) * 4u + 1u] - 1u;
+              ci = ci - 5u;
+              jumped = true;
+            } else if (sl >= 1u && lidx >= 2u && statU[RU_CHUNK + (ci - 1u) * 4u + 1u] > s_j) {
+              g = rod_mat6_vec(A_ROD_CHUNK + (ci - 1u) * 180u + 36u, g[0], g[1]);
+              k = statU[RU_CHUNK + (ci - 1u) * 4u + 1u] - 1u;
+              ci = ci - 2u;
+              jumped = true;
+            } else {
+              g = rod_mat6_vec(A_ROD_CHUNK + ci * 180u + 0u, g[0], g[1]);
+              k = j_lo - 1u;
+              ci = ci - 1u;
+              jumped = true;
+            }
+          } else {
+            for (var ss = ROD_CHUNK_LEVELS; ss > 0u; ss = ss - 1u) {
+              let s_lvl = ss - 1u;
+              let d = 1u << s_lvl;
+              if (lidx >= d) {
+                let c_start = ci - d + 1u;
+                let lo_d = statU[RU_CHUNK + c_start * 4u + 1u];
+                if (lo_d > s_j) {
+                  g = rod_mat6_vec(A_ROD_CHUNK + c_start * 180u + s_lvl * 36u, g[0], g[1]);
+                  k = lo_d - 1u;
+                  ci = ci - d;
+                  jumped = true;
+                  break;
+                }
+              }
+            }
+          }
+          if (!jumped) {
+            g = rod_mat6_vec(A_ROD_REC + k * 148u, g[0], g[1]);
+            if (k == j_lo && ci > c0) { ci = ci - 1u; }
+            k = k - 1u;
+          }
+        } else {
+          g = rod_mat6_vec(A_ROD_REC + k * 148u, g[0], g[1]);
+          if (k == j_lo && ci > c0) { ci = ci - 1u; }
+          k = k - 1u;
+        }
+      }
+    } else {
+      for (var k = d_j; k > s_j; k = k - 1u) { g = rod_mat6_vec(A_ROD_REC + k * 148u, g[0], g[1]); }
+    }
+  } else {
+    for (var k = d_j; k > s_j; k = k - 1u) {
+      g = rod_mat6_vec(A_ROD_REC + k * 148u, g[0], g[1]);
+    }
+  }
+  let resp_base = select(A_ROD_RESP, A_ROD_RESP_EXACT, use_exact);
+  var f_s = 1.0;
+  var f_d = 1.0;
+  if (!use_exact) {
+    let w_s = max(art[A_ROD_WGT + s_body], 1.0);
+    let w_d = max(art[A_ROD_WGT + d_body], 1.0);
+    let w_row = min(w_s, w_d);
+    f_s = w_s / w_row;
+    f_d = w_d / w_row;
+  }
+  let rs_sum = rod_mat6_vec(resp_base + s_body * 36u, fs_l + g[0], fs_a + g[1]);
+  let ds = array<vec3f, 2>(rs_sum[0] * f_s, rs_sum[1] * f_s);
+  let rs_fs = rod_mat6_vec(resp_base + s_body * 36u, fs_l, fs_a);
+  var h = array<vec3f, 2>(rs_fs[0] * f_s, rs_fs[1] * f_s);
+  if (ROD_CHUNK_ON == 1u) {
+    let art_id = u32(body_art(a));
+    let c0 = statU[RU_CHUNK_ART + art_id * 2u];
+    let c_cnt = statU[RU_CHUNK_ART + art_id * 2u + 1u];
+    if (c_cnt >= 2u) {
+      var ci = c0;
+      let k0 = s_j + 1u;
+      while (ci + 1u < c0 + c_cnt && statU[RU_CHUNK + ci * 4u + 2u] < k0) { ci = ci + 1u; }
+      var k = k0;
+      while (k <= d_j) {
+        let j_lo = statU[RU_CHUNK + ci * 4u + 1u];
+        let j_hi = statU[RU_CHUNK + ci * 4u + 2u];
+        let lidx = statU[RU_CHUNK + ci * 4u + 3u] & 0xffffu;
+        if (lidx > 0u && lidx + 1u < c_cnt && k == j_lo && j_hi <= d_j) {
+          var jumped = false;
+          if (ROD_CHUNK_2LVL == 1u) {
+            let sl = lidx % 5u;
+            if (sl == 0u && lidx + 5u < c_cnt && statU[RU_CHUNK + (ci + 4u) * 4u + 2u] <= d_j) {
+              h = rod_mat6_T_vec(A_ROD_CHUNK + ci * 180u + 72u, h[0], h[1]);
+              k = statU[RU_CHUNK + (ci + 4u) * 4u + 2u] + 1u;
+              ci = ci + 5u;
+              jumped = true;
+            } else if (sl <= 3u && lidx + 2u < c_cnt && statU[RU_CHUNK + (ci + 1u) * 4u + 2u] <= d_j) {
+              h = rod_mat6_T_vec(A_ROD_CHUNK + ci * 180u + 36u, h[0], h[1]);
+              k = statU[RU_CHUNK + (ci + 1u) * 4u + 2u] + 1u;
+              ci = ci + 2u;
+              jumped = true;
+            } else {
+              h = rod_mat6_T_vec(A_ROD_CHUNK + ci * 180u + 0u, h[0], h[1]);
+              k = j_hi + 1u;
+              ci = ci + 1u;
+              jumped = true;
+            }
+          } else {
+            for (var ss = ROD_CHUNK_LEVELS; ss > 0u; ss = ss - 1u) {
+              let s_lvl = ss - 1u;
+              let d = 1u << s_lvl;
+              if (lidx + d < c_cnt) {
+                let hi_d = statU[RU_CHUNK + (ci + d - 1u) * 4u + 2u];
+                if (hi_d <= d_j) {
+                  h = rod_mat6_T_vec(A_ROD_CHUNK + ci * 180u + s_lvl * 36u, h[0], h[1]);
+                  k = hi_d + 1u;
+                  ci = ci + d;
+                  jumped = true;
+                  break;
+                }
+              }
+            }
+          }
+          if (!jumped) {
+            h = rod_mat6_T_vec(A_ROD_REC + k * 148u, h[0], h[1]);
+            if (k == j_hi && ci + 1u < c0 + c_cnt) { ci = ci + 1u; }
+            k = k + 1u;
+          }
+        } else {
+          h = rod_mat6_T_vec(A_ROD_REC + k * 148u, h[0], h[1]);
+          if (k == j_hi && ci + 1u < c0 + c_cnt) { ci = ci + 1u; }
+          k = k + 1u;
+        }
+      }
+    } else {
+      for (var k = s_j + 1u; k <= d_j; k = k + 1u) { h = rod_mat6_T_vec(A_ROD_REC + k * 148u, h[0], h[1]); }
+    }
+  } else {
+    for (var k = s_j + 1u; k <= d_j; k = k + 1u) {
+      h = rod_mat6_T_vec(A_ROD_REC + k * 148u, h[0], h[1]);
+    }
+  }
+  let rd_fd = rod_mat6_vec(resp_base + d_body * 36u, fd_l, fd_a);
+  let dd = array<vec3f, 2>(h[0] + rd_fd[0] * f_d, h[1] + rd_fd[1] * f_d);
+  if (swapped) { return array<array<vec3f, 2>, 2>(dd, ds); }
+  return array<array<vec3f, 2>, 2>(ds, dd);
 }
 
 fn body_response(b: i32, f: vec3f, t: vec3f) -> array<vec3f, 2> {
@@ -578,7 +1276,7 @@ fn clos_check_misaligned_prep(c: u32) -> bool {
 // in a serial union-find. Island flags (OR over members) land on the root: 1 supported, 2 vetoed
 // (moving, driven, picked, loop or mimic owner), 4 someone too young to sleep.
 fn sleep_islands(tid: u32) {
-  let NN = NB + NA;
+  let NN = NB + NA + ROD_NA;
   for (var n = tid; n < NN; n += WG) { atomicStore(&sched[S_UF + n], n); atomicStore(&sched[S_UFF + n], 0u); }
   if (tid == 0u) { atomicStore(&sched[S_META + 5u], 0u); }
   storageBarrier(); workgroupBarrier();
@@ -637,7 +1335,7 @@ ${
 }
       }
       veto = P.pick_target.w > 0.5 && u32(P.pick_local.w) == n;
-    } else {
+    } else if (n < NB + NA) {
       let ai = art_info(n - NB);
       fixed = link_type(ai.x) != JT_FREE;
       for (var k = 0u; k < ai.y; k++) {
@@ -673,6 +1371,48 @@ ${
       }
       for (var d = ai.z; d < ai.z + ai.w; d++) { let dr = dof_drive(d); if (dr.y > 0.0 || dr.z > 0.0) { veto = true; } }
       if (art_has_constraint(n - NB)) { veto = true; }
+    } else {
+      let a = n - NB - NA;
+      let j_start = statU[RU_ART + a * 4u];
+      let j_end = statU[RU_ART + a * 4u + 1u];
+      let anchor_sb_p1 = statU[RU_ANCHOR + a * 2u];
+      if (anchor_sb_p1 > 0u || CTRL_KIND == 3u || ROD_NCLOS > 0u || ROD_SLEEP_ON == 0u) {
+        veto = true;
+      } else if (j_start < j_end) {
+        let root_p = i32(statU[RU_JOINT + j_start * 8u + 2u]) - 1;
+        let root_t = statU[RU_JOINT + j_start * 8u];
+        fixed = (root_p < 0) && (root_t != JT_FREE);
+      }
+      if (P.pick_target.w > 0.5) {
+        let pb = i32(P.pick_local.w);
+        if (pb >= 0 && u32(pb) < NB && body_kind(pb) == 4u && u32(body_art(pb)) == a) { veto = true; }
+      }
+      if (!veto && art[A_SLP + n * 4u + 1u] < 0.5) {
+        if (art[A_ROD_SLP + a * 2u] < 0.5) { moving = true; }
+${
+  sleepMotion
+    ? `        if (!moving) {
+          for (var j = j_start; j < j_end; j++) {
+            let child = statU[RU_JOINT + j * 8u + 3u];
+            let b = statU[RU_SB + child];
+            let invMass = body_inv_mass(i32(b));
+            if (invMass > 0.0) {
+              let po = A_SLP_POSE + b * 8u;
+              if (art[po + 3u] > 0.5) {
+                let comWorld = poses[P_BODY + b * 2u].xyz;
+                let bodyRot = poses[P_BODY + b * 2u + 1u];
+                let I = body_inertia(i32(b));
+                let refCom = vec3f(art[po], art[po + 1u], art[po + 2u]);
+                let refRot = vec4f(art[po + 4u], art[po + 5u], art[po + 6u], art[po + 7u]);
+                let dispSq = sleep_material_displacement_sq(refCom, refRot, comWorld, bodyRot, I, invMass);
+                if (!sleep_displacement_quiet(dispSq, F_SLEEP_MOTION * F_SLEEP_MOTION)) { moving = true; break; }
+              }
+            }
+          }
+        }`
+    : ''
+}
+      }
     }
     let f = select(0u, 1u, fixed) | select(0u, 2u, moving || veto) | (atomicLoad(&sched[S_UFF + n]) & 1u);
     atomicOr(&sched[S_UFF + atomicLoad(&sched[S_UF + n])], f);
@@ -708,10 +1448,24 @@ ${
         art[po] = comWorld.x; art[po + 1u] = comWorld.y; art[po + 2u] = comWorld.z; art[po + 3u] = 1.0;
         art[po + 4u] = bodyRot.x; art[po + 5u] = bodyRot.y; art[po + 6u] = bodyRot.z; art[po + 7u] = bodyRot.w;
       }
-    } else {
+    } else if (n < NB + NA) {
       let ai = art_info(n - NB);
       for (var k = 0u; k < ai.y; k++) {
         let b = u32(link_body(ai.x + k));
+        let po = A_SLP_POSE + b * 8u;
+        if (age == 0.0 || art[po + 3u] < 0.5) {
+          let comWorld = poses[P_BODY + b * 2u].xyz;
+          let bodyRot = poses[P_BODY + b * 2u + 1u];
+          art[po] = comWorld.x; art[po + 1u] = comWorld.y; art[po + 2u] = comWorld.z; art[po + 3u] = 1.0;
+          art[po + 4u] = bodyRot.x; art[po + 5u] = bodyRot.y; art[po + 6u] = bodyRot.z; art[po + 7u] = bodyRot.w;
+        }
+      }
+    } else {
+      let a = n - NB - NA;
+      let j_start = statU[RU_ART + a * 4u];
+      let j_end = statU[RU_ART + a * 4u + 1u];
+      for (var j = j_start; j < j_end; j++) {
+        let b = statU[RU_SB + statU[RU_JOINT + j * 8u + 3u]];
         let po = A_SLP_POSE + b * 8u;
         if (age == 0.0 || art[po + 3u] < 0.5) {
           let comWorld = poses[P_BODY + b * 2u].xyz;
@@ -728,9 +1482,33 @@ ${
   storageBarrier(); workgroupBarrier();
   for (var n = tid; n < NN; n += WG) {
     if (n < NB && body_kind(i32(n)) != 1u) { continue; }
+    let was_s = art[A_SLP + n * 4u + 1u] > 0.5;
     let s = (atomicLoad(&sched[S_UFF + atomicLoad(&sched[S_UF + n])]) & 4u) == 0u;
     art[A_SLP + n * 4u + 1u] = select(0.0, 1.0, s);
     if (s) { atomicAdd(&sched[S_META + 5u], 1u); }
+    if (HAS_CABLES == 1u && n >= NB + NA) {
+      let a = n - NB - NA;
+      art[A_ROD_SLP + a * 2u + 1u] = select(0.0, 1.0, s);
+      if (!s && was_s) {
+        art[A_ROD_SLP + a * 2u] = 0.0;
+      } else if (s && !was_s) {
+        let j_start = statU[RU_ART + a * 4u];
+        let j_end = statU[RU_ART + a * 4u + 1u];
+        for (var j = j_start; j < j_end; j++) {
+          let child = statU[RU_JOINT + j * 8u + 3u];
+          let ds = statU[RU_JOINT + j * 8u + 4u];
+          let dc = statU[RU_JOINT + j * 8u + 5u];
+          let csb = statU[RU_SB + child];
+          for (var k = 0u; k < dc; k++) {
+            art[A_ROD_QD + ds + k] = 0.0;
+            art[A_ROD_VHAT + ds + k] = 0.0;
+          }
+          for (var k = 0u; k < 6u; k++) { art[A_ROD_TWIST + child * 6u + k] = 0.0; }
+          vel[csb * 2u] = vec4f(0.0);
+          vel[csb * 2u + 1u] = vec4f(0.0);
+        }
+      }
+    }
   }
 }
 
@@ -893,9 +1671,15 @@ fn finalize_patch_anchor(
   let fra = loc - ca; let frb = loc - cb;
   var Ma: array<array<vec3f, 2>, 2>; var Mb: array<array<vec3f, 2>, 2>;
   let dirs = array<vec3f, 2>(t1, t2);
+  let same_rod = is_same_rod_chain(a, b);
   for (var q = 0u; q < 2u; q++) {
-    Ma[q] = body_response(a, -dirs[q], -cross(fra, dirs[q]));
-    Mb[q] = body_response(b, dirs[q], cross(frb, dirs[q]));
+    if (same_rod) {
+      let pr = rod_refine_chain_pair(a, b, -dirs[q], -cross(fra, dirs[q]), dirs[q], cross(frb, dirs[q]), false);
+      Ma[q] = pr[0]; Mb[q] = pr[1];
+    } else {
+      Ma[q] = body_response(a, -dirs[q], -cross(fra, dirs[q]));
+      Mb[q] = body_response(b, dirs[q], cross(frb, dirs[q]));
+    }
     rows[o + 11u + q * 4u] = vec4f(Ma[q][0], 0.0); rows[o + 12u + q * 4u] = vec4f(Ma[q][1], 0.0);
     rows[o + 13u + q * 4u] = vec4f(Mb[q][0], 0.0); rows[o + 14u + q * 4u] = vec4f(Mb[q][1], 0.0);
   }
@@ -1496,8 +2280,10 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     atomicAdd(&sched[S_HCNT + h], 1u);
     atomicStore(&sched[S_CSLOT + c], h);
     atomicStore(&sched[S_CLOCAL + c], c - run0);
-    if (a >= 0 && (body_kind(a) == 2u || (HAS_CABLES == 1u && body_kind(a) == 4u))) { atomicStore(&wlinkhit[u32(a)], 1u); }
-    if (b >= 0 && (body_kind(b) == 2u || (HAS_CABLES == 1u && body_kind(b) == 4u))) { atomicStore(&wlinkhit[u32(b)], 1u); }
+    let pen_um = u32(clamp(-contacts[c * 5u].w * 1.0e6, 0.0, 1.0e7));
+    let hit_val = (pen_um << 2u) | 1u;
+    if (a >= 0 && (body_kind(a) == 2u || (HAS_CABLES == 1u && body_kind(a) == 4u))) { atomicMax(&wlinkhit[u32(a)], hit_val); }
+    if (b >= 0 && (body_kind(b) == 2u || (HAS_CABLES == 1u && body_kind(b) == 4u))) { atomicMax(&wlinkhit[u32(b)], hit_val); }
   }
   storageBarrier(); workgroupBarrier();
   // Phase 2: compact occupied slots into units.
@@ -1851,14 +2637,22 @@ ${C.HAS_CABLES ? '  rod_build_split_response(tid);\n' : ''}  for (var c = tid; c
     }
     let o = idx * ROWS;
     let dirs = array<vec3f, 3>(n, t1, t2);
+    let same_rod = is_same_rod_chain(a, b);
     var Ma: array<array<vec3f, 2>, 3>; var Mb: array<array<vec3f, 2>, 3>;
     for (var r = 0u; r < 3u; r++) {
       let d = dirs[r];
       let aa = select(fa, ra, r == 0u); let ab = select(fb, rb, r == 0u);
-      let raw_a = body_response(a, -d, -cross(aa, d));
-      let raw_b = body_response(b, d, cross(ab, d));
-      Ma[r] = array<vec3f, 2>(raw_a[0] * ma_s, raw_a[1] * ma_s);
-      Mb[r] = array<vec3f, 2>(raw_b[0] * mb_s, raw_b[1] * mb_s);
+      if (same_rod) {
+        let ms = max(ma_s, mb_s);
+        let pr = rod_refine_chain_pair(a, b, -d, -cross(aa, d), d, cross(ab, d), ROD_SPLIT_SAME == 0u);
+        Ma[r] = array<vec3f, 2>(pr[0][0] * ms, pr[0][1] * ms);
+        Mb[r] = array<vec3f, 2>(pr[1][0] * ms, pr[1][1] * ms);
+      } else {
+        let raw_a = body_response(a, -d, -cross(aa, d));
+        let raw_b = body_response(b, d, cross(ab, d));
+        Ma[r] = array<vec3f, 2>(raw_a[0] * ma_s, raw_a[1] * ma_s);
+        Mb[r] = array<vec3f, 2>(raw_b[0] * mb_s, raw_b[1] * mb_s);
+      }
       rows[o + 7u + r * 4u] = vec4f(Ma[r][0], 0.0); rows[o + 8u + r * 4u] = vec4f(Ma[r][1], 0.0);
       rows[o + 9u + r * 4u] = vec4f(Mb[r][0], 0.0); rows[o + 10u + r * 4u] = vec4f(Mb[r][1], 0.0);
     }
@@ -1940,8 +2734,15 @@ ${C.HAS_CABLES ? '  rod_build_split_response(tid);\n' : ''}  for (var c = tid; c
     // Steel regularizes a split row against its unsplit diagonal, so the split changes the step
     // and not the fixed point: w' = w d / (w d + (1 - w) d_unsplit).
     var wrow = select(1.0, hertz_w.y, phi <= 0.0);
-    if (wrow < 1.0 && ((a >= 0 && body_kind(a) == 2u) || (b >= 0 && body_kind(b) == 2u) || ma_s > 1.0 || mb_s > 1.0)) {
-      let ua = body_response_unsplit(a, -n, -cross(ra, n)); let ub = body_response_unsplit(b, n, cross(rb, n));
+    if (wrow < 1.0 && ((a >= 0 && (body_kind(a) == 2u || (HAS_CABLES == 1u && body_kind(a) == 4u)))
+        || (b >= 0 && (body_kind(b) == 2u || (HAS_CABLES == 1u && body_kind(b) == 4u))) || ma_s > 1.0 || mb_s > 1.0)) {
+      var ua: array<vec3f, 2>; var ub: array<vec3f, 2>;
+      if (same_rod) {
+        let pru = rod_refine_chain_pair(a, b, -n, -cross(ra, n), n, cross(rb, n), true);
+        ua = pru[0]; ub = pru[1];
+      } else {
+        ua = body_response_unsplit(a, -n, -cross(ra, n)); ub = body_response_unsplit(b, n, cross(rb, n));
+      }
       let du = dot(-n, ua[0]) + dot(-cross(ra, n), ua[1]) + dot(n, ub[0]) + dot(cross(rb, n), ub[1]);
       if (du > 0.0 && K[0] != du) { wrow = wrow * K[0] / (wrow * K[0] + (1.0 - wrow) * du); }
     }
@@ -1954,10 +2755,17 @@ ${C.HAS_CABLES ? '  rod_build_split_response(tid);\n' : ''}  for (var c = tid; c
       var MA: array<array<vec3f, 2>, 3>; var MB: array<array<vec3f, 2>, 3>;
       for (var r = 0u; r < 3u; r++) {
         let d = dirs[r];
-        let raw_a = body_response(a, vec3f(0.0), -d);
-        let raw_b = body_response(b, vec3f(0.0), d);
-        MA[r] = array<vec3f, 2>(raw_a[0] * ma_s, raw_a[1] * ma_s);
-        MB[r] = array<vec3f, 2>(raw_b[0] * mb_s, raw_b[1] * mb_s);
+        if (same_rod) {
+          let ms = max(ma_s, mb_s);
+          let pr = rod_refine_chain_pair(a, b, vec3f(0.0), -d, vec3f(0.0), d, false);
+          MA[r] = array<vec3f, 2>(pr[0][0] * ms, pr[0][1] * ms);
+          MB[r] = array<vec3f, 2>(pr[1][0] * ms, pr[1][1] * ms);
+        } else {
+          let raw_a = body_response(a, vec3f(0.0), -d);
+          let raw_b = body_response(b, vec3f(0.0), d);
+          MA[r] = array<vec3f, 2>(raw_a[0] * ma_s, raw_a[1] * ma_s);
+          MB[r] = array<vec3f, 2>(raw_b[0] * mb_s, raw_b[1] * mb_s);
+        }
         rows[o + 22u + r * 4u] = vec4f(MA[r][0], 0.0); rows[o + 23u + r * 4u] = vec4f(MA[r][1], 0.0);
         rows[o + 24u + r * 4u] = vec4f(MB[r][0], 0.0); rows[o + 25u + r * 4u] = vec4f(MB[r][1], 0.0);
       }

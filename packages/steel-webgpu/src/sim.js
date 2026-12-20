@@ -556,8 +556,10 @@ export class Sim {
         RU_SB: RU_BASE + rodTree.layout.RU_SB,
         RU_ANCHOR: RU_BASE + (rodTree.layout.RU_ANCHOR ?? 0),
         RU_CLOS: RU_BASE + (rodTree.layout.RU_CLOS ?? 0),
+        RU_CHUNK_ART: RU_BASE + (rodTree.layout.RU_CHUNK_ART ?? 0),
+        RU_CHUNK: RU_BASE + (rodTree.layout.RU_CHUNK ?? 0),
       }
-      : { RU_ART: RU_BASE, RU_JOINT: RU_BASE, RU_BJ: RU_BASE, RU_SB: RU_BASE, RU_ANCHOR: RU_BASE, RU_CLOS: RU_BASE };
+      : { RU_ART: RU_BASE, RU_JOINT: RU_BASE, RU_BJ: RU_BASE, RU_SB: RU_BASE, RU_ANCHOR: RU_BASE, RU_CLOS: RU_BASE, RU_CHUNK_ART: RU_BASE, RU_CHUNK: RU_BASE };
     if (rodTree) {
       statF.set(rodTree.rodStatF, RF_BASE * 4);
       statU.set(rodTree.rodStatU, RU_BASE);
@@ -629,9 +631,12 @@ export class Sim {
     if (fmode < 0) throw new Error(`friction_mode ${SV.friction_mode} is not supported`);
     if (!['contact', 'longest_first'].includes(SV.propagation_color_order ?? 'contact')) throw new Error(`propagation_color_order ${SV.propagation_color_order} is not supported`);
     // Steel options the port does not take, at anything but their defaults.
-    for (const [k, def] of [['enable_bilateral_preelimination', false], ['propagation_same_articulation_rows', false],
+    for (const [k, def] of [['enable_bilateral_preelimination', false],
       ['update_mass_matrix_interval', 1]]) {
       if (SV[k] !== undefined && SV[k] !== def) throw new Error(`${k}=${SV[k]} is not supported`);
+    }
+    if (SV.propagation_same_articulation_rows !== undefined && SV.propagation_same_articulation_rows !== false && !hasCables) {
+      throw new Error(`propagation_same_articulation_rows=${SV.propagation_same_articulation_rows} is not supported`);
     }
     // Steel turns anchors off for the coupled friction modes; articulated angular rows need point friction.
     if (SV.enable_torsional_rolling_friction && (SV.friction_anchor_beta ?? 0) > 0) throw new Error('enable_torsional_rolling_friction needs friction_anchor_beta=0');
@@ -698,10 +703,11 @@ export class Sim {
     const NBATCH = 8;
     const RH = 1 << Math.ceil(Math.log2(Math.max(MAXC * 2, 256)));
     const NBP = Math.max(NB, 1);
+    const rodNa = rodTree?.articulationCount ?? 0;
     const Sd = {};
     let so = 0;
     for (const [k, n] of [['S_HKEY', UH], ['S_HCNT', UH], ['S_SLOT2U', UH], ['S_CSLOT', MAXC], ['S_CLOCAL', MAXC],
-      ['S_USIZE_TMP', MAXU], ['S_UKEY', MAXU], ['S_USIZE', MAXU], ['S_USTART', MAXU + 1], ['S_CSTART', ncolw * 32 + 2], ['S_META', 8], ['S_CORDER', MAXC], ['S_RK0', MAXC], ['S_RK1', MAXC], ['S_RK2', MAXC], ['S_KEPT', MAXC], ['S_OSTART', MAXU], ['S_LEAD', MAXC], ['S_SLOT', MAXC * 26], ['S_ROWOF', MAXC], ['S_RUNIT', MAXC], ['S_PCOL', MAXC], ['S_PORD', MAXC], ['S_UTC', MAXU], ['S_UTP', MAXU], ['S_UF', NB + NA], ['S_UFF', NB + NA],
+      ['S_USIZE_TMP', MAXU], ['S_UKEY', MAXU], ['S_USIZE', MAXU], ['S_USTART', MAXU + 1], ['S_CSTART', ncolw * 32 + 2], ['S_META', 8], ['S_CORDER', MAXC], ['S_RK0', MAXC], ['S_RK1', MAXC], ['S_RK2', MAXC], ['S_KEPT', MAXC], ['S_OSTART', MAXU], ['S_LEAD', MAXC], ['S_SLOT', MAXC * 26], ['S_ROWOF', MAXC], ['S_RUNIT', MAXC], ['S_PCOL', MAXC], ['S_PORD', MAXC], ['S_UTC', MAXU], ['S_UTP', MAXU], ['S_UF', NB + NA + rodNa], ['S_UFF', NB + NA + rodNa],
       ['S_RCON', MAXC], ['S_WWIN', WH], ['S_UWOFF', UH], ['S_WALK', MAXC], ['S_WSLOT', MAXC + MAXDENSE],
       ['S_RHT', RH], ['S_SHCNT', NBP * NBATCH], ['S_SHLIST', NBP], ['S_SHACC', NBP * 12],
       ['S_UTORS', sparseTors ? MAXU : 1], ['S_TMEM', sparseTors ? MAXC : 1],
@@ -716,7 +722,7 @@ export class Sim {
     const wl = closPlan?.sizes.workLayout;
     const aEntries = [
       ['A_Q', NQ], ['A_QD', ND], ['A_QDH', ND], ['A_INT', ND], ['A_TGT', ND], ['A_TGTV', ND],
-      ['A_LIM', 2 * ND], ['A_DRV', ND], ['A_JFL', ND], ['A_JF', ND], ['A_BF', NB * 8], ['A_SLP', (NB + NA) * 4],
+      ['A_LIM', 2 * ND], ['A_DRV', ND], ['A_JFL', ND], ['A_JF', ND], ['A_BF', NB * 8], ['A_SLP', (NB + NA + rodNa) * 4],
       ['A_SLP_POSE', sleepMotion > 0 ? NB * 8 : 0],
       ['A_FRIC', ND], ['A_HINV', ND], ['A_LINK', Math.max(NL, 1) * LB], ['A_SNAP', NB * 8 + ND], ['A_VLG', ND + NB * 6],
       ['A_AVL', NA], ['A_LG', ND], ['A_RL', ND], ['A_RLN', NA], ['A_ULOAD', anchorBeta > 0 ? MAXU : 0],
@@ -735,12 +741,43 @@ export class Sim {
         ['A_ROD_SLP', rodTree.articulationCount * 2], ['A_ROD_IMP', rodTree.bodyCount * 6],
         ['A_ROD_EXTRA', rodTree.bodyCount * 12], ['A_ROD_MAXJ', rodTree.articulationCount],
         ['A_ROD_TOUCH', rodTree.articulationCount], ['A_ROD_CLOS', Math.max(rodTree.closures.length, 1) * 16],
-        ['A_ROD_RESP', rodTree.bodyCount * 36],
+        ['A_ROD_RESP', rodTree.bodyCount * 36], ['A_ROD_RESP_EXACT', rodTree.bodyCount * 36],
+        ['A_ROD_ACT', rodTree.bodyCount], ['A_ROD_WGT', rodTree.bodyCount],
+        ['A_ROD_CHUNK', Math.max(rodTree.chunkCount ?? 0, 1) * 180],
       );
     }
     for (const [k, n] of aEntries) {
       A[k] = ao; ao += Math.max(n, 1);
     }
+    const sgOn = this.device.features.has('subgroups') ? 1 : 0;
+    const sg32On = sgOn && this.device.adapterInfo?.subgroupMinSize === 32 && this.device.adapterInfo?.subgroupMaxSize === 32 && this.device.limits.maxComputeInvocationsPerWorkgroup >= 32 ? 1 : 0;
+    const solveDirSram = (closPlan?.constants?.NCLOS_BLOCKS ?? 0) > 0 ? 13800 : 0;
+    const solveBaseSram = NBP * 2 * 32 + Math.max(ND, 1) * 4 + (ncolw * 32 + 2) * 4 + 1024 + (closPlan?.constants?.MAX_BLOCK_ROWS ?? 1) * 8 + 384 + solveDirSram;
+    const rodChunkCount = rodTree?.chunkCount ?? 0;
+    let rodMaxArtChunks = 0;
+    if (rodTree && rodChunkCount > 0) {
+      for (let a = 0; a < rodTree.articulationCount; a++) {
+        rodMaxArtChunks = Math.max(rodMaxArtChunks, rodTree.rodStatU[rodTree.layout.RU_CHUNK_ART + a * 2 + 1]);
+      }
+    }
+    const rodChunkLevels = rodMaxArtChunks > 2 ? Math.min(4, Math.ceil(Math.log2(rodMaxArtChunks - 1))) : 0;
+    const rodClampSram = (rodTree?.closures?.length ?? 0) > 0 ? Math.max(rodTree.closures.length, 1) * 84 : 0;
+    const rodChunkSram = rodChunkCount * 48 + Math.max(rodTree?.articulationCount ?? 1, 1) * 28 + rodClampSram + 192;
+    const rodChunkOn = SV.rod_chunk_scan !== false && sgOn && sg32On && rodChunkCount > 0 && rodChunkCount <= 40 && solveBaseSram + rodChunkSram <= 31500 ? 1 : 0;
+    const rodChunk2Lvl = rodChunkOn && (rodTree?.chunk2Lvl ?? 0) === 1 ? 1 : 0;
+    const rodAllSpatial =
+      SV.rod_all_spatial !== false &&
+      sg32On &&
+      rodTree &&
+      rodTree.artFlags.every((f) => (f & 32) !== 0) &&
+      rodTree.jointDofCount.every((d) => d === 0 || d === 6) &&
+      Array.from({ length: rodTree.articulationCount }, (_, a) => a).every(
+        (a) => rodTree.rodStatU[rodTree.layout.RU_ANCHOR + a * 2] === 0 || rodTree.jointDofCount[rodTree.artJointStart[a]] === 0
+      )
+        ? 1
+        : 0;
+    const rodPropInt = Math.max(1, Math.floor(SV.propagation_interval ?? 1));
+    const rodSplitSame = SV.propagation_split_same_articulation_rows !== false ? 1 : 0;
     this.C = {
       TGT_HELD: S.targets_held ? 1 : 0, NEST: nest ? 1 : 0, MO, NB, NBP, NBP2: NBP * 2, NCOLW: ncolw, NCOL: ncolw * 32, NBATCH, RH, NS, NA, NAP: Math.max(NA, 1), NL, ND, NDP: Math.max(ND, 1),
       NLOOP: loops.length, NMIMIC: mimics.length, CTRL_KIND: ctrlKind, CTRL_A: ctrlA, CTRL_B: ctrlB,
@@ -770,13 +807,18 @@ export class Sim {
       ...(rodTree ? {
         ROD_NA: rodTree.articulationCount, ROD_NJ: rodTree.jointCount, ROD_NB: rodTree.bodyCount,
         ROD_ND: rodTree.dofCount, ROD_NC: rodTree.coordCount, ROD_NCLOS: rodTree.closures.length,
+        ROD_NCHUNK: rodChunkCount, ROD_CHUNK_ON: rodChunkOn, ROD_CHUNK_LEVELS: rodChunkLevels, ROD_CHUNK_2LVL: rodChunk2Lvl, ROD_PROP_INT: rodPropInt, ROD_SPLIT_SAME: rodSplitSame,
+        ROD_ALL_SPATIAL: rodAllSpatial,
+        ROD_HAS_DC6: rodTree.jointDofCount.some((d) => d === 6) ? 1 : 0,
+        ROD_HAS_DC3: rodTree.jointDofCount.some((d) => d === 3) ? 1 : 0,
+        ROD_HAS_DC1: rodTree.jointDofCount.some((d) => d === 1) ? 1 : 0,
         ROD_SLEEP_ON: SV.enable_sleeping ? 1 : 0, ROD_SLEEP_STEPS: 16,
         F_ROD_SLEEP_LIN: SV.sleep_linear_threshold ?? 0.01, F_ROD_SLEEP_ANG: SV.sleep_angular_threshold ?? 0.05,
         ROD_WARM_ON: this.opts.warmStart > 0 ? 1 : 0, ROD_CLOS_ON: rodTree.closures.length > 0 ? 1 : 0,
         F_ROD_LDAMP: SV.linear_damping ?? 0, F_ROD_ADAMP: SV.angular_damping ?? 0.05, F_ROD_MASS_LOAD: 0,
       } : {}),
       DRIVE_ROWS: SV.drive_mode === 'rows' ? 1 : 0, VEL_DRIVE_ACTIVE: SV.velocity_drive_mode === 'active' ? 1 : 0,
-      FUSE_VLIM: SV.fuse_joint_velocity_limits === false ? 0 : 1, VLIM_ON: SO.enable_joint_velocity_limits ? 1 : 0, FSTART: fpi < 0 ? 0 : iters - Math.min(fpi, iters), VELITERS: SV.velocity_iterations, AH: 4096, ANG: angOn ? 1 : 0, ANG_ART: angArt ? 1 : 0, F_FR_MUT: frMut, F_FR_MUR: frMur, JFL: dofs.some((d) => d.loadCoef > 0) ? 1 : 0, TORS: torsOn ? 1 : 0, TO, EO, PYRAMID: SV.torsional_rolling_friction_cone === 'pyramidal' ? 1 : 0, CO, COMPL: compliance ? 1 : 0, F_CREEP: SV.torsional_rolling_friction_creep_speed ?? 0, F_BP_CELL: SV.body_pair_cell_size, LONGEST_FIRST: SV.propagation_color_order === 'longest_first' ? 1 : 0, SG: this.device.features.has('subgroups') ? 1 : 0, SG32: this.device.features.has('subgroups') && this.device.adapterInfo?.subgroupMinSize === 32 && this.device.adapterInfo?.subgroupMaxSize === 32 && this.device.limits.maxComputeInvocationsPerWorkgroup >= 32 ? 1 : 0, F_VLIM_FRAC: SV.velocity_limit_activation_fraction, F_JL_GAP: Math.min(SV.joint_limit_activation_gap ?? 0.05, 1e30), F_JL_SPEED: SV.joint_limit_activation_gap == null ? 2 : 0, VLIM_FREE: S.bodies.max_linear_velocity || S.bodies.max_angular_velocity ? 1 : 0, JT_REVOLUTE: JT.REVOLUTE, JT_PRISMATIC: JT.PRISMATIC, JT_BALL: JT.BALL, JT_FREE: JT.FREE, JT_D6: JT.D6, JT_CABLE: JT.CABLE,
+      FUSE_VLIM: SV.fuse_joint_velocity_limits === false ? 0 : 1, VLIM_ON: SO.enable_joint_velocity_limits ? 1 : 0, FSTART: fpi < 0 ? 0 : iters - Math.min(fpi, iters), VELITERS: SV.velocity_iterations, AH: 4096, ANG: angOn ? 1 : 0, ANG_ART: angArt ? 1 : 0, F_FR_MUT: frMut, F_FR_MUR: frMur, JFL: dofs.some((d) => d.loadCoef > 0) ? 1 : 0, TORS: torsOn ? 1 : 0, TO, EO, PYRAMID: SV.torsional_rolling_friction_cone === 'pyramidal' ? 1 : 0, CO, COMPL: compliance ? 1 : 0, F_CREEP: SV.torsional_rolling_friction_creep_speed ?? 0, F_BP_CELL: SV.body_pair_cell_size, LONGEST_FIRST: SV.propagation_color_order === 'longest_first' ? 1 : 0, SG: sgOn, SG32: sg32On, F_VLIM_FRAC: SV.velocity_limit_activation_fraction, F_JL_GAP: Math.min(SV.joint_limit_activation_gap ?? 0.05, 1e30), F_JL_SPEED: SV.joint_limit_activation_gap == null ? 2 : 0, VLIM_FREE: S.bodies.max_linear_velocity || S.bodies.max_angular_velocity ? 1 : 0, JT_REVOLUTE: JT.REVOLUTE, JT_PRISMATIC: JT.PRISMATIC, JT_BALL: JT.BALL, JT_FREE: JT.FREE, JT_D6: JT.D6, JT_CABLE: JT.CABLE,
       FRICTION_COMBINE: COMBINE.indexOf(SO.friction_combine ?? 'average'), RESTITUTION_COMBINE: COMBINE.indexOf(SO.restitution_combine ?? 'average'),
       JM: links.some((l) => l.ndof > 3) ? 6 : 3,  // widest joint; sizes per-thread path buffers
       MAXPATH: Math.max(1, ...links.reduce((d, l) => (d.push(l.parent >= 0 ? d[l.parent] + 1 : 1), d), [])),  // deepest root path
@@ -904,6 +946,22 @@ export class Sim {
             { entry: 'main_fk', groups: Math.max(1, Math.ceil(this.C.ROD_NA / 64)) },
             { entry: 'main_prep', groups: Math.max(1, Math.ceil(this.C.ROD_NJ / 64)) },
           ].map((st) => {
+            const sd = { ...desc, compute: { module: shaderModule, entryPoint: st.entry } };
+            return { ...st, pipeline: this.opts.asyncCompile ? null : dev.createComputePipeline(sd), desc: sd };
+          });
+          entry.pipeline = true;
+        } else if (name === 'rodTreeFactor' && this.C.SG32 === 1) {
+          const rodFacStages = [{ entry: 'main_bwd', groups: Math.max(1, Math.ceil(this.C.ROD_NA / 10)) }];
+          if (this.C.ROD_CHUNK_ON === 1 && this.C.ROD_ALL_SPATIAL === 1) {
+            if (this.C.ROD_CHUNK_LEVELS > 0 || this.C.ROD_CHUNK_2LVL === 1) rodFacStages.push({ entry: 'main_chunks', groups: 1 });
+            rodFacStages.push({ entry: 'main_fwd_chunks', groups: 1 });
+          } else {
+            rodFacStages.push({ entry: 'main_fwd', groups: Math.max(1, Math.ceil(this.C.ROD_NA / 10)) });
+            if (this.C.ROD_CHUNK_ON === 1 && (this.C.ROD_CHUNK_LEVELS > 0 || this.C.ROD_CHUNK_2LVL === 1)) {
+              rodFacStages.push({ entry: 'main_chunks', groups: 1 });
+            }
+          }
+          entry.stages = rodFacStages.map((st) => {
             const sd = { ...desc, compute: { module: shaderModule, entryPoint: st.entry } };
             return { ...st, pipeline: this.opts.asyncCompile ? null : dev.createComputePipeline(sd), desc: sd };
           });

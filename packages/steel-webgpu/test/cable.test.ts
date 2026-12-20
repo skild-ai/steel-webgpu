@@ -19,8 +19,11 @@ import {
   rodTreeBackwardABAWGSL,
   rodTreeFactorWGSL,
   rodTreeForwardWGSL,
+  rodTreeIntegrateWGSL,
   rodTreeSolveHooksWGSL,
 } from '../src/wgsl/cable.js';
+import { prepareWGSL } from '../src/wgsl/prepare.js';
+import { solveWGSL } from '../src/wgsl/solve.js';
 
 import { SceneBuilder } from '../src/builder.js';
 
@@ -712,5 +715,309 @@ describe('SceneBuilder cable compilation (world anchors, explicit frames, wake o
     expect(hooks).toContain('ROD_NCLOS');
     // Unsplit R_child pass was replaced by mass-split rod_build_split_response in prepareWGSL.
     expect(fac).not.toContain('A_ROD_RESP + child * 36u');
+  });
+
+  test('chunk scan planner builds 2-level 5x5 groups for long chains and 1-level chunks for cable piles', () => {
+    // 1. Single 80-segment extensible chain (plectoneme topology): 5x5 = 25 chunks, chunk2Lvl = 1.
+    const single = compileRodTree([
+      {
+        name: 'long_chain',
+        points: makeStraightPoints(80, 0.025, [1, 0, 0]),
+        extensible: true,
+        radius: 0.015,
+        bendStiffness: 1.5,
+        twistStiffness: 1.5,
+      },
+    ]);
+    expect(single.chunk2Lvl).toBe(1);
+    expect(single.chunkCount).toBe(25);
+    expect(single.rodStatU[single.layout.RU_CHUNK_ART + 0]).toBe(0);
+    expect(single.rodStatU[single.layout.RU_CHUNK_ART + 1]).toBe(25);
+    let expectedLo = 0;
+    for (let c = 0; c < single.chunkCount; c++) {
+      const o = single.layout.RU_CHUNK + c * 4;
+      expect(single.rodStatU[o + 0]).toBe(0);
+      expect(single.rodStatU[o + 1]).toBe(expectedLo);
+      const hi = single.rodStatU[o + 2];
+      expect(hi).toBeGreaterThanOrEqual(expectedLo);
+      expect(single.rodStatU[o + 3] & 0xffff).toBe(c);
+      expect(single.rodStatU[o + 3] >>> 16).toBe(25);
+      expectedLo = hi + 1;
+    }
+    expect(expectedLo).toBe(80);
+
+    // 2. Nine 40-segment cables (pile topology): 9 x 4 = 36 chunks <= 40, chunk2Lvl = 0.
+    const pileDescs = Array.from({ length: 9 }, (_, i) => ({
+      name: `pile_${i}`,
+      points: makeStraightPoints(40, 0.05, [1, 0, 0]).map(([x, y, z]) => [x, y + i * 0.1, z + 0.3] as [number, number, number]),
+      extensible: true,
+      radius: 0.012,
+      bendStiffness: 15,
+      twistStiffness: 15,
+    }));
+    const pile = compileRodTree(pileDescs);
+    expect(pile.articulationCount).toBe(9);
+    expect(pile.chunk2Lvl).toBe(0);
+    expect(pile.chunkCount).toBe(36);
+    for (let a = 0; a < 9; a++) {
+      const c0 = pile.rodStatU[pile.layout.RU_CHUNK_ART + a * 2];
+      const cm = pile.rodStatU[pile.layout.RU_CHUNK_ART + a * 2 + 1];
+      expect(cm).toBe(4);
+      let lo = pile.artJointStart[a];
+      for (let k = 0; k < cm; k++) {
+        const o = pile.layout.RU_CHUNK + (c0 + k) * 4;
+        expect(pile.rodStatU[o + 0]).toBe(a);
+        expect(pile.rodStatU[o + 1]).toBe(lo);
+        const hi = pile.rodStatU[o + 2];
+        expect(hi).toBeGreaterThanOrEqual(lo);
+        lo = hi + 1;
+      }
+      expect(lo).toBe(pile.artJointEnd[a]);
+    }
+  });
+
+  test('ROD_ALL_SPATIAL, 2-level chunk scan, momentum_post_cables, and unified cable island sleeping emit clean WGSL', () => {
+    const C: Record<string, number> = {
+      TGT_HELD: 0,
+      NEST: 1,
+      MO: 20,
+      NB: 80,
+      NBP: 80,
+      NBP2: 160,
+      NCOLW: 2,
+      NCOL: 64,
+      NBATCH: 8,
+      RH: 256,
+      NS: 81,
+      NA: 0,
+      NAP: 1,
+      NL: 0,
+      ND: 0,
+      NDP: 1,
+      NLOOP: 0,
+      NMIMIC: 0,
+      CTRL_KIND: 0,
+      CTRL_A: 0,
+      CTRL_B: 0,
+      NLP: 1,
+      NDA: 1,
+      JDIM: 3,
+      MAXDENSE: 64,
+      DHDR: 25,
+      DPS: 31,
+      MAXP: 1024,
+      MAXC: 512,
+      MAXU: 256,
+      UH: 512,
+      WH: 1024,
+      ROWS: 24,
+      PO: 19,
+      FMO: 19,
+      FMODE: 0,
+      PATCH: 0,
+      F_ANCHOR_BETA: 0,
+      EXTRA: 0,
+      SHARED: 0,
+      FSHARED: 0,
+      F_CFM: 1e-6,
+      F_OMEGA: 1,
+      F_SPEC: 1,
+      F_GAP_GATE: 1e30,
+      F_FGAP: 1e30,
+      F_FSCALE: 1,
+      F_REST_SPEED: 0.5,
+      REST: 1,
+      PWG: 256,
+      CSB: 512,
+      CTI: 0,
+      SLEEP: 1,
+      F_SLEEP_LIN: 0.05,
+      F_SLEEP_ANG: 0.15,
+      F_SLEEP_TIME: 0.5,
+      DRIVE_ROWS: 0,
+      VEL_DRIVE_ACTIVE: 0,
+      FUSE_VLIM: 1,
+      VLIM_ON: 0,
+      FSTART: 0,
+      VELITERS: 0,
+      AH: 64,
+      ANG: 0,
+      ANG_ART: 0,
+      F_FR_MUT: -1,
+      F_FR_MUR: -1,
+      JFL: 0,
+      TORS: 0,
+      TO: 19,
+      EO: 19,
+      PYRAMID: 0,
+      CO: 19,
+      COMPL: 0,
+      F_CREEP: 0,
+      F_BP_CELL: 0.06,
+      LONGEST_FIRST: 0,
+      SG: 1,
+      SG32: 1,
+      F_VLIM_FRAC: 0,
+      F_JL_GAP: 0.05,
+      F_JL_SPEED: 2,
+      VLIM_FREE: 0,
+      JT_REVOLUTE: 1,
+      JT_PRISMATIC: 0,
+      JT_BALL: 2,
+      JT_FREE: 4,
+      JT_D6: 6,
+      JT_CABLE: 7,
+      FRICTION_COMBINE: 0,
+      RESTITUTION_COMBINE: 0,
+      JM: 3,
+      MAXPATH: 1,
+      MAXLP: 1,
+      SF_BODY: 0,
+      SF_SHAPE: 640,
+      SF_LINK: 1000,
+      SF_DOF: 1010,
+      SF_PATH: 1020,
+      SF_LOOP: 1030,
+      SF_MIMIC: 1040,
+      SF_CTRL: 1050,
+      SU_ART: 0,
+      SU_ACON: 4,
+      P_BODY: 0,
+      P_SHAPE: 160,
+      P_AABB: 322,
+      P_PREV: 484,
+      S_HKEY: 0,
+      S_HCNT: 512,
+      S_SLOT2U: 1024,
+      S_CSLOT: 1536,
+      S_CLOCAL: 2048,
+      S_USIZE_TMP: 2560,
+      S_UKEY: 2816,
+      S_USIZE: 3072,
+      S_USTART: 3328,
+      S_CSTART: 3585,
+      S_META: 3651,
+      S_CORDER: 3659,
+      S_RK0: 4171,
+      S_RK1: 4683,
+      S_RK2: 5195,
+      S_KEPT: 5707,
+      S_OSTART: 6219,
+      S_LEAD: 6475,
+      S_SLOT: 6987,
+      S_ROWOF: 20300,
+      S_RUNIT: 20812,
+      S_PCOL: 21324,
+      S_PORD: 21836,
+      S_UTC: 22348,
+      S_UTP: 22604,
+      S_UF: 22860,
+      S_UFF: 22941,
+      S_RCON: 23022,
+      S_WWIN: 23534,
+      S_UWOFF: 24558,
+      S_WALK: 25070,
+      S_WSLOT: 25582,
+      S_RHT: 26158,
+      S_SHCNT: 26414,
+      S_SHLIST: 27054,
+      S_SHACC: 27134,
+      A_Q: 0,
+      A_QD: 4,
+      A_QDH: 8,
+      A_INT: 12,
+      A_TGT: 16,
+      A_TGTV: 20,
+      A_LIM: 24,
+      A_DRV: 28,
+      A_JFL: 32,
+      A_JF: 36,
+      A_BF: 40,
+      A_SLP: 680,
+      A_FRIC: 1004,
+      A_HINV: 1008,
+      A_LINK: 1012,
+      A_SNAP: 1280,
+      A_VLG: 1924,
+      A_AVL: 2408,
+      A_LG: 2412,
+      A_RL: 2416,
+      A_RLN: 2420,
+      A_ULOAD: 2424,
+      A_DENSE: 2428,
+      HAS_CABLES: 1,
+      ROD_NA: 1,
+      ROD_NJ: 80,
+      ROD_NB: 80,
+      ROD_ND: 480,
+      ROD_NC: 560,
+      ROD_NCLOS: 1,
+      ROD_NCHUNK: 25,
+      ROD_CHUNK_ON: 1,
+      ROD_CHUNK_LEVELS: 4,
+      ROD_CHUNK_2LVL: 1,
+      ROD_ALL_SPATIAL: 1,
+      ROD_PROP_INT: 1,
+      ROD_SPLIT_SAME: 1,
+      ROD_SLEEP_ON: 1,
+      ROD_SLEEP_STEPS: 16,
+      F_ROD_SLEEP_LIN: 0.01,
+      F_ROD_SLEEP_ANG: 0.05,
+      RF_BODY: 1060,
+      RF_JOINT: 1220,
+      RF_ARM: 2020,
+      RF_ANCHOR: 2200,
+      RF_CLOS: 2210,
+      RU_ART: 10,
+      RU_JOINT: 14,
+      RU_BJ: 654,
+      RU_SB: 734,
+      RU_ANCHOR: 814,
+      RU_CLOS: 816,
+      RU_CHUNK_ART: 820,
+      RU_CHUNK: 822,
+      A_ROD_Q: 4412,
+      A_ROD_QD: 4972,
+      A_ROD_VHAT: 5452,
+      A_ROD_TAU: 5932,
+      A_ROD_MMAT: 6412,
+      A_ROD_REC: 9292,
+      A_ROD_ACC: 21132,
+      A_ROD_TWIST: 24972,
+      A_ROD_DAHL: 25452,
+      A_ROD_SLP: 26092,
+      A_ROD_IMP: 26094,
+      A_ROD_EXTRA: 26574,
+      A_ROD_MAXJ: 27534,
+      A_ROD_TOUCH: 27535,
+      A_ROD_CLOS: 27536,
+      A_ROD_RESP: 27552,
+      A_ROD_RESP_EXACT: 30432,
+      A_ROD_ACT: 33312,
+      A_ROD_WGT: 33392,
+      A_ROD_CHUNK: 33472,
+    };
+    const fwd = rodTreeForwardWGSL(C);
+    const fac = rodTreeFactorWGSL(C);
+    const hooks = rodTreeSolveHooksWGSL(C);
+    const integ = rodTreeIntegrateWGSL(C);
+    const prep = prepareWGSL(C);
+    const slv = solveWGSL(C, { cableWGSL: hooks });
+
+    expect(fwd).toContain('ROD_ALL_SPATIAL == 1u');
+    expect(fwd).toContain('P.pick_target.w > 0.5');
+    expect(fac).toContain('main_chunks');
+    expect(fac).toContain('main_fwd_chunks');
+    expect(fac).toContain('subgroupShuffle');
+    expect(hooks).toContain('solve_cables_chunks');
+    expect(hooks).toContain('wCabClampL');
+    expect(integ).toContain('ROD_ALL_SPATIAL == 1u');
+    expect(prep).toContain('let NN = NB + NA + ROD_NA;');
+    expect(prep).toContain('A_ROD_SLP + a * 2u + 1u');
+    expect(prep).toContain('rod_build_split_response');
+    expect(prep).toContain('pen_f');
+    expect(slv).toContain('momentum_post_cables');
+    expect(slv).toContain('subgroupAdd');
+    expect(slv).toContain('clamp(round(v / q), vec3f(-2.0e9), vec3f(2.0e9))');
   });
 });
