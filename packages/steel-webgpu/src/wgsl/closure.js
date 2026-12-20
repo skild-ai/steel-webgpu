@@ -908,7 +908,12 @@ fn clos_solve_block_sram(blk_id: u32, tid: u32, vel_pass: bool) {
 // Dispatch: workgroups = (max(NCLOS_BLOCKS, 1), 1, 1).
 export function closureBuildWGSL(C) {
   const cfg = mergeClosureC(C);
-  return HEADER(cfg, CLOSURE_USES) + BODY + ART + CLOSURE_HELPERS + /* wgsl */ `
+  return (
+    HEADER(cfg, CLOSURE_USES) +
+    BODY +
+    ART +
+    CLOSURE_HELPERS +
+    /* wgsl */ `
 @compute @workgroup_size(CLOS_WG)
 fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) tid: u32) {
   let blk_id = wid.x;
@@ -926,14 +931,21 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) tid:
   // Assemble G = J M^-1 J^T for this supernode block.
   clos_assemble_block_G(blk_id, tid, CLOS_WG);
 }
-`;
+`
+  );
 }
 
 // Standalone compute shader: hybrid direct supernodal Cholesky factorization & impulse solve.
 // Dispatch: workgroups = (max(NCLOS_BLOCKS, 1), 1, 1).
 export function closureSolveWGSL(C) {
   const cfg = mergeClosureC(C);
-  return HEADER(cfg, CLOSURE_USES) + BODY + ART + CLOSURE_HELPERS + closureSramSolverWGSL(cfg) + /* wgsl */ `
+  return (
+    HEADER(cfg, CLOSURE_USES) +
+    BODY +
+    ART +
+    CLOSURE_HELPERS +
+    closureSramSolverWGSL(cfg) +
+    /* wgsl */ `
 var<workgroup> wBlockActive: atomic<u32>;
 
 @compute @workgroup_size(CLOS_WG)
@@ -962,13 +974,20 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) tid:
     clos_solve_block_sram(blk_id, tid, vel_pass);
   }
 }
-`;
+`
+  );
 }
 
 // Combined multi-entry WGSL module exposing both `build_closures` and `solve_closures`.
 export function closureWGSL(C) {
   const cfg = mergeClosureC(C);
-  return HEADER(cfg, CLOSURE_USES) + BODY + ART + CLOSURE_HELPERS + closureSramSolverWGSL(cfg) + /* wgsl */ `
+  return (
+    HEADER(cfg, CLOSURE_USES) +
+    BODY +
+    ART +
+    CLOSURE_HELPERS +
+    closureSramSolverWGSL(cfg) +
+    /* wgsl */ `
 var<workgroup> wBlockActive: atomic<u32>;
 
 @compute @workgroup_size(CLOS_WG)
@@ -1011,5 +1030,6 @@ fn solve_closures(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_i
     clos_solve_block_sram(blk_id, tid, vel_pass);
   }
 }
-`;
+`
+  );
 }

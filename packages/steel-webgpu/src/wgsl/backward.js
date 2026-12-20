@@ -172,7 +172,11 @@ fn tape_capture_dofs(@builtin(global_invocation_id) gid: vec3u) {
 
   let off = tape_dof_offset(tapeCtrl.step_index, d);
   let dof0 = statF[SF_DOF + d * 5u];
-  tapeF[off + 0u] = art[A_Q + d];
+  let linkIdx = u32(statF[SF_DOF + d * 5u + 1u].w);
+  let d0 = u32(statF[SF_LINK + linkIdx * 6u].z);
+  let qs = u32(statF[SF_LINK + linkIdx * 6u + 3u].w);
+  let qIdx = select(d, qs + (d - d0), linkIdx < NL);
+  tapeF[off + 0u] = art[A_Q + qIdx];
   tapeF[off + 1u] = art[A_QD + d];
   tapeF[off + 2u] = art[A_TGT + d];
   tapeF[off + 3u] = dof0.y;
@@ -287,7 +291,9 @@ fn tape_capture_rows(@builtin(global_invocation_id) gid: vec3u) {
 // ---------------------------------------------------------------------------
 
 export function backwardAdjointWGSL(C0 = {}) {
-  const C = mergeTapeConstants(C0);
+  // Always compile backward's art_factor with DRIVE_ROWS: 0 so both implicit-drive and row-drive
+  // scenes factor the exact unsaturated drive diagonal (dt^2*kp + dt*kd) and respect effortLimit.
+  const C = { ...mergeTapeConstants(C0), DRIVE_ROWS: 0 };
 
   return (
     HEADER(C, ['statF', 'statU', 'art']) +
@@ -734,13 +740,10 @@ fn backward_pullback_dofs(@builtin(global_invocation_id) gid: vec3u) {
       let kd = tapeF[off + 4u];
       let damp = dof_passive(d).x;
 
-      // Determine whether this DOF's implicit drive saturated at effortLimit in art_factor(a).
+      // Determine whether this DOF's drive saturated at effortLimit in art_factor(a).
       var effKp = kp;
       var effKd = kd;
-      if (DRIVE_ROWS == 1u) {
-        effKp = 0.0;
-        effKd = 0.0;
-      } else if ((dr.y > 0.0 || dr.z > 0.0) && dr.w > 0.0) {
+      if ((dr.y > 0.0 || dr.z > 0.0) && dr.w > 0.0) {
         let m = max(sdot(ldS(l, r), ldU(l, r)) + dr.x + dt * damp, 1e-9);
         let q = art[A_Q + qs + r];
         let qd = art[A_QD + d];

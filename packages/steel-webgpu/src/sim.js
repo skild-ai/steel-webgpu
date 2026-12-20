@@ -633,6 +633,10 @@ export class Sim {
     this.tapeLayout = tapeLayout;
     this.tapeSteps = 0;
     this.tapeOverflowed = false;
+    this.tapeMassSnaps = [];
+    this.massEpoch = 0;
+    this._lastMassSnapEpoch = -1;
+    this._lastMassSnap = null;
     const contactHertz = SV.contact_hertz ?? 0;
     const sleepMotion = SV.sleep_motion_threshold ?? 0;
     const sweepVel = !!SV.sweep_velocity_aabb;
@@ -991,6 +995,10 @@ export class Sim {
     this.phase = 0; this.time = 0; this.frame = 0; this.substepCount = 0;
     this.tapeSteps = 0;
     this.tapeOverflowed = false;
+    this.tapeMassSnaps = [];
+    this.massEpoch = 0;
+    this._lastMassSnapEpoch = -1;
+    this._lastMassSnap = null;
     this.pick = null;
   }
 
@@ -1075,6 +1083,12 @@ export class Sim {
           cu[7] = 0;
           tapeTc = this.tapeCtrlRing[(this.frameSlot * this.opts.substeps + s) % this.tapeCtrlRing.length];
           this.device.queue.writeBuffer(tapeTc.buf, 0, ctrlAb);
+          if (this._lastMassSnapEpoch !== this.massEpoch || !this._lastMassSnap) {
+            const bOff = this.layout.SF.SF_BODY * 4;
+            this._lastMassSnap = this.statF.slice(bOff, bOff + this.NB * 32);
+            this._lastMassSnapEpoch = this.massEpoch;
+          }
+          this.tapeMassSnaps[this.tapeSteps] = this._lastMassSnap;
         } else {
           this.tapeOverflowed = true;
         }
@@ -1233,6 +1247,7 @@ export class Sim {
     B.mass[body] = props.mass;
     B.com[body] = [...props.com];
     B.inertia[body] = [...props.inertia];
+    this.massEpoch++;
     this.device.queue.writeBuffer(this.buffers.statF, o * 4, this.statF.subarray(o, o + 32));
     return props;
   }
@@ -1270,7 +1285,11 @@ export class Sim {
     const reg = opts.regularization ?? (this.solver.contact_compliance ? 0 : this.opts.regularization);
     const dp = this.diffPipes;
     const pg = this.params[0].group;
-    // Snapshot live art buffer on GPU so restoring per-substep taped q/qd/targets during backward never mutates live state.
+    // Snapshot live statF body masses and art buffer so backward uses each substep's recorded
+    // masses/targets/state and never mutates live simulation state.
+    const bodyOffF = this.layout?.SF?.SF_BODY !== undefined ? this.layout.SF.SF_BODY * 4 : -1;
+    const liveMassSnap = bodyOffF >= 0 && this.statF ? this.statF.slice(bodyOffF, bodyOffF + this.NB * 32) : null;
+    let curMassSnap = liveMassSnap;
     const artSize = this.buffers.art?.size ?? 0;
     const artBackup = artSize > 0 && typeof this.device.createBuffer === 'function'
       ? this.device.createBuffer({ size: artSize, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST })
@@ -1281,6 +1300,11 @@ export class Sim {
       this.device.queue.submit([saveEnc.finish()]);
     }
     for (let s = steps - 1; s >= 0; s--) {
+      const stepMassSnap = this.tapeMassSnaps?.[s];
+      if (bodyOffF >= 0 && stepMassSnap && stepMassSnap !== curMassSnap && this.buffers.statF) {
+        this.device.queue.writeBuffer(this.buffers.statF, bodyOffF * 4, stepMassSnap);
+        curMassSnap = stepMassSnap;
+      }
       const ctrlAb = new ArrayBuffer(32);
       const cu = new Uint32Array(ctrlAb), cf = new Float32Array(ctrlAb);
       cu[0] = s; cu[1] = tl.TAPE_MAX_CONTACTS; cu[2] = this.NB; cu[3] = this.ND;
@@ -1302,6 +1326,9 @@ export class Sim {
       }
       pass.end();
       this.device.queue.submit([enc.finish()]);
+    }
+    if (bodyOffF >= 0 && liveMassSnap && curMassSnap !== liveMassSnap && this.buffers.statF) {
+      this.device.queue.writeBuffer(this.buffers.statF, bodyOffF * 4, liveMassSnap);
     }
     if (artBackup) {
       const restEnc = this.device.createCommandEncoder();

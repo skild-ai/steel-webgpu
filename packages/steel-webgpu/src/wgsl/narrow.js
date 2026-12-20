@@ -2,7 +2,11 @@ import { HEADER, MATH, BODY } from './common.js';
 import { sdfWGSL } from './sdf.js';
 
 export function narrowWGSL(C) {
-  return (C.SG ? 'enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n' : '') + HEADER(C, ['statF', 'statU', 'poses', 'counters', 'pairs', 'contacts']) + BODY + /* wgsl */ `
+  return (
+    (C.SG ? 'enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n' : '') +
+    HEADER(C, ['statF', 'statU', 'poses', 'counters', 'pairs', 'contacts']) +
+    BODY +
+    /* wgsl */ `
 
 fn hv(h: u32, i: u32) -> vec3f { return statF[SF_VERTS + statU[SU_HULL + h * 4u] + i].xyz; }
 fn hnv(h: u32) -> u32 { return statU[SU_HULL + h * 4u + 1u]; }
@@ -15,7 +19,9 @@ fn fvert(k: u32) -> u32 { return statU[SU_FV + k]; }
 fn hne(h: u32) -> u32 { return statU[SU_HEDGE + h * 2u + 1u]; }
 // Hull edge k: vertices v0 < v1 and its two faces.
 fn hedge(h: u32, k: u32) -> vec4u { let o = SU_EDGE + (statU[SU_HEDGE + h * 2u] + k) * 4u; return vec4u(statU[o], statU[o + 1u], statU[o + 2u], statU[o + 3u]); }
-${C.HAS_HULL_ADJ ? `
+${
+  C.HAS_HULL_ADJ
+    ? `
 fn hull_edge_seed(h: u32) -> u32 { return bitcast<u32>(statF[SF_HAABB + h * 2u].w); }
 fn vadj_off(h: u32, v: u32) -> u32 { return statU[SU_VADJ_OFF + (statU[SU_HULL + h * 4u] + v) * 2u]; }
 fn vadj_cnt(h: u32, v: u32) -> u32 { return statU[SU_VADJ_OFF + (statU[SU_HULL + h * 4u] + v) * 2u + 1u]; }
@@ -65,7 +71,9 @@ fn support_hull_hillclimb_once(h: u32, d: vec3f) -> vec3f {
   var seed = hull_edge_seed(h);
   return support_hull_hillclimb(h, d, &seed);
 }
-` : ''}
+`
+    : ''
+}
 // max over faces of A of min over B verts of (n.x - d), B given in A frame by (R, t).
 // Includes branch-and-bound pruning (PR #85) and CSR hill-climbing when C.HAS_HULL_ADJ is set.
 struct FaceQ { sep: f32, face: u32 };
@@ -79,7 +87,9 @@ fn face_query(ha: u32, hb: u32, rq: vec4f, t: vec3f, lane: u32, cutoff: f32) -> 
     let offset = dot(pl.xyz, t) - pl.w;
     let limit = best.sep - offset;
     var m = 1e30;
-    ${C.HAS_HULL_ADJ ? `if (nv > 32u && curr < nv && vadj_cnt(hb, curr) > 0u) {
+    ${
+      C.HAS_HULL_ADJ
+        ? `if (nv > 32u && curr < nv && vadj_cnt(hb, curr) > 0u) {
       m = dot(nb, hv(hb, curr));
       if (m > limit) {
         for (var step = 0u; step < nv; step++) {
@@ -98,7 +108,9 @@ fn face_query(ha: u32, hb: u32, rq: vec4f, t: vec3f, lane: u32, cutoff: f32) -> 
           curr = next;
         }
       }
-    } else` : ''}
+    } else`
+        : ''
+    }
     {
       for (var v = 0u; v < nv; v++) {
         let d = dot(nb, hv(hb, v));
@@ -216,7 +228,9 @@ fn emit(sa: u32, sb: u32, p: vec3f, n: vec3f, phi: f32, key: u32) {
 const NLANE: u32 = 32u;
 
 // Hull support point along d (hull frame), computed across the subgroup.
-${C.SG ? `fn sup_lane(h: u32, d: vec3f, lane: u32) -> vec3f {
+${
+  C.SG
+    ? `fn sup_lane(h: u32, d: vec3f, lane: u32) -> vec3f {
   var best = -1e30; var bp = vec3f(0.0);
   for (var v = lane; v < hnv(h); v += NLANE) {
     let x = hv(h, v); let s = dot(d, x);
@@ -225,7 +239,8 @@ ${C.SG ? `fn sup_lane(h: u32, d: vec3f, lane: u32) -> vec3f {
   let m = subgroupMax(best);
   let win = subgroupMin(select(0xffffffffu, lane, best == m));
   return subgroupShuffle(bp, win);
-}` : `// Without subgroups each lane scans every vertex in the lanes' order (same tie-break).
+}`
+    : `// Without subgroups each lane scans every vertex in the lanes' order (same tie-break).
 fn sup_lane(h: u32, d: vec3f, lane: u32) -> vec3f {
   var best = -1e30; var bp = vec3f(0.0);
   for (var l = 0u; l < NLANE; l++) {
@@ -235,7 +250,8 @@ fn sup_lane(h: u32, d: vec3f, lane: u32) -> vec3f {
     }
   }
   return bp;
-}`}
+}`
+}
 
 // Support of (B + sphere r) - (A + sphere r) along d, in A's frame.
 fn sup_md(ha: u32, hb: u32, rq: vec4f, t: vec3f, r: f32, d: vec3f, lane: u32) -> vec3f {
@@ -801,18 +817,30 @@ fn build_manifold(ga: Geo, gb: Geo, rq: vec4f, rt: vec3f, wa: vec3f, wb: vec3f, 
   var ta = Trk(vec3f(0.0), vec3f(0.0), vec3f(0.0), 0.0, false); var tbk = ta;
   let lnb = qinvrot(rq, -n); let lfb = qinvrot(rq, -fna);
   let lta = qinvrot(rq, -tb[0]); let ltb = qinvrot(rq, -tb[1]);
-  ${C.HAS_HULL_ADJ ? `var seed_a = 0u; if (ga.t == GT_CONVEX) { seed_a = hull_edge_seed(ga.h); }
-  var seed_b = 0u; if (gb.t == GT_CONVEX) { seed_b = hull_edge_seed(gb.h); }` : ''}
+  ${
+    C.HAS_HULL_ADJ
+      ? `var seed_a = 0u; if (ga.t == GT_CONVEX) { seed_a = hull_edge_seed(ga.h); }
+  var seed_b = 0u; if (gb.t == GT_CONVEX) { seed_b = hull_edge_seed(gb.h); }`
+      : ''
+  }
   for (var e = 0u; e < 5u; e++) {
     let cs = PENT[e] * SIN_TILT;
     let dir_a = n * COS_TILT + cs.x * tb[0] + cs.y * tb[1];
-    ${C.HAS_HULL_ADJ ? `var x: vec3f;
-    if (ga.t == GT_CONVEX) { x = support_hull_hillclimb(ga.h, dir_a, &seed_a); } else { x = fsup(ga, dir_a, fna); }` : `let x = fsup(ga, dir_a, fna);`}
+    ${
+      C.HAS_HULL_ADJ
+        ? `var x: vec3f;
+    if (ga.t == GT_CONVEX) { x = support_hull_hillclimb(ga.h, dir_a, &seed_a); } else { x = fsup(ga, dir_a, fna); }`
+        : `let x = fsup(ga, dir_a, fna);`
+    }
     let xa = x - center;
     if (add_nodup(&A, ac, vec2f(dot(tb[0], xa), dot(tb[1], xa)))) { ac++; ta = trk_add(ta, x, u32(ac - 1), pa); }
     let dir_b = lnb * COS_TILT + cs.x * lta + cs.y * ltb;
-    ${C.HAS_HULL_ADJ ? `var lb_s: vec3f;
-    if (gb.t == GT_CONVEX) { lb_s = support_hull_hillclimb(gb.h, dir_b, &seed_b); } else { lb_s = fsup(gb, dir_b, lfb); }` : `let lb_s = fsup(gb, dir_b, lfb);`}
+    ${
+      C.HAS_HULL_ADJ
+        ? `var lb_s: vec3f;
+    if (gb.t == GT_CONVEX) { lb_s = support_hull_hillclimb(gb.h, dir_b, &seed_b); } else { lb_s = fsup(gb, dir_b, lfb); }`
+        : `let lb_s = fsup(gb, dir_b, lfb);`
+    }
     let y = qrot(rq, lb_s) + rt;
     let yb = y - center;
     if (add_nodup(&B, bc, vec2f(dot(tb[0], yb), dot(tb[1], yb)))) { bc++; tbk = trk_add(tbk, y, u32(bc - 1), pb); }
@@ -1110,7 +1138,9 @@ fn narrow_pair(pi: u32, lane: u32) {
   let rBA = qmul(qconj(qa), qb); let tBA = qinvrot(qa, pb - pa);
   let rAB = qconj(rBA); let tAB = qinvrot(qb, pa - pb);
   let ka = shape_prim(sa); let kb = shape_prim(sb);
-  ${C.HAS_SDF ? `// Brick-sparse MeshSDF narrowphase dispatch (GT_MESH == 8).
+  ${
+    C.HAS_SDF
+      ? `// Brick-sparse MeshSDF narrowphase dispatch (GT_MESH == 8).
   let is_ma = geo_type(sa) == GT_MESH;
   let is_mb = geo_type(sb) == GT_MESH;
   if (uniform_bool(lane, is_ma || is_mb)) {
@@ -1126,7 +1156,9 @@ fn narrow_pair(pi: u32, lane: u32) {
     }
     sdf_vs_convex(sa, sb, pa, qa, pb, qb, thresh, flip, lane);
     return;
-  }` : ''}
+  }`
+      : ''
+  }
   if (uniform_bool(lane, ka.x == 4.0 || kb.x == 4.0)) {
     if (lane == 0u) {
       if (geo_type(sb) == GT_CONVEX) { hull_on_plane(sa, sb, hb, pa, pb, qb, qrot(qa, vec3f(0.0, 0.0, 1.0)), thresh, 0u); }
@@ -1303,7 +1335,8 @@ fn mpr_generic(sa: u32, sb: u32, ha: u32, hb: u32, pa: vec3f, qa: vec4f, rBA: ve
   gen_emit(sa, sb, ga, gb, pa, qa, rBA, tBA, w[0], w[1], n, thresh);
 }
 
-`;
+`
+  );
 }
 
 // ---------------------------------------------------------------------------

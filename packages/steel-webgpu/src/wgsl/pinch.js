@@ -18,9 +18,26 @@ const DEFAULT_PINCH_CONSTS = pinchBufferLayout().constants;
 
 function mergePinchConstants(C) {
   return {
-    NDA: 1, JDIM: 3, MAXLP: 1, DRIVE_ROWS: 0, VEL_DRIVE_ACTIVE: 0, JFL: 0, S_PINCH_OWNED: 0,
-    A_Q: 0, A_QD: 0, A_QDH: 0, A_BF: 0, A_JF: 0, A_JFL: 0, A_TGT: 0, A_TGTV: 0, A_DRV: 0, A_LIM: 0, A_FRIC: 0,
-    ...DEFAULT_PINCH_CONSTS, ...C,
+    NDA: 1,
+    JDIM: 3,
+    MAXLP: 1,
+    DRIVE_ROWS: 0,
+    VEL_DRIVE_ACTIVE: 0,
+    JFL: 0,
+    S_PINCH_OWNED: 0,
+    A_Q: 0,
+    A_QD: 0,
+    A_QDH: 0,
+    A_BF: 0,
+    A_JF: 0,
+    A_JFL: 0,
+    A_TGT: 0,
+    A_TGTV: 0,
+    A_DRV: 0,
+    A_LIM: 0,
+    A_FRIC: 0,
+    ...DEFAULT_PINCH_CONSTS,
+    ...C,
   };
 }
 
@@ -124,10 +141,14 @@ var<workgroup> sY: array<f32, PINCH_NB>;
 var<workgroup> tgK: u32;
 var<workgroup> tgAnyCore: u32;
 var<workgroup> tgNg: u32;
-${sg32 ? '' : `
+${
+  sg32
+    ? ''
+    : `
 var<workgroup> sRedU: array<u32, 32>;
 var<workgroup> sRedF: array<f32, 32>;
-`}
+`
+}
 
 fn pinch_uf_find(x0: u32) -> u32 {
   var x = x0;
@@ -138,13 +159,16 @@ fn pinch_uf_find(x0: u32) -> u32 {
   return x;
 }
 
-${sg32 ? `
+${
+  sg32
+    ? `
 fn sg0_sum_f32(v: f32, lane: u32) -> f32 { return subgroupAdd(v); }
 fn sg0_max_f32(v: f32, lane: u32) -> f32 { return subgroupMax(v); }
 fn sg0_or_u32(v: u32, lane: u32) -> u32 { return subgroupOr(v); }
 fn sg0_sum_u32(v: u32, lane: u32) -> u32 { return subgroupAdd(v); }
 fn sg0_excl_u32(v: u32, lane: u32) -> u32 { return subgroupExclusiveAdd(v); }
-` : `
+`
+    : `
 fn sg0_sum_f32(v: f32, lane: u32) -> f32 {
   sRedF[lane] = v;
   workgroupBarrier();
@@ -185,7 +209,8 @@ fn sg0_excl_u32(v: u32, lane: u32) -> u32 {
   workgroupBarrier();
   return s;
 }
-`}
+`
+}
 
 // 8-step Frank-Wolfe convex-hull opposition test on each flagged body (exact newton#58 _hull_distance).
 fn pinch_fw_mark_core(k: u32) -> u32 {
@@ -669,23 +694,30 @@ var<workgroup> sGrad: array<f32, PINCH_NB>;
 //  - n >  32: column-major stride n (sMat[b * n + a] = G[a, b])
 var<workgroup> sMat: array<f32, PINCH_SHG>;
 var<workgroup> sSolvedAny: u32;
-${sg32 ? '' : `
+${
+  sg32
+    ? ''
+    : `
 var<workgroup> sDy: array<f32, PINCH_NB>;
 var<workgroup> sCand: array<f32, PINCH_NB>;
 var<workgroup> sXn: array<f32, PINCH_NB>;
 var<workgroup> sRedF: array<f32, 32>;
 var<workgroup> sRedU: array<u32, 32>;
-`}
+`
+}
 
 fn pinch_is_finite(x: f32) -> bool {
   return x == x && abs(x) < 3.4e38;
 }
 
-${sg32 ? `
+${
+  sg32
+    ? `
 fn p_sum_f32(v: f32, lane: u32) -> f32 { return subgroupAdd(v); }
 fn p_max_f32(v: f32, lane: u32) -> f32 { return subgroupMax(v); }
 fn p_any(cond: bool, lane: u32) -> bool { return subgroupAny(cond); }
-` : `
+`
+    : `
 fn p_sum_f32(v: f32, lane: u32) -> f32 {
   sRedF[lane] = v;
   workgroupBarrier();
@@ -710,7 +742,8 @@ fn p_any(cond: bool, lane: u32) -> bool {
   workgroupBarrier();
   return r != 0u;
 }
-`}
+`
+}
 
 fn pinch_load_twist(b: i32) -> array<vec3f, 2> {
   if (b < 0) { return array<vec3f, 2>(vec3f(0.0), vec3f(0.0)); }
@@ -813,7 +846,9 @@ fn pinch_apg_solve(n: u32, pinchL: f32, lane: u32) {
     for (var it = 0u; it < PINCH_INNER_MAX; it++) {
       let dy_a = select(0.0, y_a - l0_a, is_active);
       var grad_a = u_a + creg_a * y_a;
-${sg32 ? `
+${
+  sg32
+    ? `
       if (is_active) {
         for (var b = 0u; b < n; b++) {
           grad_a += sMat[b * 33u + a] * subgroupShuffle(dy_a, b);
@@ -836,7 +871,8 @@ ${sg32 ? `
       }
       let partnerIdx = select(u32(max(i32(a) - 1, 0)), a + 1u, isT1);
       let partnerCand = subgroupShuffle(cand_a, partnerIdx);
-` : `
+`
+    : `
       sDy[a] = dy_a;
       workgroupBarrier();
       if (is_active) {
@@ -859,7 +895,8 @@ ${sg32 ? `
       }
       let partnerIdx = select(u32(max(i32(a) - 1, 0)), a + 1u, isT1);
       let partnerCand = select(0.0, sCand[partnerIdx], isT1 || isT2);
-`}
+`
+}
       if (isT1 || isT2) {
         if (parentMu > 0.0) {
           let radius = max(parentMu * parentLoad, 0.0);
@@ -915,7 +952,9 @@ ${sg32 ? `
       let d1 = select(0.0, y1 - l01, active1);
       var acc0 = u0 + creg0 * y0;
       var acc1 = select(0.0, u1 + creg1 * y1, active1);
-${sg32 ? `
+${
+  sg32
+    ? `
       for (var b = 0u; b < 32u; b++) {
         let dy = subgroupShuffle(d0, b);
         let colOff = b * n;
@@ -928,7 +967,8 @@ ${sg32 ? `
         acc0 += sMat[colOff + lane] * dy;
         if (active1) { acc1 += sMat[colOff + lane + 32u] * dy; }
       }
-` : `
+`
+    : `
       sDy[lane] = d0;
       if (active1) { sDy[lane + 32u] = d1; }
       workgroupBarrier();
@@ -938,7 +978,8 @@ ${sg32 ? `
         acc0 += sMat[colOff + lane] * dy;
         if (active1) { acc1 += sMat[colOff + lane + 32u] * dy; }
       }
-`}
+`
+}
       sGrad[lane] = acc0;
       if (active1) { sGrad[lane + 32u] = acc1; }
       workgroupBarrier();

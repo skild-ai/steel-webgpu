@@ -13,12 +13,7 @@ import {
   stepRodTreeCPU,
   validateCableDescriptor,
 } from '../src/cable.js';
-import {
-  CABLE_COLORED_HELPERS,
-  ROD_MATERIAL_WGSL,
-  rodTreeBackwardABAWGSL,
-  rodTreeForwardWGSL,
-} from '../src/wgsl/cable.js';
+import { CABLE_COLORED_HELPERS, ROD_MATERIAL_WGSL, rodTreeBackwardABAWGSL, rodTreeForwardWGSL } from '../src/wgsl/cable.js';
 
 import { SceneBuilder } from '../src/builder.js';
 
@@ -64,7 +59,11 @@ describe('validateCableDescriptor', () => {
   test('rejects invalid rest lengths, negative stiffness/damping, and bad restPosition', () => {
     // Degenerate zero-length segment
     const zeroSeg = validateCableDescriptor({
-      points: [[0, 0, 0], [0, 0, 0], [1, 0, 0]],
+      points: [
+        [0, 0, 0],
+        [0, 0, 0],
+        [1, 0, 0],
+      ],
       extensible: false,
     });
     expect(zeroSeg.valid).toBe(false);
@@ -164,13 +163,22 @@ describe('compileRodTree', () => {
       },
       {
         name: 'branchA',
-        points: [[0, 0, 0.3], [0.1, 0, 0.4], [0.2, 0, 0.5]],
+        points: [
+          [0, 0, 0.3],
+          [0.1, 0, 0.4],
+          [0.2, 0, 0.5],
+        ],
         extensible: false,
         parentBody: 2,
       },
       {
         name: 'branchB',
-        points: [[0, 0, 0.3], [-0.1, 0, 0.4], [-0.2, 0, 0.5], [-0.3, 0, 0.6]],
+        points: [
+          [0, 0, 0.3],
+          [-0.1, 0, 0.4],
+          [-0.2, 0, 0.5],
+          [-0.3, 0, 0.6],
+        ],
         extensible: true,
         parentBody: 2,
       },
@@ -391,7 +399,12 @@ describe('serializeCableScene / parseCableScene', () => {
         pinnedRoot: false,
         radius: 0.005,
         density: 1100,
-        points: [[0, 0, 0], [0.1, 0, 0], [0.1, 0.1, 0], [0, 0.1, 0]],
+        points: [
+          [0, 0, 0],
+          [0.1, 0, 0],
+          [0.1, 0.1, 0],
+          [0, 0.1, 0],
+        ],
         bendStiffness: 1.2,
         twistStiffness: 1.0,
         dahlEpsMax: 0,

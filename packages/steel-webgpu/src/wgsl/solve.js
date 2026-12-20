@@ -40,7 +40,9 @@ export function solveWGSL(C, hooks = {}) {
     S_PINCH_OWNED: 0,
     HAS_CABLES: 0,
   });
-  const defaultDirectClosureWGSL = (C.NCLOS_BLOCKS ?? 0) > 0 ? /* wgsl */ `
+  const defaultDirectClosureWGSL =
+    (C.NCLOS_BLOCKS ?? 0) > 0
+      ? /* wgsl */ `
 var<workgroup> wDirRhs: array<f32, MAX_BLOCK_ROWS>;
 var<workgroup> wDirLam: array<f32, MAX_BLOCK_ROWS>;
 var<workgroup> wDirSkip: u32;
@@ -126,13 +128,20 @@ fn solve_direct_closures(tid: u32, it: u32) {
   storageBarrier();
   workgroupBarrier();
 }
-` : 'fn solve_direct_closures(tid: u32, it: u32) {}\n';
+`
+      : 'fn solve_direct_closures(tid: u32, it: u32) {}\n';
   const hookDecls = [
     directClosure ? (hooks.directClosureWGSL ?? defaultDirectClosureWGSL) : '',
     pinchBlocks ? (hooks.pinchBlocksWGSL ?? 'fn solve_pinch_blocks(tid: u32, it: u32) {}\n') : '',
     hasCables ? (hooks.cablesWGSL ?? 'fn solve_cables(tid: u32, it: u32) {}\n') : '',
   ].join('');
-  return (C.SG ? 'enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n' : '') + HEADER(C, ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'warm', 'art', 'stats']) + defs + BODY + ART + /* wgsl */ `
+  return (
+    (C.SG ? 'enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n' : '') +
+    HEADER(C, ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'warm', 'art', 'stats']) +
+    defs +
+    BODY +
+    ART +
+    /* wgsl */ `
 const WG: u32 = 256u;
 const VEL_Q: f32 = 2.384185791015625e-7;
 var<workgroup> tw: array<vec4f, NBP2>;   // (v, w) per body
@@ -142,11 +151,15 @@ var<workgroup> wn: vec2u;
 var<workgroup> wexact: u32;
 var<workgroup> wsh: u32;
 var<workgroup> wcs: array<u32, NCOL + 2u>;
-${convOn ? `var<private> sweep_max_dv: f32;
+${
+  convOn
+    ? `var<private> sweep_max_dv: f32;
 var<workgroup> wconv: f32;
 fn record_dv_scalar(dv: f32) { sweep_max_dv = max(sweep_max_dv, abs(dv)); }
 fn record_dv(dv: vec3f) { let a = abs(dv); sweep_max_dv = max(sweep_max_dv, max(a.x, max(a.y, a.z))); }
-` : ''}
+`
+    : ''
+}
 // Torsion storage abstraction: dense per-row TO block (SPARSE_TORS == 0) or compact sparse table
 // A_TORS indexed by sched[S_UTORS + us] with membership in sched[S_TMEM + m] (PR #97).
 fn tors_active(us: u32, s0: u32) -> bool {
@@ -217,7 +230,9 @@ fn gyroscopic_velocity(inertia: mat3x3f, u0: vec3f, dt: f32) -> vec3f {
 }
 
 
-${C.FMODE > 0 ? `// Steel's coupled contact solves (friction_mode bisection, bisection_desaxce, coulomb_newton):
+${
+  C.FMODE > 0
+    ? `// Steel's coupled contact solves (friction_mode bisection, bisection_desaxce, coulomb_newton):
 // u = live (normal, t1, t2) velocities, G the 3x3 Delassus block (nn, nt1, nt2 | t1t1, t1t2, t2t2).
 fn tangent_step(ut: vec2f, g1: vec4f) -> vec2f {
   let det = g1.x * g1.z - g1.y * g1.y;
@@ -305,9 +320,13 @@ fn contact_block(mode: u32, un: f32, ut0: vec2f, g0: vec4f, g1: vec4f, vtarget0:
   let tf = clip_cone(lt + tangent_step(ut0 + gnt * (ln - lam.x), g1), mu * ln);
   return vec3f(ln, tf);
 }
-` : ''}
+`
+    : ''
+}
 
-${C.ANG_ART ? `// Steel's joint torsional/rolling cone for articulated contacts (PropagationAngularFrictionBlock):
+${
+  C.ANG_ART
+    ? `// Steel's joint torsional/rolling cone for articulated contacts (PropagationAngularFrictionBlock):
 // rows (t1, t2, spin, roll1, roll2) minimize their quadratic over the cone in coefficient-normalized
 // impulses y = lambda / mu: the elliptic ball by a More-Sorensen trust region (proximal fallback),
 // the pyramidal set by an accelerated projected gradient for the face, then weighted trust regions.
@@ -483,7 +502,9 @@ fn trust_region(H: ptr<function, array<f32, 25>>, c: ptr<function, array<f32, 5>
   return first;
 }
 
-${C.PYRAMID ? `// Face of the pyramidal minimizer: accelerated projected gradient from y0 in group-scaled coordinates.
+${
+  C.PYRAMID
+    ? `// Face of the pyramidal minimizer: accelerated projected gradient from y0 in group-scaled coordinates.
 fn pyr_descend(H: ptr<function, array<f32, 25>>, c: ptr<function, array<f32, 5>>, act: u32, load: f32, y0: ptr<function, array<f32, 5>>) -> array<f32, 5> {
   var s: array<f32, 5>; var w = vec3f(1.0);
   for (var g = 0u; g < 3u; g++) {
@@ -530,7 +551,9 @@ fn pyr_descend(H: ptr<function, array<f32, 25>>, c: ptr<function, array<f32, 5>>
   for (var k = 0u; k < 5u; k++) { y[k] = u[k] / s[k]; }
   return y;
 }
-` : ''}
+`
+    : ''
+}
 // One block visit: H0, g0 the rows' response and current velocity residual, mu the row coefficients,
 // lam the current impulses, load the normal impulse. Returns the new impulses.
 fn ell_block(H0: ptr<function, array<f32, 25>>, g0: array<f32, 5>, mu_in0: array<f32, 5>, lam0: array<f32, 5>, load_in: f32) -> array<f32, 5> {
@@ -564,7 +587,9 @@ fn ell_block(H0: ptr<function, array<f32, 25>>, g0: array<f32, 5>, mu_in0: array
   y = tr.y;
   let stick = tr.interior && cone_norm(&y) <= load;
   if (!stick) {
-${C.PYRAMID ? `    // On the face, sum_g |y_g| <= load is sum_g |y_g|^2 / t_g <= load^2 at t_g = |y_g| / sum |y|;
+${
+  C.PYRAMID
+    ? `    // On the face, sum_g |y_g| <= load is sum_g |y_g|^2 / t_g <= load^2 at t_g = |y_g| / sum |y|;
     // alternating the weighted trust region with that t converges to the optimum.
     y = pyr_descend(&H, &c, act, load, &y0);
     for (var it = 0u; it < 8u; it++) {
@@ -578,7 +603,9 @@ ${C.PYRAMID ? `    // On the face, sum_g |y_g| <= load is sum_g |y_g|^2 / t_g <=
       y = trust_region(&Hu, &cr, act, load, &y, &r).y;
       for (var k = 0u; k < 5u; k++) { y[k] *= r[k]; }
     }
-` : ''}    cone_project(&y, vec3f(1.0), load);
+`
+    : ''
+}    cone_project(&y, vec3f(1.0), load);
   }
   // Relax by omega, then line-search from the current impulses moved into the cone.
   var stp: array<f32, 5>; var shift: array<f32, 5>;
@@ -603,7 +630,9 @@ ${C.PYRAMID ? `    // On the face, sum_g |y_g| <= load is sum_g |y_g|^2 / t_g <=
   for (var k = 0u; k < 5u; k++) { out[k] = lam[k] + shift[k] + select(0.0, t * stp[k], t > 0.0); }
   return out;
 }
-` : ''}
+`
+    : ''
+}
 
 var<private> vpass: bool;  // velocity pass: rows without position bias or regularization
 
@@ -746,10 +775,12 @@ fn sum_unit_loads(tid: u32, nu: u32) {
   }
 }
 
-` + [false, true].map((batched) => {
-  const impA = batched ? 'add_imp_s(a, ma,' : 'add_imp(a,';
-  const impB = batched ? 'add_imp_s(b, mb,' : 'add_imp(b,';
-  return /* wgsl */ `
+` +
+    [false, true]
+      .map((batched) => {
+        const impA = batched ? 'add_imp_s(a, ma,' : 'add_imp(a,';
+        const impB = batched ? 'add_imp_s(b, mb,' : 'add_imp(b,';
+        return /* wgsl */ `
 fn ${batched ? 'solve_slot_batch(u: u32, mode: u32, it: u32, col: u32)' : 'solve_slot(u: u32, mode: u32, it: u32)'} {
   let sl = rows[MAXC * ROWS + 2u * u]; let sr = rows[MAXC * ROWS + 2u * u + 1u];
   ${batched ? 'solve_unit_batch(u32(sl.y), u32(sl.x), i32(sl.z), i32(sl.w), u32(sr.x), u32(sr.y), mode, it, col);' : 'solve_unit(u32(sl.y), u32(sl.x), i32(sl.z), i32(sl.w), u32(sr.x), u32(sr.y), mode, it);'}
@@ -803,7 +834,9 @@ ${pinchBlocks ? '    if (atomicLoad(&sched[S_PINCH_OWNED + i]) != 0u) { continue
       // contact_friction_position_iterations: friction starts at iteration FSTART.
       if (it < FSTART) { lam.y = 0.0; lam.z = 0.0; }
       let ell = ${C.ANG_ART ? 'ANG == 1u && art_u && (rows[o + 19u].x > 0.0 || rows[o + 19u].y > 0.0)' : 'false'};
-${C.FMODE > 0 ? `      if (it >= FSTART) {
+${
+  C.FMODE > 0
+    ? `      if (it >= FSTART) {
         // Coupled (normal, t1, t2) re-solve; overwrites all three impulses.
         let vn = (tb[0] + cross(tb[1], rb)) - (ta[0] + cross(ta[1], ra));
         let vt = (tb[0] + cross(tb[1], frb)) - (ta[0] + cross(ta[1], fra));
@@ -818,7 +851,8 @@ ${C.FMODE > 0 ? `      if (it >= FSTART) {
         ${impA} -fn_ - ft, -cross(ra, fn_) - cross(fra, ft));
         ${impB} fn_ + ft, cross(rb, fn_) + cross(frb, ft));
         lam = vec4f(nlam, lam.w);
-      }` : `      if (role != 0.0 && it >= FSTART) {
+      }`
+    : `      if (role != 0.0 && it >= FSTART) {
         let vr2 = (tb[0] + cross(tb[1], frb)) - (ta[0] + cross(ta[1], fra));
         let ki = rows[o + 5u];
         let v1 = dot(t1, vr2) + bias.x; let v2 = dot(t2, vr2) + bias.y;
@@ -833,8 +867,11 @@ ${C.FMODE > 0 ? `      if (it >= FSTART) {
         let f = t1 * dt1 + t2 * dt2;
         ${impA} -f, -cross(fra, f));
         ${impB} f, cross(frb, f));
-      }`}
-${C.ANG_ART ? `      if (ell && it >= FSTART) {
+      }`
+}
+${
+  C.ANG_ART
+    ? `      if (ell && it >= FSTART) {
         // Articulated torsional/rolling: after the sliding pair, Steel's block over sliding, spin and rolling.
         let la0 = rows[o + 21u];
         let l5 = array<f32, 5>(lam.y, lam.z, la0.x, la0.y, la0.z);
@@ -869,7 +906,9 @@ ${C.ANG_ART ? `      if (ell && it >= FSTART) {
           lam.y = nl5[0]; lam.z = nl5[1];
           rows[o + 21u] = vec4f(nl5[2], nl5[3], nl5[4], 0.0);
         }
-      }` : ''}
+      }`
+    : ''
+}
       rows[o + 6u] = lam;
       if (ANG == 1u) {
         // Spin within mu_t * N, rolling within a disk of mu_r * N; under friction patches only the
@@ -912,7 +951,10 @@ ${C.ANG_ART ? `      if (ell && it >= FSTART) {
     ${impA} -fn_ - ft, -cross(ra, fn_) - cross(fra, ft));
     ${impB} fn_ + ft, cross(rb, fn_) + cross(frb, ft));
   }
-${batched ? '' : `  if (TORS == 1u && mode == 1u && row == atomicLoad(&sched[S_UTP + us]) && tors_active(us, s0)) {
+${
+  batched
+    ? ''
+    : `  if (TORS == 1u && mode == 1u && row == atomicLoad(&sched[S_UTP + us]) && tors_active(us, s0)) {
     // Contact torsion: sliding and spin share the group's Coulomb budget mu * N.
     let th0 = tors_hdr(us, s0, 0u);
     let th1 = tors_hdr(us, s0, 1u);
@@ -959,8 +1001,11 @@ ${batched ? '' : `  if (TORS == 1u && mode == 1u && row == atomicLoad(&sched[S_U
       tors_set_spin(us, s0, nls);
       add_imp(a, vec3f(0.0), -ng * ds); add_imp(b, vec3f(0.0), ng * ds);
     }
-  }`}
-${batched ? `  if (a >= 0) {
+  }`
+}
+${
+  batched
+    ? `  if (a >= 0) {
     if (ma > 1u) {
       let inv = 1.0 / f32(ma);
       acc_shared(u32(a), 0u, (ta[0] - start_a[0]) * inv, VEL_Q);
@@ -977,15 +1022,19 @@ ${convOn ? '      record_dv(ta[0] - start_a[0]); record_dv(ta[1] - start_a[1]);\
     } else {
 ${convOn ? '      record_dv(tb[0] - start_b[0]); record_dv(tb[1] - start_b[1]);\n' : ''}      tw[u32(b) * 2u] = vec4f(tb[0], 0.0); tw[u32(b) * 2u + 1u] = vec4f(tb[1], 0.0);
     }
-  }` : `  if (a >= 0) {
+  }`
+    : `  if (a >= 0) {
 ${convOn ? '    record_dv(ta[0] - start_a[0]); record_dv(ta[1] - start_a[1]);\n' : ''}    tw[u32(a) * 2u] = vec4f(ta[0], 0.0); tw[u32(a) * 2u + 1u] = vec4f(ta[1], 0.0);
   }
   if (b >= 0) {
 ${convOn ? '    record_dv(tb[0] - start_b[0]); record_dv(tb[1] - start_b[1]);\n' : ''}    tw[u32(b) * 2u] = vec4f(tb[0], 0.0); tw[u32(b) * 2u + 1u] = vec4f(tb[1], 0.0);
-  }`}
+  }`
+}
 }
 `;
-}).join('') + /* wgsl */ `
+      })
+      .join('') +
+    /* wgsl */ `
 
 fn set_link_twist(l: u32, v: SV) {
   let b = u32(link_body(l));
@@ -1259,7 +1308,9 @@ fn body_motion(b: i32, x: vec3f) -> vec3f {
 // update would. rows[o + MO] holds lam at the last extrapolation, rows[o + MO + 1] holds e.
 var<workgroup> wred: array<f32, WG>;
 var<workgroup> wmom: vec2f;  // (k, beta)
-${convOn ? `
+${
+  convOn
+    ? `
 // Convergence-epsilon early exit (PR #76): max velocity change across the workgroup.
 fn sweep_converged(tid: u32) -> bool {
   if (F_CONV_EPS <= 0.0) { return false; }
@@ -1272,7 +1323,9 @@ fn sweep_converged(tid: u32) -> bool {
   if (tid == 0u) { wconv = wred[0]; }
   return workgroupUniformLoad(&wconv) <= F_CONV_EPS;
 }
-` : ''}${hookDecls}
+`
+    : ''
+}${hookDecls}
 
 fn momentum_unit(us: u32, row: u32, beta: f32, init: bool, col: u32) {
   let o = row * ROWS;
@@ -1772,7 +1825,8 @@ ${convOn ? '    atomicStore(&stats[9], pos_sweeps);\n' : ''}    atomicStore(&cou
     atomicStore(&counters[1], 0u);
   }
 }
-`;
+`
+  );
 }
 
 // Canonical contact order, independent of which narrowphase workgroup emitted first: the narrowphase

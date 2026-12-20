@@ -10,13 +10,7 @@ import {
   shouldVetoClosureSleep,
   solveClosureBlockCPU,
 } from '../src/closure.js';
-import {
-  CLOSURE_HELPERS,
-  CLOSURE_USES,
-  closureBuildWGSL,
-  closureSolveWGSL,
-  closureWGSL,
-} from '../src/wgsl/closure.js';
+import { CLOSURE_HELPERS, CLOSURE_USES, closureBuildWGSL, closureSolveWGSL, closureWGSL } from '../src/wgsl/closure.js';
 import { prepareWGSL } from '../src/wgsl/prepare.js';
 import { solveWGSL } from '../src/wgsl/solve.js';
 import { BUFFER_NAMES } from '../src/wgsl/common.js';
@@ -193,13 +187,7 @@ describe('buildClosurePlan', () => {
     const plan = buildClosurePlan(loops, arts);
     expect(plan.constants.NCLOS).toBe(1);
     expect(plan.constants.NCLOS_ROWS).toBe(3);
-    expect(plan.excluded.map((e) => e.reason)).toEqual([
-      'cable',
-      'cable',
-      'disabled',
-      'broken',
-      'world_only',
-    ]);
+    expect(plan.excluded.map((e) => e.reason)).toEqual(['cable', 'cable', 'disabled', 'broken', 'world_only']);
   });
 
   test('handles empty closures and validates numeric options', () => {
@@ -217,11 +205,7 @@ describe('buildClosurePlan', () => {
 
 describe('solveClosureBlockCPU', () => {
   test('solves a well-conditioned SPD 3x3 closure block accurately', () => {
-    const G = new Float32Array([
-      4.0, 1.2, -0.5,
-      1.2, 3.5, 0.8,
-      -0.5, 0.8, 2.5,
-    ]);
+    const G = new Float32Array([4.0, 1.2, -0.5, 1.2, 3.5, 0.8, -0.5, 0.8, 2.5]);
     const rhs = new Float32Array([1.5, -2.0, 0.75]);
 
     const res = solveClosureBlockCPU(G, rhs, 3);
@@ -271,10 +255,7 @@ describe('solveClosureBlockCPU', () => {
     // on the second diagonal and 1e-4 residual noise in rhs.
     const a = 10.0;
     const roundoffNoise = 2e-6 * a;
-    const G = new Float32Array([
-      a, a,
-      a, a + roundoffNoise,
-    ]);
+    const G = new Float32Array([a, a, a, a + roundoffNoise]);
     const rhs = new Float32Array([0.0, 1e-4]);
 
     // With the old 1e-7 floor (below float32 eps), the noise pivot passes and blows up lambda.
@@ -291,10 +272,7 @@ describe('solveClosureBlockCPU', () => {
   });
 
   test('factorClosureBlockCPU supports pivotShift fallback when all pivots collapse', () => {
-    const G = new Float32Array([
-      1e-12, 0,
-      0, 1e-12,
-    ]);
+    const G = new Float32Array([1e-12, 0, 0, 1e-12]);
     const res = factorClosureBlockCPU(G, 2, { rankFloor: 1e-4, cfm: 1e-6, pivotShift: 1e-3 });
     expect(res.rank).toBe(2);
     expect(res.shifted).toBe(false);
@@ -342,12 +320,7 @@ describe('shouldVetoClosureSleep & closed-loop sleeping (0d77c88)', () => {
       { p: [1.01, 0, 0], q: [0, 0, 0, 1] },
     ];
     // Anchor gap 0.01 > default posTol (~8.3e-4)
-    expect(
-      shouldVetoClosureSleep(
-        [{ type: 'spherical', bodyA: 0, bodyB: 1, rA: [0.5, 0, 0], rB: [-0.5, 0, 0] }],
-        basePoses,
-      ),
-    ).toBe(true);
+    expect(shouldVetoClosureSleep([{ type: 'spherical', bodyA: 0, bodyB: 1, rA: [0.5, 0, 0], rB: [-0.5, 0, 0] }], basePoses)).toBe(true);
 
     // Hinge axis misaligned by 5 degrees
     const angle = (5 * Math.PI) / 180;
@@ -395,10 +368,7 @@ describe('shouldVetoClosureSleep & closed-loop sleeping (0d77c88)', () => {
       { p: [1, 0, 0], q: [0, 0, 0, 1] },
     ];
     expect(
-      shouldVetoClosureSleep(
-        [{ type: 'spherical', bodyA: 0, bodyB: 1, rA: [0.5, 0, 0], rB: [-0.5, 0, 0], targetLinear: [0.1, 0, 0] }],
-        alignedPoses,
-      ),
+      shouldVetoClosureSleep([{ type: 'spherical', bodyA: 0, bodyB: 1, rA: [0.5, 0, 0], rB: [-0.5, 0, 0], targetLinear: [0.1, 0, 0] }], alignedPoses),
     ).toBe(true);
 
     // Disabled / broken closures do not veto sleep
@@ -415,10 +385,7 @@ describe('shouldVetoClosureSleep & closed-loop sleeping (0d77c88)', () => {
 
   test('supports flat Float32Array body poses and stationary fixed-boundary row skipping', () => {
     // 2 bodies, 8 floats per body: [px,py,pz,0, qx,qy,qz,qw]
-    const flatPoses = new Float32Array([
-      0, 0, 0, 0, 0, 0, 0, 1,
-      1, 0, 0, 0, 0, 0, 0, 1,
-    ]);
+    const flatPoses = new Float32Array([0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1]);
     const clos = [{ type: 'spherical', bodyA: 0, bodyB: 1, rA: [0.5, 0, 0], rB: [-0.5, 0, 0] }];
     expect(shouldVetoClosureSleep(clos, flatPoses)).toBe(false);
 
@@ -429,7 +396,14 @@ describe('shouldVetoClosureSleep & closed-loop sleeping (0d77c88)', () => {
     expect(
       shouldSkipSleepingClosure(
         { artA: 0, artB: 1 },
-        { asleep: [0, 1], fixedBoundary: [1, 0], velocities: [[0, 0], [0, 0]] },
+        {
+          asleep: [0, 1],
+          fixedBoundary: [1, 0],
+          velocities: [
+            [0, 0],
+            [0, 0],
+          ],
+        },
       ),
     ).toBe(true);
 
@@ -437,7 +411,14 @@ describe('shouldVetoClosureSleep & closed-loop sleeping (0d77c88)', () => {
     expect(
       shouldSkipSleepingClosure(
         { artA: 0, artB: 1 },
-        { asleep: [0, 1], fixedBoundary: [1, 0], velocities: [[0.2, 0], [0, 0]] },
+        {
+          asleep: [0, 1],
+          fixedBoundary: [1, 0],
+          velocities: [
+            [0.2, 0],
+            [0, 0],
+          ],
+        },
       ),
     ).toBe(false);
   });
@@ -517,7 +498,32 @@ describe('WGSL closure shaders', () => {
   });
 
   test('closure misalignment sleep veto runs in prepare before sleep commit and solve refreshes twists after closure update', () => {
-    const prep = prepareWGSL({ ...C, DIRECT_CLOSURE: 1, SLEEP: 1, NCOL: 8, NCOLW: 1, NBP: 16, NBP2: 32, NLP: 16, NDP: 16, UH: 64, ROWS: 24, MAXC: 64, TGT_HELD: 0, CTRL_KIND: 0, CTRL_A: 0, CTRL_B: 0, PATCH: 0, EXTRA: 0, COMPL: 0, FRIC: 0, SG: 0, SG32: 0, HAS_CABLES: 0, PINCH_BLOCKS: 0 });
+    const prep = prepareWGSL({
+      ...C,
+      DIRECT_CLOSURE: 1,
+      SLEEP: 1,
+      NCOL: 8,
+      NCOLW: 1,
+      NBP: 16,
+      NBP2: 32,
+      NLP: 16,
+      NDP: 16,
+      UH: 64,
+      ROWS: 24,
+      MAXC: 64,
+      TGT_HELD: 0,
+      CTRL_KIND: 0,
+      CTRL_A: 0,
+      CTRL_B: 0,
+      PATCH: 0,
+      EXTRA: 0,
+      COMPL: 0,
+      FRIC: 0,
+      SG: 0,
+      SG32: 0,
+      HAS_CABLES: 0,
+      PINCH_BLOCKS: 0,
+    });
     expect(prep).toContain('fn clos_check_misaligned_prep(');
     const vetoIdx = prep.indexOf('clos_check_misaligned_prep(c)');
     const ageIdx = prep.indexOf('// Ages: reset in vetoed or unsupported islands');
@@ -528,7 +534,27 @@ describe('WGSL closure shaders', () => {
     expect(build).toContain('let misaligned = clos_check_misaligned(c);');
     expect(build).toContain('art[A_SLP + na * 4u + 1u] = 0.0;');
 
-    const sol = solveWGSL({ ...C, DIRECT_CLOSURE: 1, NCOL: 8, NCOLW: 1, NBP: 16, NBP2: 32, NLP: 16, NDP: 16, UH: 64, ROWS: 24, MAXC: 64, PATCH: 0, EXTRA: 0, COMPL: 0, FRIC: 0, SG: 0, SG32: 0, HAS_CABLES: 0, PINCH_BLOCKS: 0 });
+    const sol = solveWGSL({
+      ...C,
+      DIRECT_CLOSURE: 1,
+      NCOL: 8,
+      NCOLW: 1,
+      NBP: 16,
+      NBP2: 32,
+      NLP: 16,
+      NDP: 16,
+      UH: 64,
+      ROWS: 24,
+      MAXC: 64,
+      PATCH: 0,
+      EXTRA: 0,
+      COMPL: 0,
+      FRIC: 0,
+      SG: 0,
+      SG32: 0,
+      HAS_CABLES: 0,
+      PINCH_BLOCKS: 0,
+    });
     expect(sol).toContain('art_twists(tid);');
     expect(sol).toContain('storageBarrier();\n  workgroupBarrier();');
   });

@@ -1,25 +1,35 @@
 import { describe, expect, test } from 'vite-plus/test';
-import {
-  SDF_BRICK_SIZE,
-  SDF_EMPTY_BRICK,
-  buildHullVertexAdjacency,
-  cookBrickSparseMeshSDF,
-  sampleBrickSparseSDF,
-} from '../src/sdf.js';
+import { SDF_BRICK_SIZE, SDF_EMPTY_BRICK, buildHullVertexAdjacency, cookBrickSparseMeshSDF, sampleBrickSparseSDF } from '../src/sdf.js';
 import { broadWGSL, shapesWGSL } from '../src/wgsl/broad.js';
 import { narrowWGSL } from '../src/wgsl/narrow.js';
 
 // Unit cube centered at origin: [-0.5, 0.5]^3 with outward CCW triangles.
 function makeUnitCubeMesh() {
   const vertices = new Float32Array([
-    -0.5, -0.5, -0.5, // 0
-     0.5, -0.5, -0.5, // 1
-     0.5,  0.5, -0.5, // 2
-    -0.5,  0.5, -0.5, // 3
-    -0.5, -0.5,  0.5, // 4
-     0.5, -0.5,  0.5, // 5
-     0.5,  0.5,  0.5, // 6
-    -0.5,  0.5,  0.5, // 7
+    -0.5,
+    -0.5,
+    -0.5, // 0
+    0.5,
+    -0.5,
+    -0.5, // 1
+    0.5,
+    0.5,
+    -0.5, // 2
+    -0.5,
+    0.5,
+    -0.5, // 3
+    -0.5,
+    -0.5,
+    0.5, // 4
+    0.5,
+    -0.5,
+    0.5, // 5
+    0.5,
+    0.5,
+    0.5, // 6
+    -0.5,
+    0.5,
+    0.5, // 7
   ]);
   const indices = new Uint32Array([
     // -Z face (normal 0,0,-1)
@@ -42,18 +52,43 @@ function makeUnitCubeMesh() {
 function makeIcosphereMesh(r = 0.5, subdivisions = 2) {
   const t = (1 + Math.sqrt(5)) / 2;
   const verts: number[][] = [
-    [-1, t, 0], [1, t, 0], [-1, -t, 0], [1, -t, 0],
-    [0, -1, t], [0, 1, t], [0, -1, -t], [0, 1, -t],
-    [t, 0, -1], [t, 0, 1], [-t, 0, -1], [-t, 0, 1],
+    [-1, t, 0],
+    [1, t, 0],
+    [-1, -t, 0],
+    [1, -t, 0],
+    [0, -1, t],
+    [0, 1, t],
+    [0, -1, -t],
+    [0, 1, -t],
+    [t, 0, -1],
+    [t, 0, 1],
+    [-t, 0, -1],
+    [-t, 0, 1],
   ].map((v) => {
     const l = Math.hypot(v[0], v[1], v[2]);
     return [(v[0] / l) * r, (v[1] / l) * r, (v[2] / l) * r];
   });
   let tris: number[][] = [
-    [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
-    [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
-    [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
-    [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+    [0, 11, 5],
+    [0, 5, 1],
+    [0, 1, 7],
+    [0, 7, 10],
+    [0, 10, 11],
+    [1, 5, 9],
+    [5, 11, 4],
+    [11, 10, 2],
+    [10, 7, 6],
+    [7, 1, 8],
+    [3, 9, 4],
+    [3, 4, 2],
+    [3, 2, 6],
+    [3, 6, 8],
+    [3, 8, 9],
+    [4, 9, 5],
+    [2, 4, 11],
+    [6, 2, 10],
+    [8, 6, 7],
+    [9, 8, 1],
   ];
   for (let s = 0; s < subdivisions; s++) {
     const cache = new Map<string, number>();
@@ -61,8 +96,11 @@ function makeIcosphereMesh(r = 0.5, subdivisions = 2) {
       const k = a < b ? `${a}_${b}` : `${b}_${a}`;
       const hit = cache.get(k);
       if (hit !== undefined) return hit;
-      const va = verts[a], vb = verts[b];
-      const mx = (va[0] + vb[0]) * 0.5, my = (va[1] + vb[1]) * 0.5, mz = (va[2] + vb[2]) * 0.5;
+      const va = verts[a],
+        vb = verts[b];
+      const mx = (va[0] + vb[0]) * 0.5,
+        my = (va[1] + vb[1]) * 0.5,
+        mz = (va[2] + vb[2]) * 0.5;
       const l = Math.hypot(mx, my, mz);
       const idx = verts.length;
       verts.push([(mx / l) * r, (my / l) * r, (mz / l) * r]);
@@ -71,7 +109,9 @@ function makeIcosphereMesh(r = 0.5, subdivisions = 2) {
     };
     const next: number[][] = [];
     for (const [a, b, c] of tris) {
-      const ab = mid(a, b), bc = mid(b, c), ca = mid(c, a);
+      const ab = mid(a, b),
+        bc = mid(b, c),
+        ca = mid(c, a);
       next.push([a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]);
     }
     tris = next;
@@ -81,18 +121,41 @@ function makeIcosphereMesh(r = 0.5, subdivisions = 2) {
 
 function baseC(extra: Record<string, number> = {}) {
   return {
-    NS: 4, NB: 2, MAXP: 64, MAXC: 64, WH: 64, AH: 64,
-    SF_BODY: 0, SF_SHAPE: 16, SF_HAABB: 48, SF_VERTS: 64, SF_FPLANE: 128,
-    SU_HULL: 0, SU_FACE: 16, SU_FV: 64, SU_HEDGE: 128, SU_EDGE: 144, SU_FILTER: 256,
-    P_BODY: 0, P_SHAPE: 4, P_AABB: 12,
-    FRICTION_COMBINE: 0, RESTITUTION_COMBINE: 0, ANG_ART: 0, SG: 0,
-    F_GAP_GATE: 1e30, F_FR_MUT: -1, F_FR_MUR: -1,
+    NS: 4,
+    NB: 2,
+    MAXP: 64,
+    MAXC: 64,
+    WH: 64,
+    AH: 64,
+    SF_BODY: 0,
+    SF_SHAPE: 16,
+    SF_HAABB: 48,
+    SF_VERTS: 64,
+    SF_FPLANE: 128,
+    SU_HULL: 0,
+    SU_FACE: 16,
+    SU_FV: 64,
+    SU_HEDGE: 128,
+    SU_EDGE: 144,
+    SU_FILTER: 256,
+    P_BODY: 0,
+    P_SHAPE: 4,
+    P_AABB: 12,
+    FRICTION_COMBINE: 0,
+    RESTITUTION_COMBINE: 0,
+    ANG_ART: 0,
+    SG: 0,
+    F_GAP_GATE: 1e30,
+    F_FR_MUT: -1,
+    F_FR_MUR: -1,
     ...extra,
   };
 }
 
 function checkBalancedWGSL(code: string) {
-  let braces = 0, parens = 0, brackets = 0;
+  let braces = 0,
+    parens = 0,
+    brackets = 0;
   for (const ch of code) {
     if (ch === '{') braces++;
     else if (ch === '}') braces--;
@@ -155,7 +218,7 @@ describe('cookBrickSparseMeshSDF & sampleBrickSparseSDF', () => {
     for (let bz = 0; bz < bzN; bz++) {
       for (let by = 0; by < byN; by++) {
         for (let bx = 1; bx < bxN; bx++) {
-          const left = sdf.brickTable[(bx - 1) + bxN * (by + byN * bz)];
+          const left = sdf.brickTable[bx - 1 + bxN * (by + byN * bz)];
           const right = sdf.brickTable[bx + bxN * (by + byN * bz)];
           if ((left === SDF_EMPTY_BRICK) !== (right === SDF_EMPTY_BRICK)) {
             const x = sdf.origin[0] + bx * SDF_BRICK_SIZE * sdf.cellSize[0];
@@ -214,13 +277,22 @@ describe('cookBrickSparseMeshSDF & sampleBrickSparseSDF', () => {
 describe('buildHullVertexAdjacency', () => {
   test('box hull: degree 3 per vertex, symmetric adjacency, extreme-corner seed', () => {
     const vertices = [
-      [-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.5, 0.5, -0.5], [-0.5, 0.5, -0.5],
-      [-0.5, -0.5,  0.5], [0.5, -0.5,  0.5], [0.5, 0.5,  0.5], [-0.5, 0.5,  0.5],
+      [-0.5, -0.5, -0.5],
+      [0.5, -0.5, -0.5],
+      [0.5, 0.5, -0.5],
+      [-0.5, 0.5, -0.5],
+      [-0.5, -0.5, 0.5],
+      [0.5, -0.5, 0.5],
+      [0.5, 0.5, 0.5],
+      [-0.5, 0.5, 0.5],
     ];
     const faces = [
-      [0, 3, 2, 1], [4, 5, 6, 7],
-      [0, 1, 5, 4], [2, 3, 7, 6],
-      [0, 4, 7, 3], [1, 2, 6, 5],
+      [0, 3, 2, 1],
+      [4, 5, 6, 7],
+      [0, 1, 5, 4],
+      [2, 3, 7, 6],
+      [0, 4, 7, 3],
+      [1, 2, 6, 5],
     ];
 
     const adj = buildHullVertexAdjacency({ vertices, faces });
@@ -269,17 +341,19 @@ describe('WGSL shader generation', () => {
   });
 
   test('narrowWGSL with HAS_SDF: 1 and HAS_HULL_ADJ: 1 includes SDF and CSR hill-climbing paths', () => {
-    const code = narrowWGSL(baseC({
-      HAS_SDF: 1,
-      HAS_HULL_ADJ: 1,
-      SU_VADJ_OFF: 300,
-      SU_VADJ_NB: 400,
-      SF_SDF_HDR: 200,
-      SF_SDF_DATA: 212,
-      SF_SDF_EDGES: 500,
-      SU_SDF_HDR: 600,
-      SU_SDF_TABLE: 616,
-    }));
+    const code = narrowWGSL(
+      baseC({
+        HAS_SDF: 1,
+        HAS_HULL_ADJ: 1,
+        SU_VADJ_OFF: 300,
+        SU_VADJ_NB: 400,
+        SF_SDF_HDR: 200,
+        SF_SDF_DATA: 212,
+        SF_SDF_EDGES: 500,
+        SU_SDF_HDR: 600,
+        SU_SDF_TABLE: 616,
+      }),
+    );
     checkBalancedWGSL(code);
     expect(code).toContain('fn sdf_sample(');
     expect(code).toContain('fn sdf_grad(');

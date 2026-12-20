@@ -67,13 +67,7 @@ function mockConstants(overrides: Record<string, number> = {}) {
 }
 
 // Helper: simple uncoupled PGS baseline for convergence comparison against APG.
-function solveUncoupledPGS(
-  G: Float64Array,
-  b: Float64Array,
-  mu: number,
-  nContacts: number,
-  iterations: number,
-) {
+function solveUncoupledPGS(G: Float64Array, b: Float64Array, mu: number, nContacts: number, iterations: number) {
   const n = 3 * nContacts;
   const x = new Float64Array(n);
   for (let it = 0; it < iterations; it++) {
@@ -141,26 +135,18 @@ describe('validatePinchBlockConfig (dda8723 no-silent-downgrade)', () => {
   });
 
   test('throws on contact_compliance instead of silently disabling', () => {
-    expect(() =>
-      validatePinchBlockConfig({ pinchBlocks: true, contact_compliance: true }),
-    ).toThrow(/contact_compliance/i);
-    expect(() =>
-      validatePinchBlockConfig({ pinch_blocks: true, contactCompliance: true }),
-    ).toThrow(/contact_compliance/i);
+    expect(() => validatePinchBlockConfig({ pinchBlocks: true, contact_compliance: true })).toThrow(/contact_compliance/i);
+    expect(() => validatePinchBlockConfig({ pinch_blocks: true, contactCompliance: true })).toThrow(/contact_compliance/i);
   });
 
   test('throws on coupled friction modes instead of silently disabling', () => {
     for (const mode of ['bisection', 'bisection_desaxce', 'coulomb_newton']) {
-      expect(() =>
-        validatePinchBlockConfig({ pinchBlocks: true, friction_mode: mode }),
-      ).toThrow(/decoupled friction/i);
+      expect(() => validatePinchBlockConfig({ pinchBlocks: true, friction_mode: mode })).toThrow(/decoupled friction/i);
     }
   });
 
   test('throws on contact adhesion instead of silently disabling', () => {
-    expect(() =>
-      validatePinchBlockConfig({ pinchBlocks: true, contact_adhesion: true }),
-    ).toThrow(/adhesion/i);
+    expect(() => validatePinchBlockConfig({ pinchBlocks: true, contact_adhesion: true })).toThrow(/adhesion/i);
   });
 
   test('throws on angular/torsional friction instead of silently disabling', () => {
@@ -173,15 +159,11 @@ describe('validatePinchBlockConfig (dda8723 no-silent-downgrade)', () => {
   });
 
   test('throws on articulated contact torsion instead of silently disabling', () => {
-    expect(() =>
-      validatePinchBlockConfig({ pinchBlocks: true, torsion: true }),
-    ).toThrow(/torsion/i);
+    expect(() => validatePinchBlockConfig({ pinchBlocks: true, torsion: true })).toThrow(/torsion/i);
   });
 
   test('throws when worldDofs exceeds 1024', () => {
-    expect(() =>
-      validatePinchBlockConfig({ pinchBlocks: true, worldDofs: 2048 }),
-    ).toThrow(/1024/);
+    expect(() => validatePinchBlockConfig({ pinchBlocks: true, worldDofs: 2048 })).toThrow(/1024/);
   });
 
   test('reports explicit topology downgrade when articulation count is insufficient', () => {
@@ -206,9 +188,7 @@ describe('pinchBufferLayout', () => {
     expect(layout.buffers.pinchF.binding).toBe(16);
     expect(layout.sizes.pinchUBytes % 16).toBe(0);
     expect(layout.sizes.pinchFBytes % 16).toBe(0);
-    expect(layout.sizes.totalBytes).toBe(
-      layout.sizes.pinchUBytes + layout.sizes.pinchFBytes,
-    );
+    expect(layout.sizes.totalBytes).toBe(layout.sizes.pinchUBytes + layout.sizes.pinchFBytes);
     expect(layout.sizes.delassusGBytes).toBe(4 * 48 * 48 * 4);
   });
 

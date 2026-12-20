@@ -1,7 +1,9 @@
 import { HEADER } from './common.js';
 
 export function csortWGSL(C) {
-  return HEADER(C, ['counters', 'contacts', 'scratch', 'craw']) + /* wgsl */ `
+  return (
+    HEADER(C, ['counters', 'contacts', 'scratch', 'craw']) +
+    /* wgsl */ `
 const SB: u32 = CSB;
 const SMALL: u32 = 512u;
 const MERGE_THREADS: u32 = 2048u;
@@ -82,16 +84,20 @@ fn rank_merge(@builtin(global_invocation_id) gid: vec3u) {
     place(slot, key.w);
   }
 }
-`;
+`
+  );
 }
 
 // Indirect dispatch size for the narrowphase.
 export function argsWGSL(C) {
-  return HEADER(C, ['counters', 'indirect']) + /* wgsl */ `
+  return (
+    HEADER(C, ['counters', 'indirect']) +
+    /* wgsl */ `
 @compute @workgroup_size(1)
 fn main() {
   indirect[0] = min(atomicLoad(&counters[0]), MAXP);
   indirect[1] = 1u; indirect[2] = 1u;
 }
-`;
+`
+  );
 }

@@ -185,39 +185,20 @@ export declare function solvePivotedQR(
   n: number,
   rankTol?: number,
 ): { x: Float64Array; rank: number; residual: number; normM: number };
-export declare function solveDampedNormalEq(
-  M: ArrayLike<number>,
-  b: ArrayLike<number>,
-  n: number,
-  damping: number,
-): Float64Array;
+export declare function solveDampedNormalEq(M: ArrayLike<number>, b: ArrayLike<number>, n: number, damping: number): Float64Array;
 
 export declare function rodCableResidual(cable: CableTapeRecord): Float64Array;
-export declare function rodCableResidualDtheta(
-  cable: CableTapeRecord,
-  dtheta: ArrayLike<number>,
-): Float64Array;
+export declare function rodCableResidualDtheta(cable: CableTapeRecord, dtheta: ArrayLike<number>): Float64Array;
 export declare function rodCableJacobians(cable: CableTapeRecord): {
   dR_dq: Float64Array;
   dR_dv: Float64Array;
   dR_da: Float64Array;
 };
-export declare function rodCableResidualVJP(
-  cable: CableTapeRecord,
-  dR: ArrayLike<number>,
-): { dq: Float64Array; dv: Float64Array; da: Float64Array };
+export declare function rodCableResidualVJP(cable: CableTapeRecord, dR: ArrayLike<number>): { dq: Float64Array; dv: Float64Array; da: Float64Array };
 
 export declare function createStepTape(meta?: StepTapeMeta): StepTape;
-export declare function backwardStepCPU(
-  tape: StepTape,
-  upstreamGrad?: UpstreamGrad,
-  opts?: BackwardOptions,
-): BackwardStepResult;
-export declare function backwardRolloutCPU(
-  tapes: StepTape[],
-  terminalGrad?: TerminalGrad,
-  opts?: BackwardOptions,
-): BackwardRolloutResult;
+export declare function backwardStepCPU(tape: StepTape, upstreamGrad?: UpstreamGrad, opts?: BackwardOptions): BackwardStepResult;
+export declare function backwardRolloutCPU(tapes: StepTape[], terminalGrad?: TerminalGrad, opts?: BackwardOptions): BackwardRolloutResult;
 
 export declare function tapeBufferLayout(
   maxSteps?: number,

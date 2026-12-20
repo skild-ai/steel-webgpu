@@ -153,7 +153,12 @@ export declare class SceneBuilder {
   addGroundPlane(options?: { height?: number } & ShapeOptions): number;
   addVisualMesh(body: number, options: { vertices: Vec | number[][]; indices: Vec; xform?: Transform; color?: Vec3 }): void;
   addCollisionFilter(shapeA: number, shapeB: number): void;
-  addJoint(type: number, parent: number, child: number, options?: JointOptions & { axes?: Vec3[]; linear?: number; isLoop?: boolean; dofs?: DofOptions[] }): number;
+  addJoint(
+    type: number,
+    parent: number,
+    child: number,
+    options?: JointOptions & { axes?: Vec3[]; linear?: number; isLoop?: boolean; dofs?: DofOptions[] },
+  ): number;
   addJointRevolute(parent: number, child: number, options?: { axis?: Vec3 } & JointOptions): number;
   addJointPrismatic(parent: number, child: number, options?: { axis?: Vec3 } & JointOptions): number;
   addJointBall(parent: number, child: number, options?: JointOptions): number;

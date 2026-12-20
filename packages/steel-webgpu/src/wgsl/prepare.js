@@ -32,7 +32,13 @@ export function prepareWGSL(C) {
     S_UTORS: 0,
     S_TMEM: 0,
   });
-  return (C.SG ? 'enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n' : '') + HEADER(C, ['statF', 'statU', 'poses', 'vel', 'counters', 'contacts', 'sched', 'rows', 'warm', 'art']) + defs + BODY + ART + /* wgsl */ `
+  return (
+    (C.SG ? 'enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n' : '') +
+    HEADER(C, ['statF', 'statU', 'poses', 'vel', 'counters', 'contacts', 'sched', 'rows', 'warm', 'art']) +
+    defs +
+    BODY +
+    ART +
+    /* wgsl */ `
 const WG: u32 = PWG;
 var<workgroup> wkey: array<u32, MAXU>;
 var<workgroup> wcol: array<u32, MAXU>;
@@ -212,7 +218,9 @@ var<workgroup> wjsplit: array<atomic<u32>, NLP>;
 // Inclusive scan of wscan over WG threads: per-subgroup adds, then one pass over the subgroup totals,
 // on devices whose subgroups are always 32 lanes (SG32); else Hillis-Steele.
 var<workgroup> wsgsum: array<u32, 32>;
-${C.SG32 ? `fn scan_sg(tid: u32) {
+${
+  C.SG32
+    ? `fn scan_sg(tid: u32) {
   let incl = subgroupInclusiveAdd(wscan[tid]);
   if (tid % 32u == 31u) { wsgsum[tid / 32u] = incl; }
   workgroupBarrier();
@@ -220,9 +228,14 @@ ${C.SG32 ? `fn scan_sg(tid: u32) {
   workgroupBarrier();
   wscan[tid] = incl + wsgsum[tid / 32u];
   workgroupBarrier();
-}` : ''}
+}`
+    : ''
+}
 fn scan(tid: u32) {
-${C.SG32 ? '  scan_sg(tid);\n}\n' : `  for (var off = 1u; off < WG; off <<= 1u) {
+${
+  C.SG32
+    ? '  scan_sg(tid);\n}\n'
+    : `  for (var off = 1u; off < WG; off <<= 1u) {
     var v = 0u;
     if (tid >= off) { v = wscan[tid - off]; }
     workgroupBarrier();
@@ -230,7 +243,8 @@ ${C.SG32 ? '  scan_sg(tid);\n}\n' : `  for (var off = 1u; off < WG; off <<= 1u) 
     workgroupBarrier();
   }
 }
-`}
+`
+}
 // Body response: twist change for a unit (force, torque) impulse.
 // As body_response, with a link's unsplit (exact tree) response.
 fn body_response_unsplit(b: i32, f: vec3f, t: vec3f) -> array<vec3f, 2> {
@@ -424,7 +438,9 @@ fn sleep_islands(tid: u32) {
       if (art[A_SLP + n * 4u + 1u] < 0.5) {
         let lin = vel[n * 2u].xyz;
         let ang = vel[n * 2u + 1u].xyz;
-${sleepMotion ? `        let invMass = body_inv_mass(i32(n));
+${
+  sleepMotion
+    ? `        let invMass = body_inv_mass(i32(n));
         if (invMass > 0.0) {
           let po = A_SLP_POSE + n * 8u;
           let comWorld = poses[P_BODY + n * 2u].xyz;
@@ -442,7 +458,9 @@ ${sleepMotion ? `        let invMass = body_inv_mass(i32(n));
           moving = !fin || !sleep_displacement_quiet(dispSq, F_SLEEP_MOTION * F_SLEEP_MOTION);
         } else {
           moving = length(lin) > F_SLEEP_LIN || length(ang) > F_SLEEP_ANG;
-        }` : `        moving = length(lin) > F_SLEEP_LIN || length(ang) > F_SLEEP_ANG;`}
+        }`
+    : `        moving = length(lin) > F_SLEEP_LIN || length(ang) > F_SLEEP_ANG;`
+}
       }
       veto = P.pick_target.w > 0.5 && u32(P.pick_local.w) == n;
     } else {
@@ -453,7 +471,9 @@ ${sleepMotion ? `        let invMass = body_inv_mass(i32(n));
         let v = ldsv(lo(l) + L_V);
         let b = u32(link_body(l));
         if (art[A_SLP + n * 4u + 1u] < 0.5) {
-${sleepMotion ? `          let invMass = body_inv_mass(i32(b));
+${
+  sleepMotion
+    ? `          let invMass = body_inv_mass(i32(b));
           if (invMass > 0.0) {
             let po = A_SLP_POSE + b * 8u;
             let comWorld = poses[P_BODY + b * 2u].xyz;
@@ -471,7 +491,9 @@ ${sleepMotion ? `          let invMass = body_inv_mass(i32(b));
             if (!fin || !sleep_displacement_quiet(dispSq, F_SLEEP_MOTION * F_SLEEP_MOTION)) { moving = true; }
           } else if (length(v.l) > F_SLEEP_LIN || length(v.a) > F_SLEEP_ANG) {
             moving = true;
-          }` : `          if (length(v.l) > F_SLEEP_LIN || length(v.a) > F_SLEEP_ANG) { moving = true; }`}
+          }`
+    : `          if (length(v.l) > F_SLEEP_LIN || length(v.a) > F_SLEEP_ANG) { moving = true; }`
+}
         }
         if (P.pick_target.w > 0.5 && u32(P.pick_local.w) == b) { veto = true; }
       }
@@ -502,7 +524,9 @@ ${sleepMotion ? `          let invMass = body_inv_mass(i32(b));
     var age = art[A_SLP + n * 4u];
     if ((f & 2u) != 0u || (f & 1u) == 0u) { age = 0.0; } else { age = min(age + P.dt, F_SLEEP_TIME); }
     art[A_SLP + n * 4u] = age;
-${sleepMotion ? `    if (n < NB) {
+${
+  sleepMotion
+    ? `    if (n < NB) {
       let po = A_SLP_POSE + n * 8u;
       if (age == 0.0 || art[po + 3u] < 0.5) {
         let comWorld = poses[P_BODY + n * 2u].xyz;
@@ -522,7 +546,9 @@ ${sleepMotion ? `    if (n < NB) {
           art[po + 4u] = bodyRot.x; art[po + 5u] = bodyRot.y; art[po + 6u] = bodyRot.z; art[po + 7u] = bodyRot.w;
         }
       }
-    }` : ''}
+    }`
+    : ''
+}
     if (age < F_SLEEP_TIME) { atomicOr(&sched[S_UFF + r], 4u); }
   }
   storageBarrier(); workgroupBarrier();
@@ -620,7 +646,9 @@ ${sparseTors ? '  atomicStore(&sched[S_UTORS + sp], 0xffffffffu);\n' : ''}  let 
   var seed = st;
   for (var i = st; i < st + n; i++) { if (rows[i * ROWS + 1u].w < rows[seed * ROWS + 1u].w) { seed = i; } }
   let ns = rows[seed * ROWS].xyz;
-${sparseTors ? `  let kept = S_KEPT + atomicLoad(&sched[S_OSTART + sp]) - st;
+${
+  sparseTors
+    ? `  let kept = S_KEPT + atomicLoad(&sched[S_OSTART + sp]) - st;
   let ps = contacts[atomicLoad(&sched[kept + seed]) * 5u].xyz;
   var r = 0.0;
   for (var i = st; i < st + n; i++) {
@@ -643,7 +671,8 @@ ${sparseTors ? `  let kept = S_KEPT + atomicLoad(&sched[S_OSTART + sp]) - st;
   st3(tb + 4u, Ma[1]); art[tb + 7u] = select(0.0, 1.0 / (k + F_CFM), k > 1e-12);
   st3(tb + 8u, Mb[0]); art[tb + 11u] = 0.0;
   st3(tb + 12u, Mb[1]); art[tb + 15u] = r;
-  st3(tb + 16u, ns); art[tb + 19u] = f32(atomicLoad(&sched[S_TMEM + st]));` : `  let ps = rows[seed * ROWS + TO + 4u].xyz;
+  st3(tb + 16u, ns); art[tb + 19u] = f32(atomicLoad(&sched[S_TMEM + st]));`
+    : `  let ps = rows[seed * ROWS + TO + 4u].xyz;
   var r = 0.0;
   for (var i = st; i < st + n; i++) {
     let o = i * ROWS;
@@ -660,7 +689,8 @@ ${sparseTors ? `  let kept = S_KEPT + atomicLoad(&sched[S_OSTART + sp]) - st;
   rows[L + TO + 1u] = vec4f(Ma[1], select(0.0, 1.0 / (k + F_CFM), k > 1e-12));
   rows[L + TO + 2u] = vec4f(Mb[0], 0.0);
   rows[L + TO + 3u] = vec4f(Mb[1], r);
-  rows[L + TO + 4u] = vec4f(ns, lead);`}
+  rows[L + TO + 4u] = vec4f(ns, lead);`
+}
 }
 
 // Order-preserving float <-> u32 conversion for parallel min/max reductions (PR #57).
@@ -2001,7 +2031,8 @@ fn main(@builtin(local_invocation_index) tid: u32) {
   }
 
 }
-`;
+`
+  );
 }
 
 // ---------------------------------------------------------------------------

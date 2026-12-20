@@ -402,12 +402,12 @@ describe('backwardStepCPU — coupled pinch block implicit endpoint adjoint', ()
     // Contact 1 (right finger pushing object in -x): J_n1 = [-1, 0, 0, 0, +1]
     // Tangents along y and z on both faces
     const Jrows = [
-      [1, 0, 0, -1, 0],  // n0
-      [0, 1, 0, 0, 0],   // t0_1 (y)
-      [0, 0, 1, 0, 0],   // t0_2 (z)
-      [-1, 0, 0, 0, 1],  // n1
-      [0, 1, 0, 0, 0],   // t1_1 (y)
-      [0, 0, 1, 0, 0],   // t1_2 (z)
+      [1, 0, 0, -1, 0], // n0
+      [0, 1, 0, 0, 0], // t0_1 (y)
+      [0, 0, 1, 0, 0], // t0_2 (z)
+      [-1, 0, 0, 0, 1], // n1
+      [0, 1, 0, 0, 0], // t1_1 (y)
+      [0, 0, 1, 0, 0], // t1_2 (z)
     ];
 
     const m = 6;
@@ -498,13 +498,17 @@ describe('backwardStepCPU — coupled pinch block implicit endpoint adjoint', ()
 
     const eps = 1e-4;
     for (let i = 0; i < 5; i++) {
-      const vp = [...qd0]; vp[i] += eps;
-      const vm = [...qd0]; vm[i] -= eps;
+      const vp = [...qd0];
+      vp[i] += eps;
+      const vm = [...qd0];
+      vm[i] -= eps;
       const fdV = (loss(vp, tau) - loss(vm, tau)) / (2 * eps);
       expect(relErr(bw.dqd0[i], fdV, 1e-4)).toBeLessThan(2e-3);
 
-      const tp = [...tau]; tp[i] += eps;
-      const tm = [...tau]; tm[i] -= eps;
+      const tp = [...tau];
+      tp[i] += eps;
+      const tm = [...tau];
+      tm[i] -= eps;
       const fdT = (loss(qd0, tp) - loss(qd0, tm)) / (2 * eps);
       expect(relErr(bw.dtau[i], fdT, 1e-4)).toBeLessThan(2e-3);
     }
@@ -538,14 +542,7 @@ describe('backwardStepCPU — coupled pinch block implicit endpoint adjoint', ()
 // ---------------------------------------------------------------------------
 
 describe('backwardStepCPU — bilateral loop-closure implicit adjoint', () => {
-  function forwardClosureStep(params: {
-    dt: number;
-    q0: number[];
-    qd0: number[];
-    tau: number[];
-    targetQ: number[];
-    targetQd: number[];
-  }) {
+  function forwardClosureStep(params: { dt: number; q0: number[]; qd0: number[]; tau: number[]; targetQ: number[]; targetQd: number[] }) {
     const { dt, q0, qd0, tau, targetQ, targetQd } = params;
     const nDofs = 4;
     const massDiag = [1.2, 0.8, 1.5, 0.9];
@@ -555,9 +552,7 @@ describe('backwardStepCPU — bilateral loop-closure implicit adjoint', () => {
     const hDiag = massDiag.map((m, i) => m + dt * kd[i] + dt * dt * kp[i]);
     const qdFree = new Float64Array(nDofs);
     for (let i = 0; i < nDofs; i++) {
-      qdFree[i] =
-        (massDiag[i] * qd0[i] + dt * (tau[i] + kp[i] * (targetQ[i] - q0[i]) + kd[i] * targetQd[i])) /
-        hDiag[i];
+      qdFree[i] = (massDiag[i] * qd0[i] + dt * (tau[i] + kp[i] * (targetQ[i] - q0[i]) + kd[i] * targetQd[i])) / hDiag[i];
     }
 
     // Two coupled bilateral loop-closure rows with Baumgarte position stabilization
@@ -691,8 +686,20 @@ describe('cable joint exact analytical VJP (commit 89fdcc7)', () => {
     for (let axis = 0; axis < 3; axis++) {
       const e = [axis === 0 ? 1 : 0, axis === 1 ? 1 : 0, axis === 2 ? 1 : 0];
       const analytic = rodCableResidualDtheta(cable, e);
-      const rPlus = rodCableResidual({ ...cable, qAng: perturbQuat(cable.qAng, e.map((v) => v * eps)) });
-      const rMinus = rodCableResidual({ ...cable, qAng: perturbQuat(cable.qAng, e.map((v) => -v * eps)) });
+      const rPlus = rodCableResidual({
+        ...cable,
+        qAng: perturbQuat(
+          cable.qAng,
+          e.map((v) => v * eps),
+        ),
+      });
+      const rMinus = rodCableResidual({
+        ...cable,
+        qAng: perturbQuat(
+          cable.qAng,
+          e.map((v) => -v * eps),
+        ),
+      });
       for (let r = 0; r < 3; r++) {
         const fd = (rPlus[r] - rMinus[r]) / (2 * eps);
         expect(relErr(analytic[r], fd)).toBeLessThan(1e-5);
@@ -702,12 +709,14 @@ describe('cable joint exact analytical VJP (commit 89fdcc7)', () => {
     const dR = [0.7, -0.5, 1.1];
     const vjp = rodCableResidualVJP(cable, dR);
     for (let i = 0; i < 3; i++) {
-      const vPlus = [...cable.vAng]; vPlus[i] += eps;
-      const vMinus = [...cable.vAng]; vMinus[i] -= eps;
+      const vPlus = [...cable.vAng];
+      vPlus[i] += eps;
+      const vMinus = [...cable.vAng];
+      vMinus[i] -= eps;
       const rP = rodCableResidual({ ...cable, vAng: vPlus });
       const rM = rodCableResidual({ ...cable, vAng: vMinus });
       let fdV = 0;
-      for (let r = 0; r < 3; r++) fdV += dR[r] * (rP[r] - rM[r]) / (2 * eps);
+      for (let r = 0; r < 3; r++) fdV += (dR[r] * (rP[r] - rM[r])) / (2 * eps);
       expect(relErr(vjp.dv[i], fdV)).toBeLessThan(1e-5);
     }
   });
@@ -736,19 +745,27 @@ describe('cable joint exact analytical VJP (commit 89fdcc7)', () => {
 
     // Check dpLin (0..2) and dtheta (3..5)
     for (let i = 0; i < 3; i++) {
-      const pPlus = [...cable.pLin]; pPlus[i] += eps;
-      const pMinus = [...cable.pLin]; pMinus[i] -= eps;
+      const pPlus = [...cable.pLin];
+      pPlus[i] += eps;
+      const pMinus = [...cable.pLin];
+      pMinus[i] -= eps;
       const rP = rodCableResidual({ ...cable, pLin: pPlus });
       const rM = rodCableResidual({ ...cable, pLin: pMinus });
       let fd = 0;
-      for (let r = 0; r < 6; r++) fd += dR[r] * (rP[r] - rM[r]) / (2 * eps);
+      for (let r = 0; r < 6; r++) fd += (dR[r] * (rP[r] - rM[r])) / (2 * eps);
       expect(relErr(vjp.dq[i], fd)).toBeLessThan(1e-5);
 
       const e = [i === 0 ? eps : 0, i === 1 ? eps : 0, i === 2 ? eps : 0];
       const qP = rodCableResidual({ ...cable, qAng: perturbQuat(cable.qAng, e) });
-      const qM = rodCableResidual({ ...cable, qAng: perturbQuat(cable.qAng, e.map((x) => -x)) });
+      const qM = rodCableResidual({
+        ...cable,
+        qAng: perturbQuat(
+          cable.qAng,
+          e.map((x) => -x),
+        ),
+      });
       let fdTh = 0;
-      for (let r = 0; r < 6; r++) fdTh += dR[r] * (qP[r] - qM[r]) / (2 * eps);
+      for (let r = 0; r < 6; r++) fdTh += (dR[r] * (qP[r] - qM[r])) / (2 * eps);
       expect(relErr(vjp.dq[3 + i], fdTh)).toBeLessThan(1e-5);
     }
   });
@@ -835,23 +852,40 @@ describe('cable joint exact analytical VJP (commit 89fdcc7)', () => {
 
     const eps = 1e-6;
     for (let i = 0; i < 3; i++) {
-      const pp = [...pLin]; pp[i] += eps;
-      const pm = [...pLin]; pm[i] -= eps;
+      const pp = [...pLin];
+      pp[i] += eps;
+      const pm = [...pLin];
+      pm[i] -= eps;
       const fdP = (loss(pp, qAng, qd0, tau) - loss(pm, qAng, qd0, tau)) / (2 * eps);
       expect(relErr(bw.dq0[i], fdP)).toBeLessThan(1e-4);
 
       const e = [i === 0 ? eps : 0, i === 1 ? eps : 0, i === 2 ? eps : 0];
-      const fdTh = (loss(pLin, perturbQuat(qAng, e), qd0, tau) - loss(pLin, perturbQuat(qAng, e.map((x) => -x)), qd0, tau)) / (2 * eps);
+      const fdTh =
+        (loss(pLin, perturbQuat(qAng, e), qd0, tau) -
+          loss(
+            pLin,
+            perturbQuat(
+              qAng,
+              e.map((x) => -x),
+            ),
+            qd0,
+            tau,
+          )) /
+        (2 * eps);
       expect(relErr(bw.dq0[3 + i], fdTh)).toBeLessThan(1e-4);
     }
     for (let i = 0; i < 6; i++) {
-      const vp = [...qd0]; vp[i] += eps;
-      const vm = [...qd0]; vm[i] -= eps;
+      const vp = [...qd0];
+      vp[i] += eps;
+      const vm = [...qd0];
+      vm[i] -= eps;
       const fdV = (loss(pLin, qAng, vp, tau) - loss(pLin, qAng, vm, tau)) / (2 * eps);
       expect(relErr(bw.dqd0[i], fdV)).toBeLessThan(1e-4);
 
-      const tp = [...tau]; tp[i] += eps;
-      const tm = [...tau]; tm[i] -= eps;
+      const tp = [...tau];
+      tp[i] += eps;
+      const tm = [...tau];
+      tm[i] -= eps;
       const fdT = (loss(pLin, qAng, qd0, tp) - loss(pLin, qAng, qd0, tm)) / (2 * eps);
       expect(relErr(bw.dtau[i], fdT)).toBeLessThan(1e-4);
     }
@@ -918,25 +952,33 @@ describe('backwardRolloutCPU — multi-step reverse-mode VJP', () => {
 
     const eps = 1e-6;
     for (let i = 0; i < 6; i++) {
-      const qp = [...qInit]; qp[i] += eps;
-      const qm = [...qInit]; qm[i] -= eps;
+      const qp = [...qInit];
+      qp[i] += eps;
+      const qm = [...qInit];
+      qm[i] -= eps;
       expect(relErr(bw.dq0[i], (loss(qp, qdInit, taus, targetQs) - loss(qm, qdInit, taus, targetQs)) / (2 * eps))).toBeLessThan(1e-4);
 
-      const vp = [...qdInit]; vp[i] += eps;
-      const vm = [...qdInit]; vm[i] -= eps;
+      const vp = [...qdInit];
+      vp[i] += eps;
+      const vm = [...qdInit];
+      vm[i] -= eps;
       expect(relErr(bw.dqd0[i], (loss(qInit, vp, taus, targetQs) - loss(qInit, vm, taus, targetQs)) / (2 * eps))).toBeLessThan(1e-4);
     }
 
     // Check per-step control & PD target gradients at step 0 and step T-1
     for (const step of [0, 2, T - 1]) {
       for (const dof of [0, 1, 2]) {
-        const tp = taus.map((row) => [...row]); tp[step][dof] += eps;
-        const tm = taus.map((row) => [...row]); tm[step][dof] -= eps;
+        const tp = taus.map((row) => [...row]);
+        tp[step][dof] += eps;
+        const tm = taus.map((row) => [...row]);
+        tm[step][dof] -= eps;
         const fdTau = (loss(qInit, qdInit, tp, targetQs) - loss(qInit, qdInit, tm, targetQs)) / (2 * eps);
         expect(relErr(bw.dtau[step][dof], fdTau)).toBeLessThan(1e-4);
 
-        const qp = targetQs.map((row) => [...row]); qp[step][dof] += eps;
-        const qm = targetQs.map((row) => [...row]); qm[step][dof] -= eps;
+        const qp = targetQs.map((row) => [...row]);
+        qp[step][dof] += eps;
+        const qm = targetQs.map((row) => [...row]);
+        qm[step][dof] -= eps;
         const fdTgt = (loss(qInit, qdInit, taus, qp) - loss(qInit, qdInit, taus, qm)) / (2 * eps);
         expect(relErr(bw.dTargetQ[step][dof], fdTgt)).toBeLessThan(1e-4);
       }
@@ -959,9 +1001,7 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     expect(layout.sizes.tapeFBytes).toBe(layout.buffers.tapeF.count * 4);
     expect(layout.sizes.tapeUBytes).toBe(layout.buffers.tapeU.count * 4);
     expect(layout.sizes.adjointFBytes).toBe(layout.buffers.adjointF.count * 4);
-    expect(layout.sizes.totalBytes).toBe(
-      layout.sizes.tapeFBytes + layout.sizes.tapeUBytes + layout.sizes.adjointFBytes,
-    );
+    expect(layout.sizes.totalBytes).toBe(layout.sizes.tapeFBytes + layout.sizes.tapeUBytes + layout.sizes.adjointFBytes);
   });
 
   it('generates clean WGSL for tapeCaptureWGSL and backwardAdjointWGSL', () => {
@@ -1006,11 +1046,16 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     expect(adjoint).toContain('ADJ_OFF_OVERFLOW');
     expect(adjoint).toContain('if (totalAct > ADJ_MAX_ACTIVE)');
     // Exact articulated effective-mass solve from per-substep taped state + drive effort-limit saturation
+    expect(capture).toContain('let qIdx = select(d, qs + (d - d0), linkIdx < NL);');
+    expect(capture).toContain('tapeF[off + 0u] = art[A_Q + qIdx];');
     expect(adjoint).toContain('art[A_TGT + d] = tapeF[off + 2u];');
     expect(adjoint).toContain('art_fk(a);');
     expect(adjoint).toContain('art_factor(a);');
     expect(adjoint).toContain('art_solve_gen(a, &rhs, &w);');
     expect(adjoint).toContain('if (abs(ti) > dr.w)');
+    // Row-drive scenes (DRIVE_ROWS: 1) must still factor implicit drive diagonals in backwardAdjointWGSL
+    const adjointRowDrive = backwardAdjointWGSL({ ...C, DRIVE_ROWS: 1 });
+    expect(adjointRowDrive).toContain('const DRIVE_ROWS: u32 = 0u;');
     // Pre-clamp contact overflow and articulated-contact rejection
     expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 2u]');
     expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 1u] = 1.0;');
@@ -1018,12 +1063,7 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
 
   it('rejects incomplete backward passes on tape step, contact, active-row, and articulated-contact overflows', async () => {
     const layout = tapeBufferLayout(4, 32, 4, 4);
-    const makeMockSim = (
-      tapeOverflowed: boolean,
-      overflowActiveRows: number,
-      artContactFlag = 0,
-      contactTapeOverflow = 0,
-    ) => {
+    const makeMockSim = (tapeOverflowed: boolean, overflowActiveRows: number, artContactFlag = 0, contactTapeOverflow = 0) => {
       const outF = new Float32Array(layout.sizes.adjointFBytes / 4);
       outF[layout.constants.ADJ_OFF_OVERFLOW] = overflowActiveRows;
       outF[layout.constants.ADJ_OFF_OVERFLOW + 1] = artContactFlag;
@@ -1064,11 +1104,15 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
                   end() {},
                 };
               },
-              finish() { return {}; },
+              finish() {
+                return {};
+              },
             };
           },
         },
-        async read() { return outF.buffer; },
+        async read() {
+          return outF.buffer;
+        },
       };
     };
 

@@ -331,7 +331,11 @@ fn rod_shift_twist_vec(v: array<f32, 6>, e: vec3f) -> array<f32, 6> {
  */
 export function rodTreeForwardWGSL(C) {
   const MC = mergeConsts(C);
-  return HEADER(MC, ['statF', 'statU', 'poses', 'vel', 'art']) + ROD_MATERIAL_WGSL + ROD_COMMON_WGSL + /* wgsl */ `
+  return (
+    HEADER(MC, ['statF', 'statU', 'poses', 'vel', 'art']) +
+    ROD_MATERIAL_WGSL +
+    ROD_COMMON_WGSL +
+    /* wgsl */ `
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let a = gid.x;
@@ -613,7 +617,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
 }
-`;
+`
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -631,7 +636,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
  */
 export function rodTreeBackwardABAWGSL(C) {
   const MC = mergeConsts(C);
-  return HEADER(MC, ['statF', 'statU', 'poses', 'vel', 'art', 'warm']) + ROD_MATERIAL_WGSL + ROD_COMMON_WGSL + /* wgsl */ `
+  return (
+    HEADER(MC, ['statF', 'statU', 'poses', 'vel', 'art', 'warm']) +
+    ROD_MATERIAL_WGSL +
+    ROD_COMMON_WGSL +
+    /* wgsl */ `
 fn rod_m6_mul(A: array<f32, 36>, B: array<f32, 36>) -> array<f32, 36> {
   var C: array<f32, 36>;
   for (var r = 0u; r < 6u; r = r + 1u) {
@@ -1408,5 +1417,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
 }
-`;
+`
+  );
 }
