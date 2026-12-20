@@ -556,7 +556,35 @@ describe('WGSL closure shaders', () => {
       PINCH_BLOCKS: 0,
     });
     expect(sol).toContain('art_twists(tid);');
-    expect(sol).toContain('storageBarrier();\n  workgroupBarrier();');
+    // Direct loop closure solver stages compact live-row Cholesky factor into workgroup SRAM once per substep.
+    expect(sol).toContain('var<workgroup> wDirL: array<f32, 2080>;');
+    expect(sol).toContain('var<workgroup> wDirLive: array<u32, 64>;');
+    expect(sol).toContain('var<workgroup> wDirInvD: array<f32, 64>;');
+    expect(sol).toContain('if (workgroupUniformLoad(&wDirCachedBlk) != blk_id)');
+    // Verify fallback path without SRAM cache when workgroup memory budget is tight.
+    const solFallback = solveWGSL({
+      ...C,
+      DIRECT_CLOSURE: 1,
+      NCOL: 8,
+      NCOLW: 1,
+      NBP: 450,
+      NBP2: 900,
+      NLP: 16,
+      NDP: 16,
+      UH: 64,
+      ROWS: 24,
+      MAXC: 64,
+      PATCH: 0,
+      EXTRA: 0,
+      COMPL: 0,
+      FRIC: 0,
+      SG: 0,
+      SG32: 0,
+      HAS_CABLES: 0,
+      PINCH_BLOCKS: 0,
+    });
+    expect(solFallback).not.toContain('var<workgroup> wDirL:');
+    expect(solFallback).toContain('art_twists(tid);');
   });
 
   test('fixed closure derives restRotation = parentQuat * conj(childQuat) for aligned non-identity welds', () => {

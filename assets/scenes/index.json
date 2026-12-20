@@ -317,9 +317,16 @@
  {
   "name": "newton_cable_plectoneme",
   "title": "Cable plectoneme",
-  "about": "An 80-segment twist-stiff cable suspended in a hanging arc between fixed endpoints with rod self-contact (exact Newton example_cable_plectoneme.py).",
+  "about": "An 80-segment twist-stiff cable clamped at both endpoints counter-twists 6 turns, buckles out of plane, and supercoils with rod self-contact (exact Newton example_cable_plectoneme.py).",
   "category": "Cables",
-  "short": "An 80-segment twist-stiff cable hangs in an arc with self-contact."
+  "short": "An 80-segment cable counter-twists, buckles, and supercoils with self-contact."
+ },
+ {
+  "name": "franka_cable_pick_place",
+  "title": "Franka FR3 cable pick & place",
+  "about": "A real Franka FR3 robot arm and two-finger gripper reaches down, pinches a 19-segment deformable native cable, lifts and carries it across the workbench, sets it down, and releases it (exact Newton example_franka_cable_ik_pick_place.py).",
+  "category": "Cables",
+  "short": "A Franka FR3 arm picks up a deformable cable, carries it, and places it."
  },
  {
   "name": "loop_strandbeest_blocks",

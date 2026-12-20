@@ -13,7 +13,14 @@ import {
   stepRodTreeCPU,
   validateCableDescriptor,
 } from '../src/cable.js';
-import { CABLE_COLORED_HELPERS, ROD_MATERIAL_WGSL, rodTreeBackwardABAWGSL, rodTreeForwardWGSL } from '../src/wgsl/cable.js';
+import {
+  CABLE_COLORED_HELPERS,
+  ROD_MATERIAL_WGSL,
+  rodTreeBackwardABAWGSL,
+  rodTreeFactorWGSL,
+  rodTreeForwardWGSL,
+  rodTreeSolveHooksWGSL,
+} from '../src/wgsl/cable.js';
 
 import { SceneBuilder } from '../src/builder.js';
 
@@ -587,5 +594,123 @@ describe('SceneBuilder cable compilation (world anchors, explicit frames, wake o
     expect(res.steppedArticulations).toBe(1);
     expect(state.asleep[0]).toBe(0);
     expect(Math.abs(state.bodyPos[tip * 3] - posBeforeX)).toBeGreaterThan(1e-4);
+  });
+
+  test('rodAnchors and rodClamps compile and emit counter-twist + clamp hooks in WGSL', () => {
+    const b = new SceneBuilder();
+    const b0 = b.addBody({ xform: [0, 0, 1.0, 0, 0, 0, 1], mass: 0.05 });
+    const b1 = b.addBody({ xform: [0.1, 0, 1.0, 0, 0, 0, 1], mass: 0.05 });
+    b.addJointCable(b0, b1, {
+      parentXform: [0.05, 0, 0, 0, 0, 0, 1],
+      childXform: [-0.05, 0, 0, 0, 0, 0, 1],
+      bendStiffness: 5,
+      twistStiffness: 50,
+    });
+    const S = b.finalize().json;
+    const tree = compileRodTree(S.cables!, S.bodies, S.joints, {
+      rodAnchors: [{ body: b0, anchor_body: -1, offset: [0, 0, 1], quat: [0, 0, 0, 1], twist_sign: -0.5 }],
+      rodClamps: [{ body: b1, pos: [0.1, 0, 1], quat: [0, 0, 0, 1], compliance: 1e-7, twist_axis: [1, 0, 0], twist_sign: 0.5 }],
+    });
+    expect(tree.closures.length).toBe(1);
+    expect(tree.closures[0].type).toBe('world_clamp');
+    expect(tree.rodStatU[tree.layout.RU_ANCHOR + 1]).toBeGreaterThan(0);
+
+    const cfg = {
+      NB: 2,
+      NS: 2,
+      NA: 1,
+      NL: 1,
+      ND: 1,
+      NDA: 1,
+      MAXLP: 2,
+      NLOOP: 0,
+      NMIMIC: 0,
+      MAXP: 16,
+      MAXC: 16,
+      MAXU: 16,
+      UH: 32,
+      WH: 32,
+      AH: 32,
+      ROWS: 24,
+      PO: 20,
+      CO: 20,
+      DPS: 24,
+      NCOL: 8,
+      NCOLW: 1,
+      NBP: 4,
+      NBP2: 8,
+      NLP: 2,
+      NDP: 2,
+      SF_BODY: 0,
+      SF_SHAPE: 16,
+      SF_LINK: 32,
+      SF_DOF: 40,
+      SF_PATH: 48,
+      SF_LOOP: 50,
+      SF_MIMIC: 52,
+      SF_CTRL: 54,
+      SU_ART: 0,
+      SU_ACON: 4,
+      P_BODY: 0,
+      P_SHAPE: 4,
+      P_AABB: 8,
+      P_PREV: 12,
+      A_Q: 0,
+      A_QD: 4,
+      A_QDH: 8,
+      A_SLP: 12,
+      S_UFF: 0,
+      HAS_CABLES: 1,
+      ROD_NA: 1,
+      ROD_NB: 2,
+      ROD_NJ: 2,
+      ROD_NQ: 10,
+      ROD_NQD: 9,
+      ROD_NANCHOR: 1,
+      ROD_NCLOS: 1,
+      CTRL_KIND: 3,
+      RF_BODY: 60,
+      RF_JOINT: 70,
+      RF_ARM: 80,
+      RF_ANCHOR: 90,
+      RF_CLOS: 96,
+      RU_ART: 8,
+      RU_JOINT: 16,
+      RU_BJ: 32,
+      RU_SB: 40,
+      RU_ANCHOR: 48,
+      RU_CLOS: 56,
+      RD_Q: 0,
+      RD_QD: 16,
+      RD_QDH: 32,
+      RD_TW: 48,
+      RD_IMP: 64,
+      RD_RESP: 80,
+      RD_IA: 160,
+      RD_P: 240,
+      RD_S: 260,
+      RD_D: 340,
+      RD_DIL: 420,
+      RD_Z: 500,
+      RD_H: 580,
+      RD_DAHL: 660,
+      RD_CLOS_L: 700,
+      RD_SLEEP: 720,
+      RD_X_P: 740,
+      RD_X_C: 760,
+      RD_B_COM: 780,
+      RD_B_Q: 800,
+      RD_W_P: 820,
+      RD_B_P: 840,
+    };
+    const fwd = rodTreeForwardWGSL(cfg);
+    const fac = rodTreeFactorWGSL(cfg);
+    const hooks = rodTreeSolveHooksWGSL(cfg);
+    expect(fwd).toContain('CTRL_KIND == 3u');
+    expect(fwd).toContain('ROD_NANCHOR');
+    expect(hooks).toContain('rod_s_solve6_from_resp');
+    expect(hooks).toContain('ROD_NCLOS');
+    // Unsplit R_child pass was replaced by mass-split rod_build_split_response in prepareWGSL.
+    expect(fac).not.toContain('A_ROD_RESP + child * 36u');
   });
 });

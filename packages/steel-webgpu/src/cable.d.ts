@@ -28,7 +28,7 @@ export declare function validateCableDescriptor(desc: Record<string, any>): {
   rodTreeReasons: string[];
   ineligibleReason?: string | null;
 };
-export declare function compileRodTree(cables: any[], bodies?: any, joints?: any): any;
+export declare function compileRodTree(cables: any[], bodies?: any, joints?: any, opts?: { rodAnchors?: any[]; rodClamps?: any[] }): any;
 export declare function createRodTreeState(tree: any): any;
 export declare function resetDahlState(state: any): void;
 export declare function forwardKinematicsCPU(tree: any, state: any): any;

@@ -3,11 +3,11 @@ import {
   BUFFER_NAMES, shapesWGSL, broadWGSL, argsWGSL, narrowWGSL, csortWGSL, prepareWGSL, solveWGSL,
   CLOSURE_USES, closureBuildWGSL, closureSolveWGSL,
   pinchDetectWGSL, pinchSolveWGSL,
-  rodTreeForwardWGSL, rodTreeBackwardABAWGSL,
+  rodTreeForwardWGSL, rodTreeFactorWGSL, rodTreeIntegrateWGSL, rodTreeSolveHooksWGSL, rodTreeBackwardABAWGSL,
   tapeCaptureWGSL, backwardAdjointWGSL,
 } from './wgsl.js';
 import { computePrincipalInertia } from './builder.js';
-import { cookBrickSparseMeshSDF, sampleBrickSparseSDF, buildHullVertexAdjacency } from './sdf.js';
+import { cookBrickSparseMeshSDF, loadPreCookedMeshSDF, sampleBrickSparseSDF, buildHullVertexAdjacency } from './sdf.js';
 import { buildClosurePlan, solveClosureBlockCPU, shouldVetoClosureSleep } from './closure.js';
 import { validatePinchBlockConfig, pinchBufferLayout, detectPinchBlocksCPU, solvePinchBlockAPGCPU } from './pinch.js';
 import {
@@ -158,7 +158,9 @@ export class Sim {
           // Steel's enable_joint_limits (off by default); bounds beyond 1e5 are Newton's unlimited.
           const limited = limitsOn && scalar && J.lower[qd] > -1e5 && J.upper[qd] < 1e5;
           const friction = SO.enable_joint_friction ? J.friction[qd] : 0;
-          dofs.push({ armature: S.bodies.kinematic?.[J.child[j]] ? 1e9 : J.armature[qd], ke: J.ke[qd], kd: J.kd[qd], effort: J.effort[qd],
+          const tmode = J.target_mode?.[qd];
+          const ke = tmode === 2 ? 0 : J.ke[qd];
+          dofs.push({ armature: S.bodies.kinematic?.[J.child[j]] ? 1e9 : J.armature[qd], ke, kd: J.kd[qd], effort: J.effort[qd],
             lower: J.lower[qd], upper: J.upper[qd], limited: limited ? 1 : 0, link: links.length,
             damping: J.passive_damping?.[qd] ?? 0, friction, axis: J.axis[qd], scalar,
             springKe: scalar ? J.spring_stiffness?.[qd] ?? 0 : 0, springRef: J.spring_ref?.[qd] ?? 0,
@@ -168,9 +170,13 @@ export class Sim {
         }
         for (let k = 0; k < nq; k++) { qMap.set(J.q_start[j] + k, q0.length); q0.push(J.q[J.q_start[j] + k]); }
         for (let k = 0; k < ndof; k++) dofMap.set(J.qd_start[j] + k, dof + k);
-        // Position targets live in coordinate layout; scalar joints map one coordinate per dof.
+        // Position targets live in coordinate layout (or dof layout if length matches qd_start[count]).
         const scalarJoint = t === JT.REVOLUTE || t === JT.PRISMATIC || t === JT.D6;
-        for (let k = 0; k < ndof; k++) tq0.push(scalarJoint ? (J.target_q ?? J.q)[J.q_start[j] + k] : 0);
+        const tqSrc = J.target_q;
+        const tqByDof = !!(tqSrc && tqSrc.length === J.qd_start[J.count] && J.qd_start[J.count] !== J.q_start[J.count]);
+        for (let k = 0; k < ndof; k++) {
+          tq0.push(scalarJoint ? (tqSrc ? tqSrc[(tqByDof ? J.qd_start[j] : J.q_start[j]) + k] : J.q[J.q_start[j] + k]) : 0);
+        }
         const parentMovable = parentLink >= 0 && links[parentLink].movable;
         links.push({ type: t, parent: parentLink, dof, ndof, nlin: J.dof_dim?.[j]?.[0] ?? 0, qs, body: b, joint: j, movable: ndof > 0 || parentMovable });
         bodyKind[b] = 2; bodyArt[b] = a; bodyLink[b] = l;
@@ -207,16 +213,19 @@ export class Sim {
     const hulls = [];
     const sdfIndex = new Map();
     const sdfs = [];
+    const sdfKey = (s) => (s.sdf_cooked ? `cooked:${s.sdf_cooked.floats.off}:${s.sdf_cooked.table.off}` : `${s.mesh.v.off}:${s.mesh.i.off}`);
     const shapes = S.shapes.filter((s) => s.hull || s.plane || (s.mesh && s.sdf));
     for (const s of shapes) {
       if (s.mesh && s.sdf) {
-        const key = `${s.mesh.v.off}:${s.mesh.i.off}`;
+        const key = sdfKey(s);
         if (!sdfIndex.has(key)) {
           sdfIndex.set(key, sdfs.length);
-          const cooked = cookBrickSparseMeshSDF(f32(s.mesh.v), u32(s.mesh.i), {
-            resolution: s.sdf_resolution ?? 24,
-            margin: s.sdf_margin,
-          });
+          const cooked = s.sdf_cooked
+            ? loadPreCookedMeshSDF(s.sdf_cooked, f32, u32)
+            : cookBrickSparseMeshSDF(f32(s.mesh.v), u32(s.mesh.i), {
+              resolution: s.sdf_resolution ?? 24,
+              margin: s.sdf_margin,
+            });
           sdfs.push(cooked);
         }
         continue;
@@ -283,8 +292,21 @@ export class Sim {
       : null;
     const directClosureOn = !!(closPlan && closPlan.constants.NCLOS_BLOCKS > 0);
     // Native cables / O(N) RodTree plan (origin/feat/native-cables).
-    const rodTree = S.cables?.length ? compileRodTree(S.cables, S.bodies, S.joints) : null;
+    const rodTree = S.cables?.length
+      ? compileRodTree(S.cables, S.bodies, S.joints, { rodAnchors: S.rod_anchors ?? [], rodClamps: S.rod_clamps ?? [] })
+      : null;
     const hasCables = !!rodTree;
+    if (rodTree) {
+      for (let rb = 0; rb < rodTree.bodyCount; rb++) {
+        const sb = rodTree.sceneBody[rb];
+        if (sb >= 0 && sb < NB) {
+          bodyKind[sb] = 4;
+          bodyArt[sb] = rodTree.bodyArt ? rodTree.bodyArt[rb] : 0;
+          bodyLink[sb] = rb;
+          this.draggable[sb] = S.mouse_drag !== false && !S.bodies.kinematic?.[sb];
+        }
+      }
+    }
     // Unique hull edges (v0 < v1) with their two faces, for the Gauss-map edge test.
     const hullEdges = hulls.map((h) => {
       const fs = u32(h.face_start), fv = u32(h.face_verts), faces = new Map(), edges = [];
@@ -371,17 +393,20 @@ export class Sim {
     const bodyPose = new Float32Array(NB * 8);
     for (let b = 0; b < NB; b++) {
       const o = (SF.SF_BODY + b * 8) * 4;
-      const m = S.bodies.mass[b];
+      const isRodBody = bodyKind[b] === 4;
+      const m = isRodBody ? rodTree.bodyMass[bodyLink[b]] : S.bodies.mass[b];
       const link = bodyLink[b];
-      // kind: 1 free body, 2 articulation link, 3 link with no dof on its root path (immovable).
+      // kind: 1 free body, 2 articulation link, 3 immovable link, 4 rod tree body.
       const kind = bodyKind[b] === 2 && !links[link].movable ? 3 : bodyKind[b];
       this.bodyKind[b] = kind;
-      const kinematic = !!S.bodies.kinematic?.[b];
+      const kinematic = isRodBody ? false : !!S.bodies.kinematic?.[b];
       statF[o] = m > 0 && !kinematic ? 1 / m : 0;
       statF[o + 1] = kind; statF[o + 2] = bodyArt[b]; statF[o + 3] = link;
       const com = S.bodies.com[b];
       statF.set([com[0], com[1], com[2], Math.max(m, 0)], o + 4);
-      const I = S.bodies.inertia[b];
+      const I = isRodBody
+        ? [rodTree.bodyInertia[link * 3], 0, 0, 0, rodTree.bodyInertia[link * 3 + 1], 0, 0, 0, rodTree.bodyInertia[link * 3 + 2]]
+        : S.bodies.inertia[b];
       const Ii = inv3(I);
       for (let r = 0; r < 3; r++) {
         statF.set([I[r * 3], I[r * 3 + 1], I[r * 3 + 2], 0], o + 8 + r * 4);
@@ -400,7 +425,7 @@ export class Sim {
       let sr = s.prim?.kind === 1 ? s.prim.r : s.prim?.kind === 2 ? s.prim.r + s.prim.h : 0;
       let sx = s.xf[0], sy = s.xf[1], sz = s.xf[2];
       if (s.mesh && s.sdf) {
-        const d = sdfs[sdfIndex.get(`${s.mesh.v.off}:${s.mesh.i.off}`)];
+        const d = sdfs[sdfIndex.get(sdfKey(s))];
         sr = 0.5 * Math.hypot(d.size[0], d.size[1], d.size[2]);
         const cOff = quatRotate([s.xf[3], s.xf[4], s.xf[5], s.xf[6]], d.center);
         sx += cOff[0]; sy += cOff[1]; sz += cOff[2];
@@ -444,7 +469,7 @@ export class Sim {
     shapes.forEach((s, i) => {
       const o = (SF.SF_SHAPE + i * 7) * 4;
       const isMeshSdf = !!(s.mesh && s.sdf);
-      const geoIdx = isMeshSdf ? sdfIndex.get(`${s.mesh.v.off}:${s.mesh.i.off}`) : (s.hull ? hullIndex.get(s.hull.verts.off) : 0);
+      const geoIdx = isMeshSdf ? sdfIndex.get(sdfKey(s)) : (s.hull ? hullIndex.get(s.hull.verts.off) : 0);
       statF.set([s.body, geoIdx, s.mu, s.gap ?? 0.001], o);
       let sx = s.xf[0], sy = s.xf[1], sz = s.xf[2];
       if (isMeshSdf) {
@@ -515,11 +540,24 @@ export class Sim {
     }
     // Pack RodTree static buffers.
     const RF = rodTree
-      ? { RF_BODY: RF_BASE + rodTree.layout.RF_BODY, RF_JOINT: RF_BASE + rodTree.layout.RF_JOINT, RF_ARM: RF_BASE + rodTree.layout.RF_ARM }
-      : { RF_BODY: RF_BASE, RF_JOINT: RF_BASE, RF_ARM: RF_BASE };
+      ? {
+        RF_BODY: RF_BASE + rodTree.layout.RF_BODY,
+        RF_JOINT: RF_BASE + rodTree.layout.RF_JOINT,
+        RF_ARM: RF_BASE + rodTree.layout.RF_ARM,
+        RF_ANCHOR: RF_BASE + (rodTree.layout.RF_ANCHOR ?? 0),
+        RF_CLOS: RF_BASE + (rodTree.layout.RF_CLOS ?? 0),
+      }
+      : { RF_BODY: RF_BASE, RF_JOINT: RF_BASE, RF_ARM: RF_BASE, RF_ANCHOR: RF_BASE, RF_CLOS: RF_BASE };
     const RU = rodTree
-      ? { RU_ART: RU_BASE + rodTree.layout.RU_ART, RU_JOINT: RU_BASE + rodTree.layout.RU_JOINT, RU_BJ: RU_BASE + rodTree.layout.RU_BJ, RU_SB: RU_BASE + rodTree.layout.RU_SB }
-      : { RU_ART: RU_BASE, RU_JOINT: RU_BASE, RU_BJ: RU_BASE, RU_SB: RU_BASE };
+      ? {
+        RU_ART: RU_BASE + rodTree.layout.RU_ART,
+        RU_JOINT: RU_BASE + rodTree.layout.RU_JOINT,
+        RU_BJ: RU_BASE + rodTree.layout.RU_BJ,
+        RU_SB: RU_BASE + rodTree.layout.RU_SB,
+        RU_ANCHOR: RU_BASE + (rodTree.layout.RU_ANCHOR ?? 0),
+        RU_CLOS: RU_BASE + (rodTree.layout.RU_CLOS ?? 0),
+      }
+      : { RU_ART: RU_BASE, RU_JOINT: RU_BASE, RU_BJ: RU_BASE, RU_SB: RU_BASE, RU_ANCHOR: RU_BASE, RU_CLOS: RU_BASE };
     if (rodTree) {
       statF.set(rodTree.rodStatF, RF_BASE * 4);
       statU.set(rodTree.rodStatU, RU_BASE);
@@ -562,6 +600,13 @@ export class Sim {
     if (ctrl?.type === 'fader') {
       ctrlKind = 1; ctrlA = qMap.get(ctrl.fader_q); ctrlB = dofMap.get(ctrl.wheel_v);
       statF.set([ctrl.travel, ctrl.max_speed, 0, 0], SF.SF_CTRL * 4);
+    } else if (ctrl?.type === 'crank') {
+      ctrlKind = 2; ctrlA = qMap.get(ctrl.q_idx); ctrlB = dofMap.get(ctrl.dof);
+      statF.set([ctrl.omega ?? -Math.PI, ctrl.ramp ?? 1.0, ctrl.lead ?? 250 / 3000, 0], SF.SF_CTRL * 4);
+    } else if (ctrl?.type === 'plectoneme') {
+      ctrlKind = 3;
+      const totalAngle = (ctrl.turns ?? 6.0) * 2 * Math.PI;
+      statF.set([totalAngle, ctrl.t_start ?? 0.5, ctrl.t_end ?? 6.5, 0], SF.SF_CTRL * 4);
     }
 
     // Capacities.
@@ -690,6 +735,7 @@ export class Sim {
         ['A_ROD_SLP', rodTree.articulationCount * 2], ['A_ROD_IMP', rodTree.bodyCount * 6],
         ['A_ROD_EXTRA', rodTree.bodyCount * 12], ['A_ROD_MAXJ', rodTree.articulationCount],
         ['A_ROD_TOUCH', rodTree.articulationCount], ['A_ROD_CLOS', Math.max(rodTree.closures.length, 1) * 16],
+        ['A_ROD_RESP', rodTree.bodyCount * 36],
       );
     }
     for (const [k, n] of aEntries) {
@@ -801,7 +847,7 @@ export class Sim {
       narrow: [narrowWGSL, ['statF', 'statU', 'poses', 'counters', 'pairs', 'contacts']],
       csort: [csortWGSL, ['counters', 'contacts', 'scratch', 'craw']],
       prepare: [prepareWGSL, ['statF', 'statU', 'poses', 'vel', 'counters', 'contacts', 'sched', 'rows', 'warm', 'art']],
-      solve: [solveWGSL, ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'warm', 'art', 'stats']],
+      solve: [(C) => solveWGSL(C, hasCables ? { cablesWGSL: rodTreeSolveHooksWGSL(C) } : {}), ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'warm', 'art', 'stats']],
     };
     if (directClosureOn) {
       kernels.closureBuild = [closureBuildWGSL, CLOSURE_USES];
@@ -813,10 +859,10 @@ export class Sim {
       kernels.pinchSolve = [pinchSolveWGSL, PINCH_USES, 'pinch_solve'];
     }
     if (hasCables) {
-      const ROD_FWD_USES = ['statF', 'statU', 'poses', 'vel', 'art'];
-      const ROD_BWD_USES = ['statF', 'statU', 'poses', 'vel', 'warm', 'art'];
-      kernels.rodTreeForward = [rodTreeForwardWGSL, ROD_FWD_USES];
-      kernels.rodTreeBackward = [rodTreeBackwardABAWGSL, ROD_BWD_USES];
+      const ROD_USES = ['statF', 'statU', 'poses', 'vel', 'art'];
+      kernels.rodTreeForward = [rodTreeForwardWGSL, ROD_USES];
+      kernels.rodTreeFactor = [rodTreeFactorWGSL, ROD_USES];
+      kernels.rodTreeIntegrate = [rodTreeIntegrateWGSL, ROD_USES];
     }
     // Pipelines with identical source are compiled once per device and shared by later Sims.
     const cache = PIPELINES.get(dev) ?? PIPELINES.set(dev, new Map()).get(dev);
@@ -1041,7 +1087,8 @@ export class Sim {
     else if (name === 'broad') pass.dispatchWorkgroups(Math.ceil(C.NS / 16), Math.ceil(C.NS / 16));
     else if (name === 'narrow') pass.dispatchWorkgroupsIndirect(this.buffers.indirect, 0);
     else if (name === 'closureBuild' || name === 'closureSolve') pass.dispatchWorkgroups(C.NCLOS_BLOCKS);
-    else if (name === 'rodTreeForward' || name === 'rodTreeBackward') pass.dispatchWorkgroups(Math.ceil(C.ROD_NA / 64));
+    else if (name === 'rodTreeForward' || name === 'rodTreeIntegrate') pass.dispatchWorkgroups(Math.ceil(C.ROD_NA / 64));
+    else if (name === 'rodTreeFactor') pass.dispatchWorkgroups(Math.ceil(C.ROD_NA / 10));
     else pass.dispatchWorkgroups(1);
   }
 
@@ -1094,6 +1141,7 @@ export class Sim {
         }
       }
       if (this.pipes.rodTreeForward) this.dispatch(pass, 'rodTreeForward', pg);
+      if (this.pipes.rodTreeFactor) this.dispatch(pass, 'rodTreeFactor', pg);
       for (const name of KERNELS) {
         this.dispatch(pass, name, pg);
         if (name === 'prepare') {
@@ -1111,7 +1159,7 @@ export class Sim {
           if (this.pipes.pinchSolve) this.dispatch(pass, 'pinchSolve', pg);
         }
       }
-      if (this.pipes.rodTreeBackward) this.dispatch(pass, 'rodTreeBackward', pg);
+      if (this.pipes.rodTreeIntegrate) this.dispatch(pass, 'rodTreeIntegrate', pg);
       if (captureThisStep) {
         const maxTapeContacts = this.tapeLayout.constants.TAPE_MAX_CONTACTS;
         const dp = this.diffPipes;

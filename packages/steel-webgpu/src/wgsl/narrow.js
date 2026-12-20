@@ -225,11 +225,11 @@ fn emit(sa: u32, sb: u32, p: vec3f, n: vec3f, phi: f32, key: u32) {
   contacts[k * 5u + 4u] = vec4f(kc, statF[SF_SHAPE + sa * 7u + 5u].y + statF[SF_SHAPE + sb * 7u + 5u].y, ga, gb);
 }
 
-const NLANE: u32 = 32u;
+const NLANE: u32 = ${C.HAS_SDF ? 256 : 32}u;
 
-// Hull support point along d (hull frame), computed across the subgroup.
+// Hull support point along d (hull frame), computed across the workgroup/subgroup.
 ${
-  C.SG
+  C.SG && !C.HAS_SDF
     ? `fn sup_lane(h: u32, d: vec3f, lane: u32) -> vec3f {
   var best = -1e30; var bp = vec3f(0.0);
   for (var v = lane; v < hnv(h); v += NLANE) {
@@ -240,7 +240,18 @@ ${
   let win = subgroupMin(select(0xffffffffu, lane, best == m));
   return subgroupShuffle(bp, win);
 }`
-    : `// Without subgroups each lane scans every vertex in the lanes' order (same tie-break).
+    : C.HAS_SDF
+      ? `// Barrier-free hull support when narrow runs 256-lane SDF workgroups (mpr has non-uniform control flow).
+fn sup_lane(h: u32, d: vec3f, lane: u32) -> vec3f {
+  let _lane = lane;
+  var best = -1e30; var bp = vec3f(0.0);
+  for (var v = 0u; v < hnv(h); v++) {
+    let x = hv(h, v); let s = dot(d, x);
+    if (s > best) { best = s; bp = x; }
+  }
+  return bp;
+}`
+      : `// Without subgroups each lane scans every vertex in the lanes' order (same tie-break).
 fn sup_lane(h: u32, d: vec3f, lane: u32) -> vec3f {
   var best = -1e30; var bp = vec3f(0.0);
   for (var l = 0u; l < NLANE; l++) {
@@ -1115,7 +1126,7 @@ fn reduce_face(lane: u32, q: FaceQ) -> FaceQ {
   return FaceQ(r.x, u32(r.y));
 }
 ${sdfWGSL(C)}
-@compute @workgroup_size(32)
+@compute @workgroup_size(${C.HAS_SDF ? 256 : 32})
 fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lane: u32) {
   narrow_pair(wid.x, lane);
   if (job.on) {

@@ -328,6 +328,7 @@ function buildMeshBVH(verts, tris) {
  * @param {number} [opts.padding=0.02] - Extra padding around mesh AABB in metres
  * @param {number} [opts.narrowBand] - Fine narrow-band half-width in metres (default 2 * voxelSize)
  * @param {number} [opts.interiorBand] - Interior narrow-band half-width (default narrowBand)
+ * @param {number} [opts.dihedralAngleDeg=0.1] - Dihedral angle threshold in degrees (0 disables filtering)
  */
 export function cookBrickSparseMeshSDF(vertices, indices, opts = {}) {
   const resolution = opts.resolution ?? 32;
@@ -543,28 +544,94 @@ export function cookBrickSparseMeshSDF(vertices, indices, opts = {}) {
     }
   }
 
-  // Extract unique feature edges (keeping concave edges for pocket/bore floors, matching steel-metal)
-  // Each vertex is owned by the first edge that visits it (bit 0 = v0, bit 1 = v1).
-  const seenEdges = new Set();
-  const ownedVerts = new Set();
-  const contactEdges = [];
+  // Extract unique feature edges with dihedral angle filtering (default 0.1 deg, matching
+  // steel-metal MeshContactEdges.swift). Vertices are quantized to 1e-7 m for canonical IDs
+  // so split-normal seams match cleanly and each geometric vertex is owned once (bit 0 = v0, bit 1 = v1).
+  const dihedralAngleDeg = opts.dihedralAngleDeg ?? 0.1;
+  const filterDihedral = dihedralAngleDeg > 0;
+  const cosThreshold = filterDihedral ? Math.cos((dihedralAngleDeg * Math.PI) / 180) : 2;
+
+  const canonMap = new Map();
+  const canonical = new Uint32Array(nv);
+  let canonCount = 0;
+  for (let i = 0; i < nv; i++) {
+    const qx = Math.round(centeredVerts[i * 3] * 1e7);
+    const qy = Math.round(centeredVerts[i * 3 + 1] * 1e7);
+    const qz = Math.round(centeredVerts[i * 3 + 2] * 1e7);
+    const k = `${qx},${qy},${qz}`;
+    let cid = canonMap.get(k);
+    if (cid === undefined) {
+      cid = canonCount++;
+      canonMap.set(k, cid);
+    }
+    canonical[i] = cid;
+  }
+
   const nt = tris.length / 3;
+  const faceNormals = new Float64Array(nt * 3);
+  const faceNorms = new Float64Array(nt);
+  const slotA = new Uint32Array(nt * 3);
+  const slotB = new Uint32Array(nt * 3);
+  const edgeGroups = new Map();
   for (let t = 0; t < nt; t++) {
     const i0 = tris[t * 3], i1 = tris[t * 3 + 1], i2 = tris[t * 3 + 2];
-    for (const [u, v] of [[i0, i1], [i1, i2], [i2, i0]]) {
-      const k = edgeKey(u, v);
-      if (seenEdges.has(k)) continue;
-      seenEdges.add(k);
-      const a = Math.min(u, v), b = Math.max(u, v);
-      let owned = 0;
-      if (!ownedVerts.has(a)) { ownedVerts.add(a); owned |= 1; }
-      if (!ownedVerts.has(b)) { ownedVerts.add(b); owned |= 2; }
-      contactEdges.push({
-        v0: [centeredVerts[a * 3], centeredVerts[a * 3 + 1], centeredVerts[a * 3 + 2]],
-        v1: [centeredVerts[b * 3], centeredVerts[b * 3 + 1], centeredVerts[b * 3 + 2]],
-        owned,
-      });
+    const ax = centeredVerts[i0 * 3], ay = centeredVerts[i0 * 3 + 1], az = centeredVerts[i0 * 3 + 2];
+    const bx = centeredVerts[i1 * 3], by = centeredVerts[i1 * 3 + 1], bz = centeredVerts[i1 * 3 + 2];
+    const cx = centeredVerts[i2 * 3], cy = centeredVerts[i2 * 3 + 1], cz = centeredVerts[i2 * 3 + 2];
+    const abx = bx - ax, aby = by - ay, abz = bz - az;
+    const acx = cx - ax, acy = cy - ay, acz = cz - az;
+    const nx = aby * acz - abz * acy;
+    const ny = abz * acx - abx * acz;
+    const nz = abx * acy - aby * acx;
+    faceNormals[t * 3] = nx;
+    faceNormals[t * 3 + 1] = ny;
+    faceNormals[t * 3 + 2] = nz;
+    faceNorms[t] = Math.hypot(nx, ny, nz);
+
+    const s0 = t * 3;
+    slotA[s0] = i0; slotB[s0] = i1;
+    slotA[s0 + 1] = i1; slotB[s0 + 1] = i2;
+    slotA[s0 + 2] = i2; slotB[s0 + 2] = i0;
+    for (let k = 0; k < 3; k++) {
+      const slot = s0 + k;
+      const ek = edgeKey(canonical[slotA[slot]], canonical[slotB[slot]]);
+      let slots = edgeGroups.get(ek);
+      if (!slots) {
+        slots = [];
+        edgeGroups.set(ek, slots);
+      }
+      slots.push(slot);
     }
+  }
+
+  const ownedVerts = new Set();
+  const contactEdges = [];
+  for (const slots of edgeGroups.values()) {
+    if (filterDihedral && slots.length === 2) {
+      const ta = Math.floor(slots[0] / 3);
+      const tb = Math.floor(slots[1] / 3);
+      const lenA = faceNorms[ta];
+      const lenB = faceNorms[tb];
+      if (lenA > 0 && lenB > 0) {
+        const dot = faceNormals[ta * 3] * faceNormals[tb * 3]
+          + faceNormals[ta * 3 + 1] * faceNormals[tb * 3 + 1]
+          + faceNormals[ta * 3 + 2] * faceNormals[tb * 3 + 2];
+        const cos = Math.max(-1, Math.min(1, dot / (lenA * lenB)));
+        if (cos > cosThreshold) continue;
+      }
+    }
+    const slot = slots[0];
+    const u = slotA[slot], v = slotB[slot];
+    const a = Math.min(u, v), b = Math.max(u, v);
+    const ca = canonical[a], cb = canonical[b];
+    let owned = 0;
+    if (!ownedVerts.has(ca)) { ownedVerts.add(ca); owned |= 1; }
+    if (!ownedVerts.has(cb)) { ownedVerts.add(cb); owned |= 2; }
+    contactEdges.push({
+      v0: [centeredVerts[a * 3], centeredVerts[a * 3 + 1], centeredVerts[a * 3 + 2]],
+      v1: [centeredVerts[b * 3], centeredVerts[b * 3 + 1], centeredVerts[b * 3 + 2]],
+      owned,
+    });
   }
 
   // GPU-ready packed arrays for statF / statU upload
@@ -610,6 +677,67 @@ export function cookBrickSparseMeshSDF(vertices, indices, opts = {}) {
     packedFloats,
     packedTable: brickTable,
     packedEdges,
+  };
+}
+
+/**
+ * Unpack a pre-cooked brick-sparse MeshSDF descriptor from scene.json + scene.bin
+ * into the exact object layout expected by Sim and sampleBrickSparseSDF.
+ *
+ * @param {{ center: number[], size: number[], origin: number[], cell_size: number[], voxel_size: number, dims: number[], floats: { off: number, n: number }, table: { off: number, n: number }, edges: { off: number, n: number }, edge_count: number }} sc
+ * @param {(r: { off: number, n: number }) => Float32Array} f32
+ * @param {(r: { off: number, n: number }) => Uint32Array} u32
+ */
+export function loadPreCookedMeshSDF(sc, f32, u32) {
+  const center = sc.center;
+  const size = sc.size;
+  const origin = sc.origin;
+  const cellSize = Array.isArray(sc.cell_size) ? sc.cell_size : [sc.voxel_size, sc.voxel_size, sc.voxel_size];
+  const voxelSize = sc.voxel_size ?? Math.max(cellSize[0], cellSize[1], cellSize[2]);
+  const invVoxelSize = [1 / cellSize[0], 1 / cellSize[1], 1 / cellSize[2]];
+  const dims = sc.dims;
+  const brickDims = [
+    Math.ceil(dims[0] / SDF_BRICK_SIZE),
+    Math.ceil(dims[1] / SDF_BRICK_SIZE),
+    Math.ceil(dims[2] / SDF_BRICK_SIZE),
+  ];
+  const coarsePerBrick = SDF_BRICK_SIZE / SDF_COARSE_STRIDE;
+  const coarseDims = [
+    brickDims[0] * coarsePerBrick + 1,
+    brickDims[1] * coarsePerBrick + 1,
+    brickDims[2] * coarsePerBrick + 1,
+  ];
+  const coarseCount = coarseDims[0] * coarseDims[1] * coarseDims[2];
+  const packedFloats = f32(sc.floats);
+  const packedTable = u32(sc.table);
+  const packedEdges = f32(sc.edges);
+  const edgeCount = sc.edge_count ?? Math.floor(packedEdges.length / 8);
+  const activeBrickCount = Math.max(0, Math.floor((packedFloats.length - coarseCount) / SDF_BRICK_SAMPLES));
+  const coarseDistances = packedFloats.subarray(0, coarseCount);
+  const brickDistances = packedFloats.subarray(coarseCount, coarseCount + activeBrickCount * SDF_BRICK_SAMPLES);
+
+  return {
+    center,
+    size,
+    lower: [-0.5 * size[0], -0.5 * size[1], -0.5 * size[2]],
+    upper: [0.5 * size[0], 0.5 * size[1], 0.5 * size[2]],
+    origin,
+    cellSize,
+    invVoxelSize,
+    voxelSize,
+    dims,
+    brickDims,
+    coarseDims,
+    coarseDistances,
+    brickTable: packedTable,
+    brickDistances,
+    activeBrickCount,
+    totalBrickCount: packedTable.length,
+    packedFloats,
+    packedTable,
+    packedEdges,
+    edgeCount,
+    contactEdges: [],
   };
 }
 

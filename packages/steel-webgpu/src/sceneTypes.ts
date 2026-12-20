@@ -54,6 +54,7 @@ export interface VisualJson {
   hull?: HullRef;
   color: Vec3;
   xf: Transform;
+  opacity?: number;
 }
 
 export interface CollisionMeshRef {
@@ -61,6 +62,19 @@ export interface CollisionMeshRef {
   i: BinRange;
   nv: number;
   nt: number;
+}
+
+export interface PreCookedSdfJson {
+  center: Vec3;
+  size: Vec3;
+  origin: Vec3;
+  cell_size: Vec3;
+  voxel_size: number;
+  dims: [number, number, number];
+  floats: BinRange;
+  table: BinRange;
+  edges: BinRange;
+  edge_count: number;
 }
 
 export interface ShapeJson {
@@ -85,6 +99,7 @@ export interface ShapeJson {
   sdf?: boolean;
   sdf_resolution?: number;
   sdf_margin?: number;
+  sdf_cooked?: PreCookedSdfJson;
   prim?: { kind: number; r: number; h: number };
   plane?: unknown;
   visible?: boolean;
@@ -140,6 +155,8 @@ export interface SceneJson {
   shapes: ShapeJson[];
   filters?: [number, number][];
   cables?: CableJointJson[];
+  rod_anchors?: Record<string, unknown>[];
+  rod_clamps?: Record<string, unknown>[];
   actuators?: ActuatorJson[];
   info: SceneInfoJson;
   /** False when the mouse spring may pull nothing in this scene; `'all'` when it may also pull the links of driven articulations. */

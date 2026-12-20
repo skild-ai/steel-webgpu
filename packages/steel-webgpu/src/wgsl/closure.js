@@ -44,7 +44,7 @@ function mergeClosureC(C) {
 // Reusable WGSL helper functions for closure row construction, sleep misalignment veto,
 // Schur complement assembly, hybrid rank-floored Cholesky factorization, and warm-start transport.
 export const CLOSURE_HELPERS = /* wgsl */ `
-const CLOS_WG: u32 = 64u;
+const CLOS_WG: u32 = 128u;
 const CLOS_SPHERICAL: u32 = 0u;
 const CLOS_REVOLUTE: u32 = 1u;
 const CLOS_FIXED: u32 = 2u;
@@ -52,6 +52,7 @@ const CLOS_DISTANCE: u32 = 3u;
 const CLOS_MIMIC: u32 = 4u;
 
 const CLOS_G_STRIDE: u32 = MAX_BLOCK_ROWS * MAX_BLOCK_ROWS;
+const CLOS_TRI_STRIDE: u32 = (MAX_BLOCK_ROWS * (MAX_BLOCK_ROWS + 1u)) / 2u;
 const CLOS_SMALL_MAT: u32 = CLOS_SMALL_MAX * CLOS_SMALL_MAX;
 
 var<workgroup> wClosUnif: u32;
@@ -492,30 +493,65 @@ fn clos_build_one(c: u32) {
   clos_seed_warm_load(c, n_rows, g_row0);
 }
 
+// Packed lower-triangle index for (a, b) with b <= a.
+fn clos_tri(a: u32, b: u32) -> u32 {
+  return ((a * (a + 1u)) >> 1u) + b;
+}
+
+// Map flat lower-triangle index idx in [0, n*(n+1)/2) to (a, b) with 0 <= b <= a (exact for n <= 4096).
+fn clos_tri_coords(idx: u32) -> vec2u {
+  var a = u32(floor(0.5 * max(sqrt(1.0 + 8.0 * f32(idx)) - 1.0, 0.0)));
+  while ((((a + 1u) * (a + 2u)) >> 1u) <= idx) { a += 1u; }
+  while (((a * (a + 1u)) >> 1u) > idx) { a -= 1u; }
+  let b = idx - ((a * (a + 1u)) >> 1u);
+  return vec2u(a, b);
+}
+
 // Assemble symmetrized Schur complement G = J M^-1 J^T + diag(compliance + CFM) for block blk.
+// Iterates only the lower triangle (b <= a) to avoid 2x redundant work, mirroring off-diagonals.
 fn clos_assemble_block_G(blk_id: u32, tid: u32, wg: u32) {
   let blk = cblk_info(blk_id);
   let n = blk.row_count;
   let ai = art_info(blk.art_id);
   let g_base = A_CLOS_G + blk_id * CLOS_G_STRIDE;
-  let total = n * n;
+  let tri_total = (n * (n + 1u)) >> 1u;
 
-  for (var idx = tid; idx < total; idx += wg) {
-    let a = idx / n;
-    let b = idx - a * n;
+  for (var idx = tid; idx < tri_total; idx += wg) {
+    let ab = clos_tri_coords(idx);
+    let a = ab.x;
+    let b = ab.y;
     let ra = blk.row_start + a;
     let rb = blk.row_start + b;
-    var s0 = 0.0;
-    var s1 = 0.0;
-    for (var k = 0u; k < ai.w; k++) {
-      s0 += art[A_CLOS_J + ra * NDA + k] * art[A_CLOS_Y + rb * NDA + k];
-      s1 += art[A_CLOS_J + rb * NDA + k] * art[A_CLOS_Y + ra * NDA + k];
-    }
-    var val = 0.5 * (s0 + s1);
+    let ja_base = A_CLOS_J + ra * NDA;
+    let ya_base = A_CLOS_Y + ra * NDA;
     if (a == b) {
-      val += F_CLOS_CFM;
+      var s0 = 0.0;
+      for (var k = 0u; k < ai.w; k++) {
+        let ja = art[ja_base + k];
+        if (ja != 0.0) {
+          s0 += ja * art[ya_base + k];
+        }
+      }
+      art[g_base + a * n + a] = s0 + F_CLOS_CFM;
+    } else {
+      let jb_base = A_CLOS_J + rb * NDA;
+      let yb_base = A_CLOS_Y + rb * NDA;
+      var s0 = 0.0;
+      var s1 = 0.0;
+      for (var k = 0u; k < ai.w; k++) {
+        let ja = art[ja_base + k];
+        if (ja != 0.0) {
+          s0 += ja * art[yb_base + k];
+        }
+        let ya = art[ya_base + k];
+        if (ya != 0.0) {
+          s1 += art[jb_base + k] * ya;
+        }
+      }
+      let val = 0.5 * (s0 + s1);
+      art[g_base + a * n + b] = val;
+      art[g_base + b * n + a] = val;
     }
-    art[g_base + a * n + b] = val;
   }
 }
 
@@ -624,13 +660,19 @@ fn clos_solve_block_small(blk_id: u32, vel_pass: bool) {
 `;
 
 // Workgroup-SRAM cooperative Cholesky solve for larger supernode blocks (n > CLOS_SMALL_MAX).
-// When MAX_BLOCK_ROWS > 64 (e.g. Strandbeest's 24-closure 120-row block), factorize G in-place
-// in global storage `art[A_CLOS_G + ...]` so workgroup storage stays well below WebGPU's 32 KB limit.
+// For MAX_BLOCK_ROWS <= 120 (including Strandbeest's 24-closure 120-row block), packs the lower
+// triangle into wClosL[n*(n+1)/2] (29,040 B at n=120; total workgroup storage 30,496 B raw /
+// 30,544 B 16B-aligned < 32,768 B WebGPU limit) so Cholesky runs 100% in SRAM with ZERO
+// storageBarrier()s during factorization. Only blocks with MAX_BLOCK_ROWS > 120 fall back to
+// global-storage in-place Cholesky.
+const CLOS_SRAM_MAX_ROWS = 120;
+
 function closureSramSolverWGSL(cfg) {
-  const useGlobalG = (cfg.MAX_BLOCK_ROWS ?? 1) > 64;
+  const useGlobalG = (cfg.MAX_BLOCK_ROWS ?? 1) > CLOS_SRAM_MAX_ROWS;
   if (!useGlobalG) {
     return /* wgsl */ `
-var<workgroup> wClosG: array<f32, CLOS_G_STRIDE>;
+var<workgroup> wClosL: array<f32, CLOS_TRI_STRIDE>;
+var<workgroup> wClosDiag: array<f32, MAX_BLOCK_ROWS>;
 var<workgroup> wClosRhs: array<f32, MAX_BLOCK_ROWS>;
 var<workgroup> wClosLam: array<f32, MAX_BLOCK_ROWS>;
 var<workgroup> wClosActive: atomic<u32>;
@@ -641,29 +683,34 @@ fn clos_solve_block_sram(blk_id: u32, tid: u32, vel_pass: bool) {
   let n = blk.row_count;
   let ai = art_info(blk.art_id);
   let g_base = A_CLOS_G + blk_id * CLOS_G_STRIDE;
+  let tri_total = (n * (n + 1u)) >> 1u;
 
-  // Stage G into workgroup SRAM and compute RHS in parallel.
-  for (var idx = tid; idx < n * n; idx += CLOS_WG) {
-    wClosG[idx] = art[g_base + idx];
+  // Stage lower triangle of G into packed workgroup SRAM (b <= a), save diagonal, and compute RHS.
+  for (var idx = tid; idx < tri_total; idx += CLOS_WG) {
+    let ab = clos_tri_coords(idx);
+    let v = art[g_base + ab.x * n + ab.y];
+    wClosL[idx] = v;
+    if (ab.x == ab.y) { wClosDiag[ab.x] = v; }
   }
   for (var a = tid; a < n; a += CLOS_WG) {
     let ra = blk.row_start + a;
+    let ja_base = A_CLOS_J + ra * NDA;
     var jv = 0.0;
     for (var k = 0u; k < ai.w; k++) {
-      jv += art[A_CLOS_J + ra * NDA + k] * art[A_QDH + ai.z + k];
+      jv += art[ja_base + k] * art[A_QDH + ai.z + k];
     }
     let bias = select(art[A_CLOS_RHS + ra], 0.0, vel_pass);
     wClosRhs[a] = -(jv + bias);
     wClosLam[a] = 0.0;
   }
-  workgroupBarrier();
 
-  // Rank-floored left-looking Cholesky in workgroup SRAM with pivot-shift fallback.
+  // Rank-floored left-looking Cholesky 100% in packed workgroup SRAM (ZERO storageBarrier()s).
   var shift = 0.0;
   for (var attempt = 0u; attempt < 2u; attempt++) {
     if (attempt == 1u) {
-      for (var idx = tid; idx < n * n; idx += CLOS_WG) {
-        wClosG[idx] = art[g_base + idx];
+      for (var idx = tid; idx < tri_total; idx += CLOS_WG) {
+        let ab = clos_tri_coords(idx);
+        wClosL[idx] = art[g_base + ab.x * n + ab.y];
       }
     }
     if (tid == 0u) {
@@ -673,37 +720,49 @@ fn clos_solve_block_sram(blk_id: u32, tid: u32, vel_pass: bool) {
     workgroupBarrier();
 
     for (var b = 0u; b < n; b++) {
+      let b_row = (b * (b + 1u)) >> 1u;
       // Pivot diagonal (lane 0).
       if (tid == 0u) {
-        let raw_diag = wClosG[b * n + b];
+        let raw_diag = wClosDiag[b];
         if (raw_diag > 0.0) { atomicStore(&wClosAnyPos, 1u); }
         let diag_b = raw_diag + shift * abs(raw_diag);
-        var sum = diag_b;
-        for (var k = 0u; k < b; k++) {
-          let v = wClosG[b * n + k];
-          sum -= v * v;
-        }
         let floor_val = max(max(F_CLOS_CFM, abs(diag_b) * F_CLOS_RANK_FLOOR), 1e-30);
-        if (diag_b > 0.0 && sum > floor_val) {
-          wClosG[b * n + b] = sqrt(sum);
-          atomicAdd(&wClosActive, 1u);
+        if (diag_b > floor_val) {
+          var sum = diag_b;
+          for (var k = 0u; k < b; k++) {
+            let v = wClosL[b_row + k];
+            sum -= v * v;
+          }
+          if (sum > floor_val) {
+            wClosL[b_row + b] = sqrt(sum);
+            atomicAdd(&wClosActive, 1u);
+          } else {
+            wClosL[b_row + b] = -1.0;
+          }
         } else {
-          wClosG[b * n + b] = -1.0;
+          wClosL[b_row + b] = -1.0;
         }
       }
       workgroupBarrier();
 
       // Column b below diagonal in parallel across workgroup lanes.
-      let piv = wClosG[b * n + b];
-      for (var a = b + 1u + tid; a < n; a += CLOS_WG) {
-        if (piv < 0.0) {
-          wClosG[a * n + b] = 0.0;
-        } else {
-          var sum = wClosG[a * n + b];
+      let piv = wClosL[b_row + b];
+      if (piv < 0.0) {
+        for (var a = b + 1u + tid; a < n; a += CLOS_WG) {
+          wClosL[clos_tri(a, b)] = 0.0;
+        }
+      } else {
+        let inv_piv = 1.0 / piv;
+        for (var a = b + 1u + tid; a < n; a += CLOS_WG) {
+          let a_row = (a * (a + 1u)) >> 1u;
+          var sum = wClosL[a_row + b];
           for (var k = 0u; k < b; k++) {
-            sum -= wClosG[a * n + k] * wClosG[b * n + k];
+            let lbk = wClosL[b_row + k];
+            if (lbk != 0.0) {
+              sum -= wClosL[a_row + k] * lbk;
+            }
           }
-          wClosG[a * n + b] = sum / piv;
+          wClosL[a_row + b] = sum * inv_piv;
         }
       }
       workgroupBarrier();
@@ -715,32 +774,42 @@ fn clos_solve_block_sram(blk_id: u32, tid: u32, vel_pass: bool) {
     shift = F_CLOS_PIVOT_SHIFT;
   }
 
-  // Forward solve L y = rhs, then backward solve L^T lam = y (lane 0 sequential on SRAM).
+  // Forward solve L y = rhs, then backward solve L^T lam = y (lane 0 sequential on packed SRAM).
   if (tid == 0u) {
     for (var a = 0u; a < n; a++) {
-      let diag = wClosG[a * n + a];
+      let a_row = (a * (a + 1u)) >> 1u;
+      let diag = wClosL[a_row + a];
       if (diag <= 0.0) { wClosLam[a] = 0.0; continue; }
       var sum = wClosRhs[a];
-      for (var k = 0u; k < a; k++) { sum -= wClosG[a * n + k] * wClosLam[k]; }
+      for (var k = 0u; k < a; k++) {
+        let yk = wClosLam[k];
+        if (yk != 0.0) { sum -= wClosL[a_row + k] * yk; }
+      }
       wClosLam[a] = sum / diag;
     }
     for (var ii = 0u; ii < n; ii++) {
       let a = n - 1u - ii;
-      let diag = wClosG[a * n + a];
+      let diag = wClosL[clos_tri(a, a)];
       if (diag <= 0.0) { wClosLam[a] = 0.0; continue; }
       var sum = wClosLam[a];
-      for (var k = a + 1u; k < n; k++) { sum -= wClosG[k * n + a] * wClosLam[k]; }
+      for (var k = a + 1u; k < n; k++) {
+        let lk = wClosLam[k];
+        if (lk != 0.0) { sum -= wClosL[clos_tri(k, a)] * lk; }
+      }
       wClosLam[a] = sum / diag;
     }
   }
   workgroupBarrier();
 
-  // Parallel velocity update: each lane accumulates its DOF share across all block rows.
+  // Parallel velocity update: each lane accumulates its DOF share across active block rows.
   for (var k = tid; k < ai.w; k += CLOS_WG) {
     var dqd = 0.0;
     for (var a = 0u; a < n; a++) {
-      let ra = blk.row_start + a;
-      dqd += art[A_CLOS_Y + ra * NDA + k] * wClosLam[a];
+      let la = wClosLam[a];
+      if (la != 0.0) {
+        let ra = blk.row_start + a;
+        dqd += art[A_CLOS_Y + ra * NDA + k] * la;
+      }
     }
     art[A_QDH + ai.z + k] += dqd;
   }
@@ -752,11 +821,14 @@ fn clos_solve_block_sram(blk_id: u32, tid: u32, vel_pass: bool) {
       art[A_CLOS_LAM + ra] = wClosLam[a];
     }
   }
-  for (var idx = tid; idx < n * n; idx += CLOS_WG) {
-    art[g_base + idx] = wClosG[idx];
+  // Write factored lower triangle back to art[g_base] (solve.js reads only lower triangle row >= col).
+  for (var idx = tid; idx < tri_total; idx += CLOS_WG) {
+    let ab = clos_tri_coords(idx);
+    art[g_base + ab.x * n + ab.y] = wClosL[idx];
   }
-  storageBarrier();
-  workgroupBarrier();
+  if (CLOS_WARM != 0u) {
+    storageBarrier();
+  }
   for (var ci_idx = tid; ci_idx < blk.clos_count; ci_idx += CLOS_WG) {
     let c = statU[SU_CORD + blk.clos_start + ci_idx];
     let ci = clos_info(c);
@@ -783,9 +855,10 @@ fn clos_solve_block_sram(blk_id: u32, tid: u32, vel_pass: bool) {
   for (var a = tid; a < n; a += CLOS_WG) {
     wClosDiag[a] = art[g_base + a * n + a];
     let ra = blk.row_start + a;
+    let ja_base = A_CLOS_J + ra * NDA;
     var jv = 0.0;
     for (var k = 0u; k < ai.w; k++) {
-      jv += art[A_CLOS_J + ra * NDA + k] * art[A_QDH + ai.z + k];
+      jv += art[ja_base + k] * art[A_QDH + ai.z + k];
     }
     let bias = select(art[A_CLOS_RHS + ra], 0.0, vel_pass);
     wClosRhs[a] = -(jv + bias);
@@ -817,15 +890,19 @@ fn clos_solve_block_sram(blk_id: u32, tid: u32, vel_pass: bool) {
         let raw_diag = wClosDiag[b];
         if (raw_diag > 0.0) { atomicStore(&wClosAnyPos, 1u); }
         let diag_b = raw_diag + shift * abs(raw_diag);
-        var sum = diag_b;
-        for (var k = 0u; k < b; k++) {
-          let v = art[g_base + b * n + k];
-          sum -= v * v;
-        }
         let floor_val = max(max(F_CLOS_CFM, abs(diag_b) * F_CLOS_RANK_FLOOR), 1e-30);
-        if (diag_b > 0.0 && sum > floor_val) {
-          art[g_base + b * n + b] = sqrt(sum);
-          atomicAdd(&wClosActive, 1u);
+        if (diag_b > floor_val) {
+          var sum = diag_b;
+          for (var k = 0u; k < b; k++) {
+            let v = art[g_base + b * n + k];
+            sum -= v * v;
+          }
+          if (sum > floor_val) {
+            art[g_base + b * n + b] = sqrt(sum);
+            atomicAdd(&wClosActive, 1u);
+          } else {
+            art[g_base + b * n + b] = -1.0;
+          }
         } else {
           art[g_base + b * n + b] = -1.0;
         }
@@ -834,15 +911,21 @@ fn clos_solve_block_sram(blk_id: u32, tid: u32, vel_pass: bool) {
       workgroupBarrier();
 
       let piv = art[g_base + b * n + b];
-      for (var a = b + 1u + tid; a < n; a += CLOS_WG) {
-        if (piv < 0.0) {
+      if (piv < 0.0) {
+        for (var a = b + 1u + tid; a < n; a += CLOS_WG) {
           art[g_base + a * n + b] = 0.0;
-        } else {
+        }
+      } else {
+        let inv_piv = 1.0 / piv;
+        for (var a = b + 1u + tid; a < n; a += CLOS_WG) {
           var sum = art[g_base + a * n + b];
           for (var k = 0u; k < b; k++) {
-            sum -= art[g_base + a * n + k] * art[g_base + b * n + k];
+            let lbk = art[g_base + b * n + k];
+            if (lbk != 0.0) {
+              sum -= art[g_base + a * n + k] * lbk;
+            }
           }
-          art[g_base + a * n + b] = sum / piv;
+          art[g_base + a * n + b] = sum * inv_piv;
         }
       }
       storageBarrier();
@@ -861,7 +944,10 @@ fn clos_solve_block_sram(blk_id: u32, tid: u32, vel_pass: bool) {
       let diag = art[g_base + a * n + a];
       if (diag <= 0.0) { wClosLam[a] = 0.0; continue; }
       var sum = wClosRhs[a];
-      for (var k = 0u; k < a; k++) { sum -= art[g_base + a * n + k] * wClosLam[k]; }
+      for (var k = 0u; k < a; k++) {
+        let yk = wClosLam[k];
+        if (yk != 0.0) { sum -= art[g_base + a * n + k] * yk; }
+      }
       wClosLam[a] = sum / diag;
     }
     for (var ii = 0u; ii < n; ii++) {
@@ -869,7 +955,10 @@ fn clos_solve_block_sram(blk_id: u32, tid: u32, vel_pass: bool) {
       let diag = art[g_base + a * n + a];
       if (diag <= 0.0) { wClosLam[a] = 0.0; continue; }
       var sum = wClosLam[a];
-      for (var k = a + 1u; k < n; k++) { sum -= art[g_base + k * n + a] * wClosLam[k]; }
+      for (var k = a + 1u; k < n; k++) {
+        let lk = wClosLam[k];
+        if (lk != 0.0) { sum -= art[g_base + k * n + a] * lk; }
+      }
       wClosLam[a] = sum / diag;
     }
   }
@@ -878,8 +967,11 @@ fn clos_solve_block_sram(blk_id: u32, tid: u32, vel_pass: bool) {
   for (var k = tid; k < ai.w; k += CLOS_WG) {
     var dqd = 0.0;
     for (var a = 0u; a < n; a++) {
-      let ra = blk.row_start + a;
-      dqd += art[A_CLOS_Y + ra * NDA + k] * wClosLam[a];
+      let la = wClosLam[a];
+      if (la != 0.0) {
+        let ra = blk.row_start + a;
+        dqd += art[A_CLOS_Y + ra * NDA + k] * la;
+      }
     }
     art[A_QDH + ai.z + k] += dqd;
   }

@@ -28,7 +28,7 @@ const SDF_NORMAL_BINS: u32 = 20u;
 const SDF_SPATIAL_DIRS: u32 = 4u;
 const SDF_SLOTS: u32 = 100u;  // 20 bins * (4 spatial + 1 deepest)
 const SDF_BLOCK: u32 = 1024u;
-const SDF_MAX_EMIT: u32 = 16u;
+const SDF_MAX_EMIT: u32 = 64u;
 
 // 20 icosahedron face normals for normal-binned contact reduction.
 const SDF_ICO = array<vec3f, 20>(
@@ -123,15 +123,7 @@ fn sdf_sample_fine_corner(
   return sdf_sample_coarse_val(vec3f(g) * 0.5, coarse_dims, coarse_off);
 }
 
-// Trilinear signed distance and analytic gradient on the brick-sparse narrow-band grid.
-// Active 8x8x8 bricks use fine resolution; empty bricks fall back smoothly to the dense 2x coarse grid.
-fn sdf_sample(id: u32, point: vec3f) -> SdfSample {
-  let cell = sdf_cell(id);
-  let p = (point - sdf_origin(id)) / cell;
-  let dims = sdf_dims(id);
-  if (any(p < vec3f(0.0)) || any(p > vec3f(dims - vec3u(1u)))) {
-    return SdfSample(1e30, vec3f(0.0, 0.0, 1.0), false);
-  }
+fn sdf_sample_grid(id: u32, p: vec3f, dims: vec3u, cell: vec3f) -> SdfSample {
   let brick_dims = (dims + vec3u(7u)) >> vec3u(3u);
   let coarse_dims = (brick_dims << vec3u(2u)) + vec3u(1u);
   let coarse_off = sdf_coarse_off(id);
@@ -174,17 +166,33 @@ fn sdf_sample(id: u32, point: vec3f) -> SdfSample {
   );
 }
 
+// Trilinear signed distance and analytic gradient on the brick-sparse narrow-band grid.
+// Active 8x8x8 bricks use fine resolution; empty bricks fall back smoothly to the dense 2x coarse grid.
+fn sdf_sample(id: u32, point: vec3f) -> SdfSample {
+  let cell = sdf_cell(id);
+  let p = (point - sdf_origin(id)) / cell;
+  let dims = sdf_dims(id);
+  if (any(p < vec3f(0.0)) || any(p > vec3f(dims - vec3u(1u)))) {
+    return SdfSample(1e30, vec3f(0.0, 0.0, 1.0), false);
+  }
+  return sdf_sample_grid(id, p, dims, cell);
+}
+
 // Clamped SDF evaluation: outside the grid box, returns distance to box + boundary SDF value.
+// Clamps directly in grid space so float32 rounding at the upper face can never trigger an OOB miss.
 // Returns vec4f(outward_grad, signed_distance).
 fn sdf_sample_clamped(id: u32, point: vec3f) -> vec4f {
   let lower = sdf_origin(id);
-  let upper = lower + vec3f(sdf_dims(id) - vec3u(1u)) * sdf_cell(id);
+  let cell = sdf_cell(id);
+  let dims = sdf_dims(id);
+  let upper = lower + vec3f(dims - vec3u(1u)) * cell;
   let clamped = clamp(point, lower, upper);
-  let s = sdf_sample(id, clamped);
-  if (!s.valid) { return vec4f(0.0, 0.0, 1.0, 1e30); }
+  let pg = clamp((clamped - lower) / cell, vec3f(0.0), vec3f(dims - vec3u(1u)));
+  let s = sdf_sample_grid(id, pg, dims, cell);
   let outside = point - clamped;
   let away = length(outside);
-  let dir = select(s.grad, outside / away, away > 0.0);
+  var dir = s.grad;
+  if (away > 1e-12) { dir = outside / away; }
   return vec4f(dir, s.dist + away);
 }
 
@@ -196,12 +204,20 @@ fn sdf_grad(id: u32, point: vec3f) -> vec3f {
   let upper = lower + vec3f(sdf_dims(id) - vec3u(1u)) * cell;
   let outside = point - clamp(point, lower, upper);
   let away = length(outside);
-  if (away > 0.0) { return outside / away; }
+  if (away > 1e-12) { return outside / away; }
   let hx = 0.5 * cell.x; let hy = 0.5 * cell.y; let hz = 0.5 * cell.z;
   let gx = (sdf_sample_clamped(id, point + vec3f(hx, 0.0, 0.0)).w - sdf_sample_clamped(id, point - vec3f(hx, 0.0, 0.0)).w) / (2.0 * hx);
   let gy = (sdf_sample_clamped(id, point + vec3f(0.0, hy, 0.0)).w - sdf_sample_clamped(id, point - vec3f(0.0, hy, 0.0)).w) / (2.0 * hy);
   let gz = (sdf_sample_clamped(id, point + vec3f(0.0, 0.0, hz)).w - sdf_sample_clamped(id, point - vec3f(0.0, 0.0, hz)).w) / (2.0 * hz);
   return vec3f(gx, gy, gz);
+}
+
+fn sdf_safe_unit_dir(dir: vec3f, fallback_pt: vec3f) -> vec3f {
+  let dl = length(dir);
+  if (dl > 1e-8 && dl < 1e15) { return dir / dl; }
+  let fl = length(fallback_pt);
+  if (fl > 1e-8 && fl < 1e15) { return fallback_pt / fl; }
+  return vec3f(0.0, 0.0, 1.0);
 }
 
 fn sdf_ordered_score(val: f32) -> u32 {
@@ -361,9 +377,7 @@ fn sdf_vs_sphere_capsule(
     let s = sdf_sample_clamped(sdf_id, rt);
     let phi = s.w - rad;
     if (phi > thresh) { return; }
-    var gdir = sdf_grad(sdf_id, rt);
-    let gl = length(gdir);
-    gdir = select(vec3f(0.0, 0.0, 1.0), gdir / gl, gl > 1e-8);
+    let gdir = sdf_safe_unit_dir(sdf_grad(sdf_id, rt), vec3f(0.0, 0.0, 1.0));
     let nw = qrot(mq, gdir);
     let cp = mp + qrot(mq, rt - gdir * (rad + 0.5 * phi));
     emit(sa, sb, cp, select(nw, -nw, flip), phi, hash_u32(base ^ 0x1337u));
@@ -382,9 +396,7 @@ fn sdf_vs_sphere_capsule(
 
   // Emit winning point
   if (res.gap - rad <= thresh) {
-    var gdir = sdf_grad(sdf_id, res.point);
-    let gl = length(gdir);
-    gdir = select(vec3f(0.0, 0.0, 1.0), gdir / gl, gl > 1e-8);
+    let gdir = sdf_safe_unit_dir(sdf_grad(sdf_id, res.point), vec3f(0.0, 0.0, 1.0));
     let phi = res.gap - rad;
     let nw = qrot(mq, gdir);
     let cp = mp + qrot(mq, res.point - gdir * (rad + 0.5 * phi));
@@ -396,9 +408,7 @@ fn sdf_vs_sphere_capsule(
     let d_ep = select(res.ends.y, res.ends.x, ep == 1u);
     if (d_ep - rad > thresh || d_ep > res.gap + tie) { continue; }
     let pt = select(e1, e0, ep == 1u);
-    var gdir = sdf_grad(sdf_id, pt);
-    let gl = length(gdir);
-    gdir = select(vec3f(0.0, 0.0, 1.0), gdir / gl, gl > 1e-8);
+    let gdir = sdf_safe_unit_dir(sdf_grad(sdf_id, pt), vec3f(0.0, 0.0, 1.0));
     let phi = d_ep - rad;
     let nw = qrot(mq, gdir);
     let cp = mp + qrot(mq, pt - gdir * (rad + 0.5 * phi));
@@ -443,9 +453,7 @@ fn sdf_eval_edge_part(
     gap = ep_d;
   }
   if (!(gap <= thresh)) { return SdfContactPt(false, vec3f(0.0), vec3f(0.0, 0.0, 1.0), 1e30); }
-  var dir = sdf_grad(dst_sdf, local);
-  let dl = length(dir);
-  dir = select(normalize(local + vec3f(0.0, 0.0, 1e-12)), dir / dl, dl > 1e-8);
+  let dir = sdf_safe_unit_dir(sdf_grad(dst_sdf, local), local);
   let outward = qrot(dq, dir);
   let wpt = dp + qrot(dq, local);
   let cp = wpt - (0.5 * gap) * outward;
@@ -469,20 +477,25 @@ fn sdf_vs_sdf(sa: u32, sb: u32, pa: vec3f, qa: vec4f, pb: vec3f, qb: vec4f, thre
     let sp = select(pa, pb, side == 1u); let sq = select(qa, qb, side == 1u);
     let dp = select(pb, pa, side == 1u); let dq = select(qb, qa, side == 1u);
     let ec = sdf_unif_u32(lane, min(sdf_edge_count(src_sdf), 0x03ffffffu));
+    let edge_off = sdf_edge_off(src_sdf);
     let voxel_r = sdf_half_diag(dst_sdf);
     let inner_cut = prec + min(voxel_r, max(thresh - prec, 0.0));
+    let inv_dq = qconj(dq);
+    let rot = qmul(inv_dq, sq);
+    let off = qinvrot(dq, sp - dp);
+    let dst_ext = sdf_half_ext(dst_sdf) + vec3f(thresh);
 
     for (var first = 0u; first < ec; first += edges_per_block) {
       let end = min(ec, first + edges_per_block);
       for (var ei = first + lane; ei < end; ei += NLANE) {
-        let eo = SF_SDF_EDGES + (sdf_edge_off(src_sdf) + ei) * 2u;
+        let eo = SF_SDF_EDGES + (edge_off + ei) * 2u;
         let r0 = statF[eo]; let r1 = statF[eo + 1u];
         let owned = u32(r0.w);
-        let inv_dq = qconj(dq);
-        let rot = qmul(inv_dq, sq);
-        let off = qinvrot(dq, sp - dp);
         let v0 = off + qrot(rot, r0.xyz);
         let v1 = off + qrot(rot, r1.xyz);
+        let emin = min(v0, v1);
+        let emax = max(v0, v1);
+        if (any(emax < -dst_ext) || any(emin > dst_ext)) { continue; }
         let mid = sdf_sample_clamped(dst_sdf, 0.5 * (v0 + v1)).w;
         let half_len = 0.5 * length(v1 - v0);
         if (!(mid <= half_len + thresh)) { continue; }
@@ -492,9 +505,7 @@ fn sdf_vs_sdf(sa: u32, sb: u32, pa: vec3f, qa: vec4f, pb: vec3f, qb: vec4f, thre
 
         // Winner part
         if ((res.endpoint == 0u || (owned & res.endpoint) != 0u) && res.gap <= thresh) {
-          var dir = sdf_grad(dst_sdf, res.point);
-          let dl = length(dir);
-          dir = select(normalize(res.point + vec3f(0.0, 0.0, 1e-12)), dir / dl, dl > 1e-8);
+          let dir = sdf_safe_unit_dir(sdf_grad(dst_sdf, res.point), res.point);
           let outward = qrot(dq, dir);
           let cp = dp + qrot(dq, res.point) - (0.5 * res.gap) * outward;
           let nab = select(-outward, outward, side == 1u);
@@ -506,9 +517,7 @@ fn sdf_vs_sdf(sa: u32, sb: u32, pa: vec3f, qa: vec4f, pb: vec3f, qb: vec4f, thre
           let ep_d = select(res.ends.y, res.ends.x, part == 1u);
           if (!(ep_d <= res.gap + tie) || !(ep_d <= thresh)) { continue; }
           let corner = select(v1, v0, part == 1u);
-          var dir = sdf_grad(dst_sdf, corner);
-          let dl = length(dir);
-          dir = select(normalize(corner + vec3f(0.0, 0.0, 1e-12)), dir / dl, dl > 1e-8);
+          let dir = sdf_safe_unit_dir(sdf_grad(dst_sdf, corner), corner);
           let outward = qrot(dq, dir);
           let cp = dp + qrot(dq, corner) - (0.5 * ep_d) * outward;
           let nab = select(-outward, outward, side == 1u);
@@ -522,24 +531,35 @@ fn sdf_vs_sdf(sa: u32, sb: u32, pa: vec3f, qa: vec4f, pb: vec3f, qb: vec4f, thre
   if (lane == 0u) {
     let base_key = hash_u32(sa * 7919u + sb * 104729u);
     var emitted = 0u;
-    for (var s = 0u; s < SDF_SLOTS && emitted < SDF_MAX_EMIT; s++) {
-      let id = sdf_win_key[s];
-      if (id == 0xffffffffu) { continue; }
-      var dup = false;
-      for (var e = 0u; e < s; e++) { if (sdf_win_key[e] == id) { dup = true; break; } }
-      if (dup) { continue; }
-      let side = id >> 28u;
-      let ei = (id >> 2u) & 0x03ffffffu;
-      let part = id & 3u;
-      if (part == 3u) { continue; }
-      let src_sdf = select(sdf_a, sdf_b, side == 1u);
-      let dst_sdf = select(sdf_b, sdf_a, side == 1u);
-      let sp = select(pa, pb, side == 1u); let sq = select(qa, qb, side == 1u);
-      let dp = select(pb, pa, side == 1u); let dq = select(qb, qa, side == 1u);
-      let c = sdf_eval_edge_part(src_sdf, dst_sdf, sp, sq, dp, dq, ei, part, thresh, prec, side);
-      if (c.valid) {
-        emit(sa, sb, c.p, c.n, c.phi, hash_u32(base_key ^ id));
-        emitted++;
+    var emitted_keys: array<u32, 64>;
+    // Pass 1: deepest slot (bin * 5 + 4) of each normal bin first so all 20 directions are represented.
+    // Pass 2: spatial corners (bin * 5 + 0..3) up to SDF_MAX_EMIT.
+    for (var emit_pass = 0u; emit_pass < 2u && emitted < SDF_MAX_EMIT; emit_pass++) {
+      let d_start = select(0u, 4u, emit_pass == 0u);
+      let d_end = select(4u, 5u, emit_pass == 0u);
+      for (var bin = 0u; bin < SDF_NORMAL_BINS && emitted < SDF_MAX_EMIT; bin++) {
+        for (var d = d_start; d < d_end && emitted < SDF_MAX_EMIT; d++) {
+          let s = bin * 5u + d;
+          let id = sdf_win_key[s];
+          if (id == 0xffffffffu) { continue; }
+          var dup = false;
+          for (var e = 0u; e < emitted; e++) { if (emitted_keys[e] == id) { dup = true; break; } }
+          if (dup) { continue; }
+          let side = id >> 28u;
+          let ei = (id >> 2u) & 0x03ffffffu;
+          let part = id & 3u;
+          if (part == 3u) { continue; }
+          let src_sdf = select(sdf_a, sdf_b, side == 1u);
+          let dst_sdf = select(sdf_b, sdf_a, side == 1u);
+          let sp = select(pa, pb, side == 1u); let sq = select(qa, qb, side == 1u);
+          let dp = select(pb, pa, side == 1u); let dq = select(qb, qa, side == 1u);
+          let c = sdf_eval_edge_part(src_sdf, dst_sdf, sp, sq, dp, dq, ei, part, thresh, prec, side);
+          if (c.valid) {
+            emit(sa, sb, c.p, c.n, c.phi, hash_u32(base_key ^ id));
+            emitted_keys[emitted] = id;
+            emitted++;
+          }
+        }
       }
     }
   }
@@ -590,20 +610,29 @@ fn sdf_vs_convex(
     }
     if (lane == 0u) {
       var emitted = 0u;
-      for (var s = 0u; s < SDF_SLOTS && emitted < SDF_MAX_EMIT; s++) {
-        let id = sdf_win_key[s];
-        if (id == 0xffffffffu) { continue; }
-        var dup = false;
-        for (var e = 0u; e < s; e++) { if (sdf_win_key[e] == id) { dup = true; break; } }
-        if (dup) { continue; }
-        let ei = id >> 1u; let ep = id & 1u;
-        let eo = SF_SDF_EDGES + (sdf_edge_off(sdf_id) + ei) * 2u;
-        let lv = select(statF[eo + 1u].xyz, statF[eo].xyz, ep == 0u);
-        let wp = mp + qrot(mq, lv);
-        let gap = dot(wp - op, pn);
-        if (gap <= thresh) {
-          emit(sa, sb, wp - (0.5 * gap) * pn, nab, gap, hash_u32(base_key ^ id));
-          emitted++;
+      var emitted_keys: array<u32, 64>;
+      for (var emit_pass = 0u; emit_pass < 2u && emitted < SDF_MAX_EMIT; emit_pass++) {
+        let d_start = select(0u, 4u, emit_pass == 0u);
+        let d_end = select(4u, 5u, emit_pass == 0u);
+        for (var bin = 0u; bin < SDF_NORMAL_BINS && emitted < SDF_MAX_EMIT; bin++) {
+          for (var d = d_start; d < d_end && emitted < SDF_MAX_EMIT; d++) {
+            let s = bin * 5u + d;
+            let id = sdf_win_key[s];
+            if (id == 0xffffffffu) { continue; }
+            var dup = false;
+            for (var e = 0u; e < emitted; e++) { if (emitted_keys[e] == id) { dup = true; break; } }
+            if (dup) { continue; }
+            let ei = id >> 1u; let ep = id & 1u;
+            let eo = SF_SDF_EDGES + (sdf_edge_off(sdf_id) + ei) * 2u;
+            let lv = select(statF[eo + 1u].xyz, statF[eo].xyz, ep == 0u);
+            let wp = mp + qrot(mq, lv);
+            let gap = dot(wp - op, pn);
+            if (gap <= thresh) {
+              emit(sa, sb, wp - (0.5 * gap) * pn, nab, gap, hash_u32(base_key ^ id));
+              emitted_keys[emitted] = id;
+              emitted++;
+            }
+          }
         }
       }
     }
@@ -626,9 +655,7 @@ fn sdf_vs_convex(
       let lv = off + qrot(rot, hv(oh, vi));
       let s = sdf_sample_clamped(sdf_id, lv);
       if (s.w > thresh) { continue; }
-      var dir = sdf_grad(sdf_id, lv);
-      let dl = length(dir);
-      dir = select(vec3f(0.0, 0.0, 1.0), dir / dl, dl > 1e-8);
+      let dir = sdf_safe_unit_dir(sdf_grad(sdf_id, lv), vec3f(0.0, 0.0, 1.0));
       let outward = qrot(mq, dir);
       let cp = mp + qrot(mq, lv) - (0.5 * s.w) * outward;
       let nab = select(outward, -outward, flip);
@@ -639,23 +666,30 @@ fn sdf_vs_convex(
 
   if (lane == 0u) {
     var emitted = 0u;
-    for (var s = 0u; s < SDF_SLOTS && emitted < SDF_MAX_EMIT; s++) {
-      let vi = sdf_win_key[s];
-      if (vi == 0xffffffffu) { continue; }
-      var dup = false;
-      for (var e = 0u; e < s; e++) { if (sdf_win_key[e] == vi) { dup = true; break; } }
-      if (dup) { continue; }
-      let lv = off + qrot(rot, hv(oh, vi));
-      let sm = sdf_sample_clamped(sdf_id, lv);
-      if (sm.w > thresh) { continue; }
-      var dir = sdf_grad(sdf_id, lv);
-      let dl = length(dir);
-      dir = select(vec3f(0.0, 0.0, 1.0), dir / dl, dl > 1e-8);
-      let outward = qrot(mq, dir);
-      let cp = mp + qrot(mq, lv) - (0.5 * sm.w) * outward;
-      let nab = select(outward, -outward, flip);
-      emit(sa, sb, cp, nab, sm.w, hash_u32(base_key ^ (vi * 131u + 0x41u)));
-      emitted++;
+    var emitted_keys: array<u32, 64>;
+    for (var emit_pass = 0u; emit_pass < 2u && emitted < SDF_MAX_EMIT; emit_pass++) {
+      let d_start = select(0u, 4u, emit_pass == 0u);
+      let d_end = select(4u, 5u, emit_pass == 0u);
+      for (var bin = 0u; bin < SDF_NORMAL_BINS && emitted < SDF_MAX_EMIT; bin++) {
+        for (var d = d_start; d < d_end && emitted < SDF_MAX_EMIT; d++) {
+          let s = bin * 5u + d;
+          let vi = sdf_win_key[s];
+          if (vi == 0xffffffffu) { continue; }
+          var dup = false;
+          for (var e = 0u; e < emitted; e++) { if (emitted_keys[e] == vi) { dup = true; break; } }
+          if (dup) { continue; }
+          let lv = off + qrot(rot, hv(oh, vi));
+          let sm = sdf_sample_clamped(sdf_id, lv);
+          if (sm.w > thresh) { continue; }
+          let dir = sdf_safe_unit_dir(sdf_grad(sdf_id, lv), vec3f(0.0, 0.0, 1.0));
+          let outward = qrot(mq, dir);
+          let cp = mp + qrot(mq, lv) - (0.5 * sm.w) * outward;
+          let nab = select(outward, -outward, flip);
+          emit(sa, sb, cp, nab, sm.w, hash_u32(base_key ^ (vi * 131u + 0x41u)));
+          emitted_keys[emitted] = vi;
+          emitted++;
+        }
+      }
     }
   }
 }

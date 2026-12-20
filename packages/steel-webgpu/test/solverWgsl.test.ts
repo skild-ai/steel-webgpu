@@ -380,4 +380,37 @@ describe('prepareWGSL & solveWGSL generation', () => {
     assertCleanWGSL(prepareWGSL(C));
     assertCleanWGSL(solveWGSL(C));
   });
+
+  it('emits mass-split rod response in prepareWGSL when HAS_CABLES is enabled, plus unit-normal guard and crank drive', () => {
+    const prepNoCables = prepareWGSL(legacyC({ HAS_CABLES: 0 }));
+    expect(prepNoCables).not.toContain('fn rod_build_split_response(');
+    // Unit-normal guard prevents degenerate/zero-normal NaNs in prepare.
+    expect(prepNoCables).toContain('let nl = length(n);');
+
+    const prepCablesAndCrank = prepareWGSL(
+      legacyC({
+        HAS_CABLES: 1,
+        CTRL_KIND: 2,
+        CTRL_A: 0,
+        CTRL_B: 0,
+        ROD_NA: 1,
+        ROD_NB: 4,
+        ROD_NJ: 4,
+        ROD_NCLOS: 1,
+        RU_ART: 200,
+        RU_JOINT: 210,
+        RU_CLOS: 240,
+        RD_RESP: 0,
+        RD_S: 200,
+        RD_DIL: 400,
+        RD_H: 600,
+        RD_X_C: 800,
+        RD_B_COM: 900,
+      }),
+    );
+    assertCleanWGSL(prepCablesAndCrank);
+    expect(prepCablesAndCrank).toContain('fn rod_build_split_response(');
+    expect(prepCablesAndCrank).toContain('wgt = max(art[A_ROD_ACC + child * 48u + 1u], 1.0);');
+    expect(prepCablesAndCrank).toContain('CTRL_KIND == 2u');
+  });
 });

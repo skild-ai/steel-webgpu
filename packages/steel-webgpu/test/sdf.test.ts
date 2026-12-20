@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vite-plus/test';
-import { SDF_BRICK_SIZE, SDF_EMPTY_BRICK, buildHullVertexAdjacency, cookBrickSparseMeshSDF, sampleBrickSparseSDF } from '../src/sdf.js';
+import { SDF_BRICK_SIZE, SDF_EMPTY_BRICK, buildHullVertexAdjacency, cookBrickSparseMeshSDF, loadPreCookedMeshSDF, sampleBrickSparseSDF } from '../src/sdf.js';
 import { broadWGSL, shapesWGSL } from '../src/wgsl/broad.js';
 import { narrowWGSL } from '../src/wgsl/narrow.js';
 
@@ -355,6 +355,10 @@ describe('WGSL shader generation', () => {
       }),
     );
     checkBalancedWGSL(code);
+    expect(code).toContain('@compute @workgroup_size(256)');
+    expect(code).toContain('const NLANE: u32 = 256u;');
+    expect(code).toContain('fn sdf_sample_grid(');
+    expect(code).toContain('fn sdf_safe_unit_dir(');
     expect(code).toContain('fn sdf_sample(');
     expect(code).toContain('fn sdf_grad(');
     expect(code).toContain('fn sdf_vs_sphere_capsule(');
@@ -364,6 +368,37 @@ describe('WGSL shader generation', () => {
     expect(code).toContain('fn support_hull_hillclimb(');
     expect(code).toContain('SU_VADJ_OFF');
     expect(code).toContain('SU_VADJ_NB');
+    // sup_lane must stay barrier-free in 256-lane HAS_SDF mode so MPR stays WGSL-uniform.
+    const supMatch = code.match(/fn sup_lane[\s\S]*?return bp;\n\}/);
+    expect(supMatch).not.toBeNull();
+    expect(supMatch![0]).not.toContain('workgroupBarrier');
+  });
+
+  test('loadPreCookedMeshSDF unpacks serialized brick-sparse SDF identically to cookBrickSparseMeshSDF', () => {
+    const { vertices, indices } = makeUnitCubeMesh();
+    const cooked = cookBrickSparseMeshSDF(vertices, indices, { resolution: 16, padding: 0.25 });
+    const unpacked = loadPreCookedMeshSDF(
+      {
+        center: cooked.center,
+        size: cooked.size,
+        origin: cooked.origin,
+        cell_size: cooked.cellSize,
+        voxel_size: cooked.voxelSize,
+        dims: cooked.dims,
+        floats: { off: 0, n: cooked.packedFloats.length },
+        table: { off: 0, n: cooked.packedTable.length },
+        edges: { off: 0, n: cooked.packedEdges.length },
+        edge_count: cooked.contactEdges.length,
+      },
+      (r) => (r.n === cooked.packedFloats.length ? cooked.packedFloats : cooked.packedEdges),
+      () => cooked.packedTable,
+    );
+    expect(unpacked.activeBrickCount).toBe(cooked.activeBrickCount);
+    expect(unpacked.edgeCount).toBe(cooked.contactEdges.length);
+    const s1 = sampleBrickSparseSDF(cooked, [0.5, 0.1, -0.2])!;
+    const s2 = sampleBrickSparseSDF(unpacked, [0.5, 0.1, -0.2])!;
+    expect(s2.distance).toBeCloseTo(s1.distance, 6);
+    expect(s2.gradient[0]).toBeCloseTo(s1.gradient[0], 6);
   });
 
   test('broadWGSL and shapesWGSL support default and SWEEP_VEL + HAS_SDF modes', () => {

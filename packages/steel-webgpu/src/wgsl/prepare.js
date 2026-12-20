@@ -31,6 +31,17 @@ export function prepareWGSL(C) {
     A_TORS: 0,
     S_UTORS: 0,
     S_TMEM: 0,
+    HAS_CABLES: 0,
+    ROD_NA: 0,
+    ROD_NCLOS: 0,
+    RU_ART: 0,
+    RU_JOINT: 0,
+    RU_SB: 0,
+    RU_CLOS: 0,
+    A_ROD_REC: 0,
+    A_ROD_ACC: 0,
+    A_ROD_TOUCH: 0,
+    A_ROD_RESP: 0,
   });
   return (
     (C.SG ? 'enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n' : '') +
@@ -214,6 +225,158 @@ var<workgroup> wnu: u32;
 var<workgroup> wnwalk: u32;
 var<workgroup> wnc: u32;
 var<workgroup> wjsplit: array<atomic<u32>, NLP>;
+${
+  C.HAS_CABLES
+    ? /* wgsl */ `
+var<workgroup> wRodMat: array<f32, 360>;
+var<workgroup> wRodMaxAtomic: atomic<u32>;
+var<workgroup> wRodMaxVal: u32;
+
+fn rod_p_matmul(active60: bool, slot: u32, r: u32, rowA: array<f32, 6>, rowB: array<f32, 6>) -> array<f32, 6> {
+  let mb = slot * 36u;
+  if (active60) {
+    for (var c = 0u; c < 6u; c++) { wRodMat[mb + r * 6u + c] = rowB[c]; }
+  }
+  workgroupBarrier();
+  var out: array<f32, 6>;
+  if (active60) {
+    for (var c = 0u; c < 6u; c++) {
+      var s = 0.0;
+      for (var k = 0u; k < 6u; k++) { s = fma(rowA[k], wRodMat[mb + k * 6u + c], s); }
+      out[c] = s;
+    }
+  }
+  workgroupBarrier();
+  return out;
+}
+
+fn rod_p_transpose(active60: bool, slot: u32, r: u32, rowA: array<f32, 6>) -> array<f32, 6> {
+  let mb = slot * 36u;
+  if (active60) {
+    for (var c = 0u; c < 6u; c++) { wRodMat[mb + r * 6u + c] = rowA[c]; }
+  }
+  workgroupBarrier();
+  var out: array<f32, 6>;
+  if (active60) {
+    for (var c = 0u; c < 6u; c++) { out[c] = wRodMat[mb + c * 6u + r]; }
+  }
+  workgroupBarrier();
+  return out;
+}
+
+fn rod_p_matmul_AT(active60: bool, slot: u32, r: u32, rowA: array<f32, 6>, rowB: array<f32, 6>) -> array<f32, 6> {
+  let rowAT = rod_p_transpose(active60, slot, r, rowA);
+  return rod_p_matmul(active60, slot, r, rowAT, rowB);
+}
+
+fn rod_p_symmetrize(active60: bool, slot: u32, r: u32, rowM: array<f32, 6>) -> array<f32, 6> {
+  let rowMT = rod_p_transpose(active60, slot, r, rowM);
+  var out: array<f32, 6>;
+  if (active60) {
+    for (var c = 0u; c < 6u; c++) { out[c] = 0.5 * (rowM[c] + rowMT[c]); }
+  }
+  return out;
+}
+
+// Mass-split 6x6 cable body response R_split[child] = B^T * R_split[parent] * B + wgt * (-S * W),
+// matching steel-metal RodTree.metal steel_rod_aba_response so simultaneous contacts across a cable
+// converge without overshoot or oscillation.
+fn rod_build_split_response(tid: u32) {
+  for (var cl = tid; cl < ROD_NCLOS; cl += WG) {
+    let cb = statU[RU_CLOS + cl * 4u + 1u];
+    atomicStore(&wlinkhit[statU[RU_SB + cb]], 1u);
+  }
+  workgroupBarrier();
+  for (var a = tid; a < ROD_NA; a += WG) {
+    let j_start = statU[RU_ART + a * 4u];
+    let j_end = statU[RU_ART + a * 4u + 1u];
+    for (var j = j_start; j < j_end; j++) {
+      let child = statU[RU_JOINT + j * 8u + 3u];
+      art[A_ROD_ACC + child * 48u] = 0.0;
+      art[A_ROD_ACC + child * 48u + 1u] = 0.0;
+    }
+    var any_hit = false;
+    for (var jj = j_end; jj > j_start; jj--) {
+      let j = jj - 1u;
+      let parent = i32(statU[RU_JOINT + j * 8u + 2u]) - 1;
+      let child = statU[RU_JOINT + j * 8u + 3u];
+      let csb = statU[RU_SB + child];
+      let share = f32(atomicLoad(&wlinkhit[csb])) + art[A_ROD_ACC + child * 48u];
+      art[A_ROD_ACC + child * 48u + 1u] = share;
+      if (share > 0.5) { any_hit = true; }
+      if (parent >= 0) {
+        art[A_ROD_ACC + u32(parent) * 48u] += share;
+      }
+    }
+    art[A_ROD_TOUCH + a] = select(0.0, 1.0, any_hit);
+  }
+  storageBarrier(); workgroupBarrier();
+  let active60 = tid < 60u;
+  let slot = tid / 6u;
+  let r = tid % 6u;
+  for (var a_base = 0u; a_base < ROD_NA; a_base += 10u) {
+    let a = a_base + slot;
+    var j_start = 0u;
+    var j_end = 0u;
+    var is_act = false;
+    if (active60 && a < ROD_NA && art[A_ROD_TOUCH + a] > 0.5) {
+      j_start = statU[RU_ART + a * 4u];
+      j_end = statU[RU_ART + a * 4u + 1u];
+      is_act = j_end > j_start;
+    }
+    let j_len = select(0u, j_end - j_start, is_act);
+    if (tid == 0u) { atomicStore(&wRodMaxAtomic, 0u); }
+    workgroupBarrier();
+    if (is_act && r == 0u) { atomicMax(&wRodMaxAtomic, j_len); }
+    workgroupBarrier();
+    if (tid == 0u) { wRodMaxVal = atomicLoad(&wRodMaxAtomic); }
+    let max_len = workgroupUniformLoad(&wRodMaxVal);
+    for (var step = 0u; step < max_len; step++) {
+      let valid = is_act && (step < j_len);
+      var parent = -1;
+      var child = 0u;
+      var rowB: array<f32, 6>;
+      var rowW: array<f32, 6>;
+      var rowS: array<f32, 6>;
+      var rowRp: array<f32, 6>;
+      var wgt = 1.0;
+      if (valid) {
+        let j = j_start + step;
+        parent = i32(statU[RU_JOINT + j * 8u + 2u]) - 1;
+        child = statU[RU_JOINT + j * 8u + 3u];
+        let rec_base = A_ROD_REC + j * 148u;
+        for (var c = 0u; c < 6u; c++) {
+          rowB[c] = art[rec_base + r * 6u + c];
+          rowW[c] = art[rec_base + 36u + r * 6u + c];
+          rowS[c] = art[rec_base + 72u + r * 6u + c];
+        }
+        if (parent >= 0) {
+          let resp_p = A_ROD_RESP + u32(parent) * 36u;
+          for (var c = 0u; c < 6u; c++) { rowRp[c] = art[resp_p + r * 6u + c]; }
+        }
+        wgt = max(art[A_ROD_ACC + child * 48u + 1u], 1.0);
+      }
+      let rowSW = rod_p_matmul(active60, slot, r, rowS, rowW);
+      let rowBtRp = rod_p_matmul_AT(active60, slot, r, rowB, rowRp);
+      let rowBtRpB = rod_p_matmul(active60, slot, r, rowBtRp, rowB);
+      var rowRs: array<f32, 6>;
+      if (valid) {
+        for (var c = 0u; c < 6u; c++) {
+          rowRs[c] = select(0.0, rowBtRpB[c], parent >= 0) - wgt * rowSW[c];
+        }
+      }
+      let rowRsSym = rod_p_symmetrize(active60, slot, r, rowRs);
+      if (valid) {
+        let resp_c = A_ROD_RESP + child * 36u;
+        for (var c = 0u; c < 6u; c++) { art[resp_c + r * 6u + c] = rowRsSym[c]; }
+      }
+    }
+  }
+  storageBarrier(); workgroupBarrier();
+}
+`
+    : ''
+}
 
 // Inclusive scan of wscan over WG threads: per-subgroup adds, then one pass over the subgroup totals,
 // on devices whose subgroups are always 32 lanes (SG32); else Hillis-Steele.
@@ -267,6 +430,17 @@ fn body_response(b: i32, f: vec3f, t: vec3f) -> array<vec3f, 2> {
     let R = qmat(q);
     return array<vec3f, 2>(f * body_inv_mass(b), R * (body_inv_inertia(b) * (transpose(R) * t)));
   }
+  if (HAS_CABLES == 1u && body_kind(b) == 4u) {
+    let wo = A_ROD_RESP + u32(body_link(b)) * 36u;
+    var o: array<f32, 6>;
+    let x = array<f32, 6>(f.x, f.y, f.z, t.x, t.y, t.z);
+    for (var r = 0u; r < 6u; r++) {
+      var s = 0.0;
+      for (var c = 0u; c < 6u; c++) { s += art[wo + r * 6u + c] * x[c]; }
+      o[r] = s;
+    }
+    return array<vec3f, 2>(vec3f(o[0], o[1], o[2]), vec3f(o[3], o[4], o[5]));
+  }
   let wo = lo(u32(body_link(b))) + L_W;
   var o: array<f32, 6>;
   let x = array<f32, 6>(f.x, f.y, f.z, t.x, t.y, t.z);
@@ -290,7 +464,7 @@ fn restitution_fires(e: f32, phi: f32, vn: f32) -> bool {
 // Body COM twist (v, w) at the start of the step.
 fn pre_twist(b: i32) -> array<vec3f, 2> {
   if (b < 0) { return array<vec3f, 2>(vec3f(0.0), vec3f(0.0)); }
-  if (body_kind(b) == 1u) { return array<vec3f, 2>(vel[u32(b) * 2u].xyz, vel[u32(b) * 2u + 1u].xyz); }
+  if (body_kind(b) == 1u || body_kind(b) == 4u) { return array<vec3f, 2>(vel[u32(b) * 2u].xyz, vel[u32(b) * 2u + 1u].xyz); }
   if (body_kind(b) == 2u) {
     let o = lo(u32(body_link(b))) + L_V;
     return array<vec3f, 2>(ld3(o + 3u), ld3(o));
@@ -1194,6 +1368,18 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     let c = statF[SF_CTRL];
     art[A_TGTV + CTRL_B] = c.y * clamp(art[A_Q + CTRL_A] / c.x, 0.0, 1.0);
   }
+  if (CTRL_KIND == 2u && tid == 0u) {
+    // Continuous ramped crank motor with anti-windup lead clamp (walkers_strandbeest.py crank_targets).
+    let c = statF[SF_CTRL]; // (omega, ramp, lead, 0)
+    let t = P.phase + (f32(P.substep) + 0.5) * P.dt;
+    let ramp = max(c.y, 1e-6);
+    let s = clamp(t / ramp, 0.0, 1.0);
+    let v = c.x * s;
+    let q_ref = select(0.5 * c.x * t * t / ramp, c.x * (t - 0.5 * ramp), t >= ramp);
+    let q_cur = art[A_Q + CTRL_A];
+    art[A_TGT + CTRL_B] = clamp(q_ref, q_cur - c.z, q_cur + c.z);
+    art[A_TGTV + CTRL_B] = v;
+  }
   storageBarrier(); workgroupBarrier();
   for (var i = tid; i < NLP; i += WG) { atomicStore(&wjsplit[i], 0u); }
   if (tid < NA) {
@@ -1310,8 +1496,8 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     atomicAdd(&sched[S_HCNT + h], 1u);
     atomicStore(&sched[S_CSLOT + c], h);
     atomicStore(&sched[S_CLOCAL + c], c - run0);
-    if (a >= 0 && body_kind(a) == 2u) { atomicStore(&wlinkhit[u32(a)], 1u); }
-    if (b >= 0 && body_kind(b) == 2u) { atomicStore(&wlinkhit[u32(b)], 1u); }
+    if (a >= 0 && (body_kind(a) == 2u || (HAS_CABLES == 1u && body_kind(a) == 4u))) { atomicStore(&wlinkhit[u32(a)], 1u); }
+    if (b >= 0 && (body_kind(b) == 2u || (HAS_CABLES == 1u && body_kind(b) == 4u))) { atomicStore(&wlinkhit[u32(b)], 1u); }
   }
   storageBarrier(); workgroupBarrier();
   // Phase 2: compact occupied slots into units.
@@ -1368,7 +1554,7 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     }
   }
   storageBarrier(); workgroupBarrier();
-  for (var c = tid; c < nc; c += WG) {
+${C.HAS_CABLES ? '  rod_build_split_response(tid);\n' : ''}  for (var c = tid; c < nc; c += WG) {
     let h = atomicLoad(&sched[S_CSLOT + c]);
     if (h >= UH) { continue; }
     let u0 = atomicLoad(&sched[S_SLOT2U + h]);
@@ -1636,7 +1822,10 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     let c0 = contacts[c * 5u]; let c1 = contacts[c * 5u + 1u]; let cmeta = contacts[c * 5u + 2u];
     let a = i32(cmeta.x); let b = i32(cmeta.y);
     let key = max(u32(cmeta.z) | (u32(cmeta.w) << 16u), 1u);
-    let p = c0.xyz; let phi = c0.w; let n = c1.xyz;
+    let p = c0.xyz; let phi = c0.w;
+    var n = c1.xyz;
+    let nl = length(n);
+    if (nl > 1e-6 && nl < 1e15) { n /= nl; } else { n = vec3f(0.0, 0.0, 1.0); }
     let mu = select(0.0, c1.w * F_FSCALE, phi <= F_FGAP);
     var t1 = cross(n, vec3f(1.0, 0.0, 0.0));
     if (dot(t1, t1) < 0.1) { t1 = cross(n, vec3f(0.0, 1.0, 0.0)); }
@@ -1901,7 +2090,10 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     let c0 = contacts[c * 5u]; let c1 = contacts[c * 5u + 1u]; let cmeta = contacts[c * 5u + 2u];
     let a = i32(cmeta.x); let b = i32(cmeta.y);
     let key = max(u32(cmeta.z) | (u32(cmeta.w) << 16u), 1u);
-    let p = c0.xyz; let phi = c0.w; let n = c1.xyz;
+    let p = c0.xyz; let phi = c0.w;
+    var n = c1.xyz;
+    let nl = length(n);
+    if (nl > 1e-6 && nl < 1e15) { n /= nl; } else { n = vec3f(0.0, 0.0, 1.0); }
     let mu = select(0.0, c1.w * F_FSCALE, phi <= F_FGAP);
     var t1 = cross(n, vec3f(1.0, 0.0, 0.0));
     if (dot(t1, t1) < 0.1) { t1 = cross(n, vec3f(0.0, 1.0, 0.0)); }

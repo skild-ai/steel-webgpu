@@ -42,7 +42,7 @@ fn dof_passive(d: u32) -> vec4f { return statF[SF_DOF + d * 5u + 2u]; } // dampi
 fn body_node(b: i32) -> i32 {
   if (b < 0) { return -1; }
   let k = body_kind(b);
-  if (k == 1u) { return b; }
+  if (k == 1u || k == 4u) { return b; }
   if (k == 2u || k == 3u) { return i32(NB) + body_art(b); }
   return -1;
 }

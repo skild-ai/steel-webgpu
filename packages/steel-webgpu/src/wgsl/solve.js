@@ -40,16 +40,32 @@ export function solveWGSL(C, hooks = {}) {
     S_PINCH_OWNED: 0,
     HAS_CABLES: 0,
   });
+  const baseSramBytes = (C.NBP2 ?? 2) * 32 + (C.NDP ?? 1) * 4 + ((C.NCOL ?? 64) + 2) * 4 + 1024 + (C.MAX_BLOCK_ROWS ?? 1) * 8 + 256;
+  const dirSramCache = (C.NCLOS_BLOCKS ?? 0) > 0 && baseSramBytes + 9400 <= 32768;
   const defaultDirectClosureWGSL =
     (C.NCLOS_BLOCKS ?? 0) > 0
       ? /* wgsl */ `
 var<workgroup> wDirRhs: array<f32, MAX_BLOCK_ROWS>;
 var<workgroup> wDirLam: array<f32, MAX_BLOCK_ROWS>;
 var<workgroup> wDirSkip: u32;
-
+var<workgroup> wDirAny: atomic<u32>;
+${
+  dirSramCache
+    ? `const DIR_LIVE_MAX: u32 = 64u;
+var<workgroup> wDirLive: array<u32, 64>;
+var<workgroup> wDirInvD: array<f32, 64>;
+var<workgroup> wDirY: array<f32, 64>;
+var<workgroup> wDirL: array<f32, 2080>;
+var<workgroup> wDirCachedBlk: u32;
+var<workgroup> wDirLiveCnt: u32;
+`
+    : ''
+}
 fn solve_direct_closures(tid: u32, it: u32) {
-  let _it = it;
+  // closureSolve already projected A_QDH before sweep 0; skip the redundant it==0 solve.
+  if (it == 0u) { return; }
   let g_stride = MAX_BLOCK_ROWS * MAX_BLOCK_ROWS;
+  var any_updated = false;
   for (var blk_id = 0u; blk_id < NCLOS_BLOCKS; blk_id++) {
     let bo = SU_CBLK + blk_id * 8u;
     let art_id = statU[bo + 0u];
@@ -57,75 +73,187 @@ fn solve_direct_closures(tid: u32, it: u32) {
     let n = statU[bo + 4u];
     if (tid == 0u) {
       wDirSkip = select(0u, 1u, n == 0u || (SLEEP == 1u && node_asleep(i32(NB + art_id))));
+      atomicStore(&wDirAny, 0u);
     }
     if (workgroupUniformLoad(&wDirSkip) != 0u) { continue; }
     let ai = art_info(art_id);
     let g_base = A_CLOS_G + blk_id * g_stride;
+${
+  dirSramCache
+    ? `    // Stage compact live-row Cholesky factor L into workgroup SRAM once per substep (for NCLOS_BLOCKS == 1,
+    // stays resident across all PGS iterations with zero global L reads during forward/backward solves).
+    if (workgroupUniformLoad(&wDirCachedBlk) != blk_id) {
+      if (tid == 0u) {
+        var m = 0u;
+        for (var a = 0u; a < n; a++) {
+          let diag = art[g_base + a * n + a];
+          if (diag > 0.0) {
+            if (m < DIR_LIVE_MAX) {
+              wDirLive[m] = a;
+              wDirInvD[m] = 1.0 / diag;
+            }
+            m++;
+          }
+        }
+        wDirLiveCnt = m;
+        wDirCachedBlk = blk_id;
+      }
+      let m_stage = workgroupUniformLoad(&wDirLiveCnt);
+      if (m_stage > 0u && m_stage <= DIR_LIVE_MAX) {
+        let total_l = (m_stage * (m_stage + 1u)) / 2u;
+        for (var idx = tid; idx < total_l; idx += WG) {
+          // Recover lower-triangle (p, q) with 0 <= q <= p < m_stage
+          let pf = floor(0.5 * (sqrt(8.0 * f32(idx) + 1.0) - 1.0));
+          var p = u32(pf);
+          if ((p * (p + 1u)) / 2u > idx) { p--; }
+          if (((p + 1u) * (p + 2u)) / 2u <= idx) { p++; }
+          let q = idx - (p * (p + 1u)) / 2u;
+          let a = wDirLive[p];
+          let b = wDirLive[q];
+          wDirL[idx] = art[g_base + a * n + b];
+        }
+      }
+      workgroupBarrier();
+    }
+    let m_live = workgroupUniformLoad(&wDirLiveCnt);
+    if (m_live == 0u) { continue; }
+    if (m_live <= DIR_LIVE_MAX) {
+      for (var p = tid; p < m_live; p += WG) {
+        let a = wDirLive[p];
+        let ra = row_start + a;
+        var jv = 0.0;
+        for (var k = 0u; k < ai.w; k++) {
+          jv += art[A_CLOS_J + ra * NDA + k] * aqd[ai.z + k];
+        }
+        let r = -(jv + art[A_CLOS_RHS + ra] + F_CLOS_CFM * art[A_CLOS_LAM + ra]);
+        wDirY[p] = r;
+        if (abs(r) > 1e-7) { atomicStore(&wDirAny, 1u); }
+      }
+      workgroupBarrier();
+      if (tid == 0u) { wDirSkip = select(1u, 0u, atomicLoad(&wDirAny) != 0u); }
+      if (workgroupUniformLoad(&wDirSkip) != 0u) { continue; }
+      any_updated = true;
 
-    // Residual r_a = -(J_a * aqd + rhs_a + cfm * lam_a)
+      // 100% L1 workgroup-SRAM triangular solve on ONLY the m_live independent pivots.
+      if (tid == 0u) {
+        for (var p = 0u; p < m_live; p++) {
+          var sum = wDirY[p];
+          let off = (p * (p + 1u)) / 2u;
+          for (var q = 0u; q < p; q++) {
+            sum = fma(-wDirL[off + q], wDirY[q], sum);
+          }
+          wDirY[p] = sum * wDirInvD[p];
+        }
+        for (var ii = 0u; ii < m_live; ii++) {
+          let p = m_live - 1u - ii;
+          let lp = wDirY[p] * wDirInvD[p];
+          wDirY[p] = lp;
+          let off = (p * (p + 1u)) / 2u;
+          for (var q = 0u; q < p; q++) {
+            wDirY[q] = fma(-wDirL[off + q], lp, wDirY[q]);
+          }
+        }
+      }
+      workgroupBarrier();
+
+      for (var k = tid; k < ai.w; k += WG) {
+        var dqd = 0.0;
+        for (var p = 0u; p < m_live; p++) {
+          let l = wDirY[p];
+          if (l != 0.0) {
+            let ra = row_start + wDirLive[p];
+            dqd = fma(art[A_CLOS_Y + ra * NDA + k], l, dqd);
+          }
+        }
+        aqd[ai.z + k] += dqd;
+      }
+      for (var p = tid; p < m_live; p += WG) {
+        let l = wDirY[p];
+        if (l != 0.0) {
+          let ra = row_start + wDirLive[p];
+          art[A_CLOS_LAM + ra] += l;
+        }
+      }
+      workgroupBarrier();
+      continue;
+    }
+`
+    : ''
+}
+    // General fallback for > 64 live closure rows or tight workgroup-memory budgets.
     for (var a = tid; a < n; a += WG) {
       let ra = row_start + a;
+      let diag = art[g_base + a * n + a];
+      if (diag <= 0.0) {
+        wDirRhs[a] = 0.0;
+        wDirLam[a] = 0.0;
+        continue;
+      }
       var jv = 0.0;
       for (var k = 0u; k < ai.w; k++) {
         jv += art[A_CLOS_J + ra * NDA + k] * aqd[ai.z + k];
       }
-      wDirRhs[a] = -(jv + art[A_CLOS_RHS + ra] + F_CLOS_CFM * art[A_CLOS_LAM + ra]);
+      let r = -(jv + art[A_CLOS_RHS + ra] + F_CLOS_CFM * art[A_CLOS_LAM + ra]);
+      wDirRhs[a] = r;
       wDirLam[a] = 0.0;
+      if (abs(r) > 1e-7) { atomicStore(&wDirAny, 1u); }
+    }
+    workgroupBarrier();
+    if (tid == 0u) { wDirSkip = select(1u, 0u, atomicLoad(&wDirAny) != 0u); }
+    if (workgroupUniformLoad(&wDirSkip) != 0u) { continue; }
+    any_updated = true;
+
+    if (tid == 0u) {
+      for (var a = 0u; a < n; a++) {
+        let diag = art[g_base + a * n + a];
+        if (diag <= 0.0) { wDirLam[a] = 0.0; continue; }
+        var sum = wDirRhs[a];
+        let row_off = g_base + a * n;
+        for (var k = 0u; k < a; k++) {
+          let yk = wDirLam[k];
+          if (yk != 0.0) { sum -= art[row_off + k] * yk; }
+        }
+        wDirLam[a] = sum / diag;
+      }
+      for (var ii = 0u; ii < n; ii++) {
+        let k = n - 1u - ii;
+        let diag = art[g_base + k * n + k];
+        if (diag <= 0.0) { wDirLam[k] = 0.0; continue; }
+        let lk = wDirLam[k] / diag;
+        wDirLam[k] = lk;
+        if (lk != 0.0) {
+          let row_off = g_base + k * n;
+          for (var a = 0u; a < k; a++) {
+            wDirLam[a] -= art[row_off + a] * lk;
+          }
+        }
+      }
     }
     workgroupBarrier();
 
-    // Parallel right-looking forward solve L y = r
-    for (var k = 0u; k < n; k++) {
-      let diag = art[g_base + k * n + k];
-      if (tid == 0u) {
-        wDirLam[k] = select(0.0, wDirRhs[k] / diag, diag > 0.0);
-      }
-      workgroupBarrier();
-      let yk = wDirLam[k];
-      if (yk != 0.0) {
-        for (var a = k + 1u + tid; a < n; a += WG) {
-          wDirRhs[a] -= art[g_base + a * n + k] * yk;
-        }
-      }
-      workgroupBarrier();
-    }
-    // Parallel left-looking/column backward solve L^T dlam = y
-    for (var ii = 0u; ii < n; ii++) {
-      let k = n - 1u - ii;
-      let diag = art[g_base + k * n + k];
-      if (tid == 0u) {
-        wDirLam[k] = select(0.0, wDirLam[k] / diag, diag > 0.0);
-      }
-      workgroupBarrier();
-      let lk = wDirLam[k];
-      if (lk != 0.0) {
-        for (var a = tid; a < k; a += WG) {
-          wDirLam[a] -= art[g_base + k * n + a] * lk;
-        }
-      }
-      workgroupBarrier();
-    }
-
-    // Apply generalized velocity impulse aqd += Y * dlam and accumulate lam
     for (var k = tid; k < ai.w; k += WG) {
       var dqd = 0.0;
       for (var a = 0u; a < n; a++) {
-        let ra = row_start + a;
-        dqd += art[A_CLOS_Y + ra * NDA + k] * wDirLam[a];
+        let l = wDirLam[a];
+        if (l != 0.0) {
+          let ra = row_start + a;
+          dqd += art[A_CLOS_Y + ra * NDA + k] * l;
+        }
       }
       aqd[ai.z + k] += dqd;
     }
     for (var a = tid; a < n; a += WG) {
-      let ra = row_start + a;
-      art[A_CLOS_LAM + ra] += wDirLam[a];
+      let l = wDirLam[a];
+      if (l != 0.0) {
+        let ra = row_start + a;
+        art[A_CLOS_LAM + ra] += l;
+      }
     }
     workgroupBarrier();
   }
-  if (tid < NA) {
+  if (any_updated && tid < NA) {
     art_twists(tid);
-    art_propagate(tid, false, true);
   }
-  storageBarrier();
   workgroupBarrier();
 }
 `
@@ -649,7 +777,8 @@ fn load_tw(b: i32) -> array<vec3f, 2> {
 
 fn add_imp(b: i32, f: vec3f, t: vec3f) {
   if (b < 0) { return; }
-  if (body_kind(b) != 2u) { return; }
+  let k = body_kind(b);
+  if (k != 2u && k != 4u) { return; }
   imp[u32(b) * 2u] += vec4f(f, 0.0);
   imp[u32(b) * 2u + 1u] += vec4f(t, 0.0);
 }
@@ -662,7 +791,9 @@ fn acc_shared(b: u32, field: u32, v: vec3f, q: f32) {
 }
 
 fn add_imp_s(b: i32, m: u32, f: vec3f, t: vec3f) {
-  if (b < 0 || body_kind(b) != 2u) { return; }
+  if (b < 0) { return; }
+  let k = body_kind(b);
+  if (k != 2u && k != 4u) { return; }
   if (m <= 1u) { add_imp(b, f, t); return; }
   let mass = max(1.0 / max(body_inv_mass(b), 1e-12), 1e-6);
   acc_shared(u32(b), 6u, f, mass * VEL_Q);
@@ -682,7 +813,7 @@ fn fold_shared(tid: u32, nsh: u32) {
     let dw = vec3f(f32(bitcast<i32>(atomicExchange(&sched[base + 3u], 0u))), f32(bitcast<i32>(atomicExchange(&sched[base + 4u], 0u))), f32(bitcast<i32>(atomicExchange(&sched[base + 5u], 0u)))) * VEL_Q;
 ${convOn ? '    record_dv(dv); record_dv(dw);\n' : ''}    tw[b * 2u] += vec4f(dv, 0.0);
     tw[b * 2u + 1u] += vec4f(dw, 0.0);
-    if (body_kind(i32(b)) == 2u) {
+    if (body_kind(i32(b)) == 2u || body_kind(i32(b)) == 4u) {
       let mass = max(1.0 / max(body_inv_mass(i32(b)), 1e-12), 1e-6);
       let qf = mass * VEL_Q;
       let qt = mass * max(body_radius(i32(b)), 1e-3) * VEL_Q;
@@ -1404,7 +1535,7 @@ fn momentum_step(tid: u32, ncol: u32, it: u32) {
     for (var u = wcs[NCOL]; u < wcs[NCOL + 1u]; u++) { let row = atomicLoad(&sched[S_PORD + u]); momentum_unit(atomicLoad(&sched[S_RUNIT + row]), row, beta, it == 0u, NCOL); }
   }
   workgroupBarrier();
-  if (tid < NA) { art_contact_impulses(tid); art_propagate(tid, true, false); }
+${hasCables ? '  solve_cables(tid, it); workgroupBarrier();\n' : ''}  if (tid < NA) { art_contact_impulses(tid); art_propagate(tid, true, false); }
   workgroupBarrier();
 }
 
@@ -1560,7 +1691,7 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     wn = vec2u(atomicLoad(&sched[S_META]), min(atomicLoad(&sched[S_META + 1u]), NCOL));
     wexact = atomicLoad(&sched[S_META + 4u]);
     wsh = atomicLoad(&sched[S_META + 7u]);
-  }
+${dirSramCache && directClosure && !hooks.directClosureWGSL ? '    wDirCachedBlk = 0xffffffffu;\n' : ''}  }
   for (var i = tid; i < NCOL + 2u; i += WG) { wcs[i] = atomicLoad(&sched[S_CSTART + i]); }
   for (var i = tid; i < ND; i += WG) { aqd[i] = art[A_QDH + i]; }
   if (SLEEP == 1u) {
@@ -1597,6 +1728,16 @@ fn main(@builtin(local_invocation_index) tid: u32) {
       }
       tw[b * 2u] = vec4f(v, 0.0);
       tw[b * 2u + 1u] = vec4f(w, 0.0);
+    } else if (kind == 4u) {
+      let v = vel[b * 2u].xyz;
+      let w = vel[b * 2u + 1u].xyz;
+      tw[b * 2u] = vec4f(v, 0.0);
+      tw[b * 2u + 1u] = vec4f(w, 0.0);
+      if (P.pick_target.w > 0.5 && u32(P.pick_local.w) == b) {
+        let pw = pick_impulse(b, v, w);
+        let m = body_mass(i32(b));
+        imp[b * 2u] += vec4f((pw[0] - v) * m, 0.0);
+      }
     }
   }
   for (var i = tid; i < 2u * ND; i += WG) { art[A_LIM + i] = 0.0; }

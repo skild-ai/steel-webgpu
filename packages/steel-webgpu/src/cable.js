@@ -626,10 +626,20 @@ function capsuleInertia(mass, radius, length) {
  * - Branched trees (cable descriptors with `parentBody` / `parentJoint` or explicit `bodies` & `joints`)
  * - Mixed `JOINT_CABLE` (3-DOF inextensible / 6-DOF extensible), `JT_REVOLUTE`, `JT_PRISMATIC`, `JT_BALL`, `JT_FIXED`, `JT_FREE`.
  */
-export function compileRodTree(cables = [], bodies = [], joints = []) {
+export function compileRodTree(cables = [], bodies = [], joints = [], extra = {}) {
   const rawBodies = [];
   const rawJoints = [];
   const closures = [];
+  const rodAnchors = Array.isArray(extra?.rodAnchors) ? extra.rodAnchors : [];
+  const rodClamps = Array.isArray(extra?.rodClamps) ? extra.rodClamps : [];
+  const anchorBySceneBody = new Map();
+  for (const a of rodAnchors) {
+    if (a && typeof a.body === 'number') anchorBySceneBody.set(a.body, a);
+  }
+  const clampBySceneBody = new Map();
+  for (const c of rodClamps) {
+    if (c && typeof c.body === 'number') clampBySceneBody.set(c.body, c);
+  }
 
   // Normalize SceneBuilder / newton_export.py per-joint CableJointJson[] directly into
   // RodTree rawBodies & rawJoints, preserving exact global `sceneBody` indices, branching
@@ -682,8 +692,8 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
       const xf = getBodyXf(sb);
       rawBodies.push({
         sceneBody: sb,
-        mass: isPinned ? 1e6 : Math.max(rawMass, 1e-6),
-        inertia: isPinned ? [1e6, 1e6, 1e6] : inertia,
+        mass: isPinned ? 0.02 : Math.max(rawMass, 1e-6),
+        inertia: isPinned ? [1e-5, 1e-5, 1e-5] : inertia,
         com,
         radius: 0.01,
         segmentLength: 0.05,
@@ -729,8 +739,9 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
       adj.get(cRb).push(edge);
     }
 
-    // Orient each connected component from a world-anchored or pinned body (if any), else an original root.
+    // Orient each connected component from a rodAnchor, world-anchored, or pinned body (if any), else an original root.
     const visitedBody = new Uint8Array(rawBodies.length);
+    let compArtIdx = 0;
     for (let startRb = 0; startRb < rawBodies.length; startRb++) {
       if (visitedBody[startRb]) continue;
       // Gather component nodes
@@ -754,13 +765,76 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
           `at most one world anchor per connected cable component is supported (multiple world anchors form a closed loop)`,
         );
       }
-      // Prefer a world-anchored body, then a pinned body, else an original root (not in origChildSet).
-      let rootRb = comp.find((rb) => worldAnchors.has(rb));
+
+      // Compute physical segment mass & inertia from non-pinned bodies in this component
+      // so pinned/clamped bodies stay well-conditioned in ABA (never 1e6).
+      let massSum = 0;
+      let ixSum = 0;
+      let iySum = 0;
+      let izSum = 0;
+      let dynCount = 0;
+      for (const rb of comp) {
+        if (!rbPinned[rb] && rawBodies[rb].mass > 0 && rawBodies[rb].mass < 1e5) {
+          massSum += rawBodies[rb].mass;
+          ixSum += rawBodies[rb].inertia[0];
+          iySum += rawBodies[rb].inertia[1];
+          izSum += rawBodies[rb].inertia[2];
+          dynCount++;
+        }
+      }
+      const avgMass = dynCount > 0 ? massSum / dynCount : 0.02;
+      const avgInertia = dynCount > 0 ? [ixSum / dynCount, iySum / dynCount, izSum / dynCount] : [1e-5, 1e-5, 1e-5];
+      for (const rb of comp) {
+        if (rbPinned[rb] || rawBodies[rb].mass >= 1e5 || rawBodies[rb].mass <= 0) {
+          rawBodies[rb].mass = avgMass;
+          rawBodies[rb].inertia = [...avgInertia];
+        }
+      }
+
+      // Pick primary root: prefer rodAnchors, else world-anchored, else pinned (not in rodClamps if another pinned exists), else original root.
+      let rootRb = comp.find((rb) => anchorBySceneBody.has(rawBodies[rb].sceneBody));
+      if (rootRb === undefined) rootRb = comp.find((rb) => worldAnchors.has(rb));
+      if (rootRb === undefined) rootRb = comp.find((rb) => rbPinned[rb] && !clampBySceneBody.has(rawBodies[rb].sceneBody));
       if (rootRb === undefined) rootRb = comp.find((rb) => rbPinned[rb]);
       if (rootRb === undefined) rootRb = comp.find((rb) => !origChildSet.has(rb)) ?? comp[0];
 
-      const rootXf = getBodyXf(rawBodies[rootRb].sceneBody);
-      if (worldAnchors.has(rootRb)) {
+      const rootSb = rawBodies[rootRb].sceneBody;
+      const rootXf = getBodyXf(rootSb);
+      const anchorEntry = anchorBySceneBody.get(rootSb);
+      const rootHasClamp = clampBySceneBody.has(rootSb);
+      let rootIsFixed = false;
+
+      if (anchorEntry && typeof anchorEntry.anchor_body === 'number' && anchorEntry.anchor_body >= 0) {
+        const anchorSb = anchorEntry.anchor_body;
+        const anchorXf = getBodyXf(anchorSb);
+        const relXf = xformMul(xformInv(anchorXf), rootXf);
+        const pos = anchorEntry.offset
+          ? [anchorEntry.offset[0], anchorEntry.offset[1], anchorEntry.offset[2]]
+          : (anchorEntry.pos ? [anchorEntry.pos[0], anchorEntry.pos[1], anchorEntry.pos[2]] : relXf.p);
+        const quat = anchorEntry.quat ? quatNorm(anchorEntry.quat) : relXf.q;
+        const xp = { p: pos, q: quat };
+        const twistSign = anchorEntry.twist_sign ?? 0;
+        rootIsFixed = true;
+        rawJoints.push({
+          type: JT_FIXED,
+          extensible: false,
+          parentBody: -1,
+          childBody: rootRb,
+          dofCount: 0,
+          coordCount: 0,
+          xp,
+          xc: { p: [0, 0, 0], q: [0, 0, 0, 1] },
+          axis: [0, 0, 1],
+          keLin: [0, 0, 0], kdLin: [0, 0, 0],
+          keAng: [0, 0, 0], kdAng: [0, 0, 0],
+          restRotation: [0, 0, 0, 1],
+          dahlEpsMax: 0, dahlTau: 0,
+          armature: [],
+          segmentLength: 0.05,
+          initQ: null, initQd: null,
+          rootAnchor: { anchorSceneBody: anchorSb, pos: xp.p, quat: xp.q, twistSign, flags: 1 },
+        });
+      } else if (worldAnchors.has(rootRb)) {
         const wa = worldAnchors.get(rootRb)[0];
         const cj = wa.cj;
         const extensible = Boolean(cj.extensible);
@@ -774,6 +848,7 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
         const kdT = cj.twist_damping ?? kdB;
         const xwcj = xformMul(rootXf, wa.xc);
         const xRel = xformMul(xformInv(wa.xp), xwcj);
+        const twistSign = anchorEntry?.twist_sign ?? 0;
         rawJoints.push({
           type: JOINT_CABLE,
           extensible,
@@ -795,8 +870,37 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
           segmentLength: cj.rest_length ?? 0.05,
           initQ: extensible ? [...xRel.p, ...xRel.q] : [...xRel.q],
           initQd: null,
+          rootAnchor: { anchorSceneBody: -1, pos: wa.xp.p, quat: wa.xp.q, twistSign, flags: twistSign !== 0 ? 2 : 0 },
         });
-      } else if (rbPinned[rootRb]) {
+      } else if (anchorEntry) {
+        const pos = anchorEntry.pos
+          ? [anchorEntry.pos[0], anchorEntry.pos[1], anchorEntry.pos[2]]
+          : (anchorEntry.offset ? [anchorEntry.offset[0], anchorEntry.offset[1], anchorEntry.offset[2]] : rootXf.p);
+        const quat = anchorEntry.quat ? quatNorm(anchorEntry.quat) : rootXf.q;
+        const xp = { p: pos, q: quat };
+        const twistSign = anchorEntry.twist_sign ?? 0;
+        rootIsFixed = true;
+        rawJoints.push({
+          type: JT_FIXED,
+          extensible: false,
+          parentBody: -1,
+          childBody: rootRb,
+          dofCount: 0,
+          coordCount: 0,
+          xp,
+          xc: { p: [0, 0, 0], q: [0, 0, 0, 1] },
+          axis: [0, 0, 1],
+          keLin: [0, 0, 0], kdLin: [0, 0, 0],
+          keAng: [0, 0, 0], kdAng: [0, 0, 0],
+          restRotation: [0, 0, 0, 1],
+          dahlEpsMax: 0, dahlTau: 0,
+          armature: [],
+          segmentLength: 0.05,
+          initQ: null, initQd: null,
+          rootAnchor: { anchorSceneBody: -1, pos: xp.p, quat: xp.q, twistSign, flags: twistSign !== 0 ? 2 : 0 },
+        });
+      } else if (rbPinned[rootRb] && !rootHasClamp) {
+        rootIsFixed = true;
         rawJoints.push({
           type: JT_FIXED,
           extensible: false,
@@ -814,6 +918,7 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
           armature: [],
           segmentLength: 0.05,
           initQ: null, initQd: null,
+          rootAnchor: { anchorSceneBody: -1, pos: rootXf.p, quat: rootXf.q, twistSign: 0, flags: 0 },
         });
       } else {
         rawJoints.push({
@@ -834,8 +939,36 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
           segmentLength: 0.05,
           initQ: [...rootXf.p, ...rootXf.q],
           initQd: null,
+          rootAnchor: { anchorSceneBody: -1, pos: [0, 0, 0], quat: [0, 0, 0, 1], twistSign: 0, flags: 0 },
         });
       }
+
+      // Create 6-DOF world clamp closures for any non-root pinned body or body listed in rodClamps.
+      for (const rb of comp) {
+        const sb = rawBodies[rb].sceneBody;
+        const clamp = clampBySceneBody.get(sb);
+        const needClamp = (rb !== rootRb && rbPinned[rb]) || (Boolean(clamp) && !(rb === rootRb && rootIsFixed));
+        if (!needClamp) continue;
+        const xf = getBodyXf(sb);
+        const comW = v3Add(xf.p, quatRot(xf.q, rawBodies[rb].com));
+        const targetPos = clamp?.pos ? [clamp.pos[0], clamp.pos[1], clamp.pos[2]] : comW;
+        const targetQuat = clamp?.quat ? quatNorm(clamp.quat) : xf.q;
+        const compliance = clamp?.compliance ?? 1e-6;
+        const twistAxis = clamp?.twist_axis ? v3Norm(clamp.twist_axis) : quatRot(targetQuat, [0, 0, 1]);
+        const twistSign = clamp?.twist_sign ?? 0;
+        closures.push({
+          type: 'world_clamp',
+          artIdx: compArtIdx,
+          bodyA: -1,
+          bodyB: rb,
+          targetPos,
+          targetQuat,
+          compliance,
+          twistAxis,
+          twistSign,
+        });
+      }
+      compArtIdx++;
 
       // BFS tree from rootRb
       const inTree = new Set([rootRb]);
@@ -1261,6 +1394,7 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
 
   const artDofStart = new Int32Array(articulationCount + 1);
   const artFlags = new Uint32Array(articulationCount);
+  const bodyArt = new Int32Array(bodyCount).fill(-1);
   for (let a = 0; a < articulationCount; a++) {
     const j0 = artJointStart[a];
     const j1 = artJointEnd[a];
@@ -1269,6 +1403,7 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
     let hasExt = false;
     for (let j = j0; j < j1; j++) {
       jointArticulation[j] = a;
+      bodyArt[childBody[j]] = a;
       if (jointType[j] === JOINT_CABLE) {
         if (jointExtensible[j]) hasExt = true;
         else hasInext = true;
@@ -1281,6 +1416,15 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
     artFlags[a] = flags;
   }
   artDofStart[articulationCount] = dofCount;
+
+  // Ensure every closure's artIdx matches the final DFS-ordered articulation of bodyB.
+  for (const clos of closures) {
+    if (typeof clos.bodyB === 'number' && clos.bodyB >= 0 && clos.bodyB < bodyCount) {
+      clos.artIdx = bodyArt[clos.bodyB];
+    } else if (clos.artIdx === undefined) {
+      clos.artIdx = 0;
+    }
+  }
 
   const bodyMass = new Float32Array(bodyCount);
   const bodyInertia = new Float32Array(bodyCount * 3);
@@ -1310,12 +1454,23 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
   //     +7: (keAng.xyz, 0)
   //     +8: (kdAng.xyz, 0)
   //     +9: (restRotation.xyzw)
-  //   [RF_ARM .. + ceil(dofCount/4)]: armature per dof
+  //   [RF_ARM .. + max(1, ceil(dofCount/4))]: armature per dof
+  //   [RF_ANCHOR .. + max(articulationCount, 1)*2]:
+  //     +0: (anchorPos.xyz, twistSign)
+  //     +1: (anchorQuat.xyzw)
+  //   [RF_CLOS .. + max(closures.length, 1)*3]:
+  //     +0: (targetPos.xyz, compliance)
+  //     +1: (targetQuat.xyzw)
+  //     +2: (twistAxis.xyz, twistSign)
   const RF_BODY = 0;
   const RF_JOINT = RF_BODY + bodyCount * 2;
   const RF_ARM = RF_JOINT + jointCount * 10;
   const armVec4s = Math.max(1, Math.ceil(dofCount / 4));
-  const rodStatF = new Float32Array((RF_ARM + armVec4s) * 4);
+  const RF_ANCHOR = RF_ARM + armVec4s;
+  const anchorCount = Math.max(articulationCount, 1);
+  const RF_CLOS = RF_ANCHOR + anchorCount * 2;
+  const closSlots = Math.max(closures.length, 1);
+  const rodStatF = new Float32Array((RF_CLOS + closSlots * 3) * 4);
 
   for (let b = 0; b < bodyCount; b++) {
     const o = (RF_BODY + b * 2) * 4;
@@ -1374,18 +1529,83 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
   for (let d = 0; d < dofCount; d++) {
     rodStatF[RF_ARM * 4 + d] = armature[d];
   }
+  if (articulationCount === 0) {
+    rodStatF[(RF_ANCHOR + 1) * 4 + 3] = 1;
+  } else {
+    for (let a = 0; a < articulationCount; a++) {
+      const rj0 = orderedJoints[artJointStart[a]];
+      const ra = rj0?.rootAnchor;
+      const pos = ra?.pos ?? rj0?.xp?.p ?? [0, 0, 0];
+      const quat = ra?.quat ?? rj0?.xp?.q ?? [0, 0, 0, 1];
+      const twistSign = ra?.twistSign ?? 0;
+      const o = (RF_ANCHOR + a * 2) * 4;
+      rodStatF[o + 0] = pos[0];
+      rodStatF[o + 1] = pos[1];
+      rodStatF[o + 2] = pos[2];
+      rodStatF[o + 3] = twistSign;
+      rodStatF[o + 4] = quat[0];
+      rodStatF[o + 5] = quat[1];
+      rodStatF[o + 6] = quat[2];
+      rodStatF[o + 7] = quat[3];
+    }
+  }
+  if (closures.length === 0) {
+    rodStatF[(RF_CLOS + 1) * 4 + 3] = 1;
+  } else {
+    for (let c = 0; c < closures.length; c++) {
+      const cl = closures[c];
+      const o = (RF_CLOS + c * 3) * 4;
+      if (cl.type === 'world_clamp') {
+        const tp = cl.targetPos ?? [0, 0, 0];
+        const tq = cl.targetQuat ?? [0, 0, 0, 1];
+        const ax = cl.twistAxis ?? [0, 0, 1];
+        rodStatF[o + 0] = tp[0];
+        rodStatF[o + 1] = tp[1];
+        rodStatF[o + 2] = tp[2];
+        rodStatF[o + 3] = cl.compliance ?? 1e-6;
+        rodStatF[o + 4] = tq[0];
+        rodStatF[o + 5] = tq[1];
+        rodStatF[o + 6] = tq[2];
+        rodStatF[o + 7] = tq[3];
+        rodStatF[o + 8] = ax[0];
+        rodStatF[o + 9] = ax[1];
+        rodStatF[o + 10] = ax[2];
+        rodStatF[o + 11] = cl.twistSign ?? 0;
+      } else {
+        const rA = cl.rA ?? [0, 0, 0];
+        const rq = cl.restRotation ?? [0, 0, 0, 1];
+        const rB = cl.rB ?? [0, 0, 0];
+        rodStatF[o + 0] = rA[0];
+        rodStatF[o + 1] = rA[1];
+        rodStatF[o + 2] = rA[2];
+        rodStatF[o + 3] = cl.compliance ?? 1e-6;
+        rodStatF[o + 4] = rq[0];
+        rodStatF[o + 5] = rq[1];
+        rodStatF[o + 6] = rq[2];
+        rodStatF[o + 7] = rq[3];
+        rodStatF[o + 8] = rB[0];
+        rodStatF[o + 9] = rB[1];
+        rodStatF[o + 10] = rB[2];
+        rodStatF[o + 11] = 0;
+      }
+    }
+  }
 
   // Layout of rodStatU (u32 array):
   //   Header (8 u32): [articulationCount, jointCount, bodyCount, dofCount, coordCount, closureCount, 0, 0]
-  //   RU_ART   (4 u32 per art): [jointStart, jointEnd, dofStart, flags]
-  //   RU_JOINT (8 u32 per joint): [type, parentJoint+1, parentBody+1, childBody, dofStart, dofCount, coordStart, subtreeEnd]
-  //   RU_BJ    (bodyCount u32): bodyJoint[b] + 1
-  //   RU_SB    (bodyCount u32): global sceneBody index for each rod body b
+  //   RU_ART    (4 u32 per art): [jointStart, jointEnd, dofStart, flags]
+  //   RU_JOINT  (8 u32 per joint): [type, parentJoint+1, parentBody+1, childBody, dofStart, dofCount, coordStart, subtreeEnd]
+  //   RU_BJ     (bodyCount u32): bodyJoint[b] + 1
+  //   RU_SB     (bodyCount u32): global sceneBody index for each rod body b
+  //   RU_ANCHOR (max(articulationCount, 1) * 2 u32): [anchorSceneBody + 1, flags]
+  //   RU_CLOS   (max(closures.length, 1) * 4 u32): [artIdx, bodyB, kind, flags]
   const RU_ART = 8;
   const RU_JOINT = RU_ART + articulationCount * 4;
   const RU_BJ = RU_JOINT + jointCount * 8;
   const RU_SB = RU_BJ + bodyCount;
-  const rodStatU = new Uint32Array(Math.max(RU_SB + bodyCount, 8));
+  const RU_ANCHOR = RU_SB + bodyCount;
+  const RU_CLOS = RU_ANCHOR + anchorCount * 2;
+  const rodStatU = new Uint32Array(Math.max(RU_CLOS + closSlots * 4, 8));
   const sceneBody = new Int32Array(bodyCount);
   for (let b = 0; b < bodyCount; b++) {
     sceneBody[b] = rawBodies[b].sceneBody ?? b;
@@ -1418,6 +1638,21 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
     rodStatU[RU_BJ + b] = bodyJoint[b] + 1;
     rodStatU[RU_SB + b] = sceneBody[b];
   }
+  for (let a = 0; a < articulationCount; a++) {
+    const rj0 = orderedJoints[artJointStart[a]];
+    const ra = rj0?.rootAnchor;
+    const anchorSb = ra && typeof ra.anchorSceneBody === 'number' && ra.anchorSceneBody >= 0 ? ra.anchorSceneBody : -1;
+    rodStatU[RU_ANCHOR + a * 2 + 0] = (anchorSb + 1) >>> 0;
+    rodStatU[RU_ANCHOR + a * 2 + 1] = (ra?.flags ?? 0) >>> 0;
+  }
+  for (let c = 0; c < closures.length; c++) {
+    const cl = closures[c];
+    const o = RU_CLOS + c * 4;
+    rodStatU[o + 0] = (cl.artIdx ?? 0) >>> 0;
+    rodStatU[o + 1] = (cl.bodyB ?? 0) >>> 0;
+    rodStatU[o + 2] = (cl.type === 'world_clamp' ? 0 : 1) >>> 0;
+    rodStatU[o + 3] = (cl.flags ?? 0) >>> 0;
+  }
 
   return {
     articulationCount,
@@ -1426,6 +1661,7 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
     dofCount,
     coordCount,
     sceneBody,
+    bodyArt,
     artJointStart: Int32Array.from(artJointStart),
     artJointEnd: Int32Array.from(artJointEnd),
     artDofStart,
@@ -1464,7 +1700,7 @@ export function compileRodTree(cables = [], bodies = [], joints = []) {
     closures,
     rodStatF,
     rodStatU,
-    layout: { RF_BODY, RF_JOINT, RF_ARM, RU_ART, RU_JOINT, RU_BJ, RU_SB },
+    layout: { RF_BODY, RF_JOINT, RF_ARM, RF_ANCHOR, RF_CLOS, RU_ART, RU_JOINT, RU_BJ, RU_SB, RU_ANCHOR, RU_CLOS },
   };
 }
 
