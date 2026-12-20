@@ -717,8 +717,8 @@ describe('SceneBuilder cable compilation (world anchors, explicit frames, wake o
     expect(fac).not.toContain('A_ROD_RESP + child * 36u');
   });
 
-  test('chunk scan planner builds 2-level 5x5 groups for long chains and 1-level chunks for cable piles', () => {
-    // 1. Single 80-segment extensible chain (plectoneme topology): 5x5 = 25 chunks, chunk2Lvl = 1.
+  test('chunk scan planner builds 1-thread-per-chunk partitions for long chains and cable piles', () => {
+    // 1. Single 80-segment extensible chain (plectoneme topology): optM = round(sqrt(160)) = 13 chunks, chunk2Lvl = 0.
     const single = compileRodTree([
       {
         name: 'long_chain',
@@ -729,10 +729,10 @@ describe('SceneBuilder cable compilation (world anchors, explicit frames, wake o
         twistStiffness: 1.5,
       },
     ]);
-    expect(single.chunk2Lvl).toBe(1);
-    expect(single.chunkCount).toBe(25);
+    expect(single.chunk2Lvl).toBe(0);
+    expect(single.chunkCount).toBe(13);
     expect(single.rodStatU[single.layout.RU_CHUNK_ART + 0]).toBe(0);
-    expect(single.rodStatU[single.layout.RU_CHUNK_ART + 1]).toBe(25);
+    expect(single.rodStatU[single.layout.RU_CHUNK_ART + 1]).toBe(13);
     let expectedLo = 0;
     for (let c = 0; c < single.chunkCount; c++) {
       const o = single.layout.RU_CHUNK + c * 4;
@@ -741,12 +741,12 @@ describe('SceneBuilder cable compilation (world anchors, explicit frames, wake o
       const hi = single.rodStatU[o + 2];
       expect(hi).toBeGreaterThanOrEqual(expectedLo);
       expect(single.rodStatU[o + 3] & 0xffff).toBe(c);
-      expect(single.rodStatU[o + 3] >>> 16).toBe(25);
+      expect(single.rodStatU[o + 3] >>> 16).toBe(13);
       expectedLo = hi + 1;
     }
     expect(expectedLo).toBe(80);
 
-    // 2. Nine 40-segment cables (pile topology): 9 x 4 = 36 chunks <= 40, chunk2Lvl = 0.
+    // 2. Nine 40-segment cables (pile topology): 9 x optM(round(sqrt(80))=9) = 81 chunks <= 128, chunk2Lvl = 0.
     const pileDescs = Array.from({ length: 9 }, (_, i) => ({
       name: `pile_${i}`,
       points: makeStraightPoints(40, 0.05, [1, 0, 0]).map(([x, y, z]) => [x, y + i * 0.1, z + 0.3] as [number, number, number]),
@@ -758,11 +758,11 @@ describe('SceneBuilder cable compilation (world anchors, explicit frames, wake o
     const pile = compileRodTree(pileDescs);
     expect(pile.articulationCount).toBe(9);
     expect(pile.chunk2Lvl).toBe(0);
-    expect(pile.chunkCount).toBe(36);
+    expect(pile.chunkCount).toBe(81);
     for (let a = 0; a < 9; a++) {
       const c0 = pile.rodStatU[pile.layout.RU_CHUNK_ART + a * 2];
       const cm = pile.rodStatU[pile.layout.RU_CHUNK_ART + a * 2 + 1];
-      expect(cm).toBe(4);
+      expect(cm).toBe(9);
       let lo = pile.artJointStart[a];
       for (let k = 0; k < cm; k++) {
         const o = pile.layout.RU_CHUNK + (c0 + k) * 4;
@@ -1008,9 +1008,11 @@ describe('SceneBuilder cable compilation (world anchors, explicit frames, wake o
     expect(fwd).toContain('P.pick_target.w > 0.5');
     expect(fac).toContain('main_chunks');
     expect(fac).toContain('main_fwd_chunks');
-    expect(fac).toContain('subgroupShuffle');
+    expect(fac).toContain('rm6_mul');
+    expect(fac).not.toContain('subgroupShuffle');
     expect(hooks).toContain('solve_cables_chunks');
     expect(hooks).toContain('wCabClampL');
+    expect(hooks).not.toContain('subgroupShuffle');
     expect(integ).toContain('ROD_ALL_SPATIAL == 1u');
     expect(prep).toContain('let NN = NB + NA + ROD_NA;');
     expect(prep).toContain('A_ROD_SLP + a * 2u + 1u');

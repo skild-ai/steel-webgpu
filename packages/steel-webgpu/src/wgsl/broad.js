@@ -1,4 +1,4 @@
-import { HEADER, MATH, BODY } from './common.js';
+import { HEADER, BODY } from './common.js';
 
 export function shapesWGSL(C) {
   const uses = C.SWEEP_VEL ? ['statF', 'statU', 'poses', 'vel'] : ['statF', 'statU', 'poses'];

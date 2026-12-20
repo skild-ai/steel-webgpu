@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vite-plus/test';
-import { ART } from '../src/artwgsl.js';
-import { prepareWGSL } from '../src/wgsl/prepare.js';
-import { solveWGSL } from '../src/wgsl/solve.js';
+import { ART, ART_ACCESS, ART_PREPARE_DENSE, ART_PREPARE_PRE, ART_PREPARE_RESP, ART_SOLVE } from '../src/artwgsl.js';
+import { prepareSplitStages, prepareWGSL } from '../src/wgsl/prepare.js';
+import { solveSplitStages, solveWGSL } from '../src/wgsl/solve.js';
 
 /** Minimal legacy `C` dictionary matching existing `sim.js` callers (no new feature flags). */
 function legacyC(overrides: Record<string, number> = {}): Record<string, number> {
@@ -412,5 +412,36 @@ describe('prepareWGSL & solveWGSL generation', () => {
     expect(prepCablesAndCrank).toContain('fn rod_build_split_response(');
     expect(prepCablesAndCrank).toContain('wgt = max(art[A_ROD_ACC + child * 48u + 1u], 1.0);');
     expect(prepCablesAndCrank).toContain('CTRL_KIND == 2u');
+  });
+
+  it('emits clean parallel-compiled split stages for prepareSplitStages and solveSplitStages', () => {
+    const C = legacyC({ S_LINKHIT: 27000, HAS_FREE_BODIES: 1 });
+    const pStages = prepareSplitStages(C);
+    expect(pStages.map((s) => s.name)).toEqual(['preparePre', 'prepareSched', 'prepareResp', 'prepareRows', 'preparePatch']);
+    for (const st of pStages) {
+      assertCleanWGSL(st.code);
+      expect(st.code).toContain('@compute @workgroup_size(');
+    }
+    expect(pStages[0].code).toContain('fn art_factor(');
+    expect(pStages[1].code).not.toContain('fn art_fk(');
+    expect(pStages[1].code).not.toContain('var<storage, read_write> art:');
+
+    const sStages = solveSplitStages(C);
+    expect(sStages.map((s) => s.name)).toEqual(['solveMain', 'solvePost']);
+    for (const st of sStages) {
+      assertCleanWGSL(st.code);
+      expect(st.code).toContain('@compute @workgroup_size(');
+    }
+    expect(sStages[0].code).toContain('var<workgroup> wng_ex: u32;');
+    expect(sStages[0].code).not.toContain('fn art_fk(');
+    expect(sStages[0].code).not.toContain('fn solve_unit_batch(');
+    expect(sStages[1].code).toContain('fn art_fk(');
+
+    // Split ART slices keep prepare/solve modules minimal.
+    expect(ART_ACCESS).not.toContain('fn art_fk(');
+    expect(ART_PREPARE_PRE).toContain('fn art_factor(');
+    expect(ART_PREPARE_RESP).toContain('fn link_response(');
+    expect(ART_PREPARE_DENSE).toContain('fn art_solve_gen(');
+    expect(ART_SOLVE).toContain('fn art_fk(');
   });
 });

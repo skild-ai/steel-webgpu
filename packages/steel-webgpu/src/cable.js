@@ -1603,7 +1603,7 @@ export function compileRodTree(cables = [], bodies = [], joints = [], extra = {}
     }
   }
 
-  // Build parallel chunk-scan plan for chain cables (fits <= 40 chunks in 1 solve WG wave).
+  // Build parallel chunk-scan plan for chain cables (1 thread/chunk -> fits <= 128 chunks in 1 solve WG, zero subgroups).
   const artChunkStart = new Uint32Array(Math.max(articulationCount, 1));
   const artChunkCount = new Uint32Array(Math.max(articulationCount, 1));
   const chunks = [];
@@ -1617,43 +1617,16 @@ export function compileRodTree(cables = [], bodies = [], joints = [], extra = {}
       chunkable.push(a);
     }
   }
-  let chunk2Lvl = 0;
-  if (chunkable.length > 0 && chunkable.length <= 2) {
-    // Align each long cable to 5*g chunks (g in 2..5) on subgroup boundaries for 2-level subgroup-shuffle scans.
-    const maxGroupsPerArt = chunkable.length === 1 ? 5 : 4;
-    let allAligned = true;
-    const cand = [];
+  const chunk2Lvl = 0;
+  if (chunkable.length > 0 && chunkable.length <= 64) {
+    // Optimal 1-thread-per-chunk count m ~ sqrt(2 * len) minimizes 4*(len/m) + 2*(m-1) critical-path matvecs.
+    const maxPerArt = Math.min(20, Math.max(2, Math.floor(128 / chunkable.length)));
     for (const a of chunkable) {
       const j0 = artJointStart[a];
       const j1 = artJointEnd[a];
       const len = j1 - j0;
-      const g = Math.min(maxGroupsPerArt, Math.floor(len / 15));
-      if (g >= 2) {
-        cand.push({ a, j0, len, m: g * 5 });
-      } else {
-        allAligned = false;
-      }
-    }
-    if (allAligned && cand.length > 0) {
-      chunk2Lvl = 1;
-      for (const { a, j0, len, m } of cand) {
-        artChunkStart[a] = chunks.length;
-        artChunkCount[a] = m;
-        for (let k = 0; k < m; k++) {
-          const jLo = j0 + Math.floor((k * len) / m);
-          const jHi = j0 + Math.floor(((k + 1) * len) / m) - 1;
-          chunks.push({ artIdx: a, jLo, jHi, localIdx: k, artChunks: m });
-        }
-      }
-    }
-  }
-  if (chunks.length === 0 && chunkable.length > 0 && chunkable.length <= 20) {
-    const maxPerArt = Math.min(16, Math.max(2, Math.floor(40 / chunkable.length)));
-    for (const a of chunkable) {
-      const j0 = artJointStart[a];
-      const j1 = artJointEnd[a];
-      const len = j1 - j0;
-      const m = Math.min(maxPerArt, Math.floor(len / 4), 40 - chunks.length);
+      const optM = Math.max(2, Math.round(Math.sqrt(2 * len)));
+      const m = Math.min(maxPerArt, optM, Math.floor(len / 3), 128 - chunks.length);
       if (m < 2) continue;
       artChunkStart[a] = chunks.length;
       artChunkCount[a] = m;

@@ -384,8 +384,30 @@ describe('WGSL shader generation', () => {
     const sdfFlushCode = narrowSdfFlushWGSL(sdfCfg);
     checkBalancedWGSL(sdfFlushCode);
     expect(sdfFlushCode).toContain('@compute @workgroup_size(128)');
-    expect(sdfFlushCode).toContain('fn sdf_eval_edge_part_m(');
+    expect(sdfFlushCode).toContain('bitcast<vec4f>(scratch[');
+    expect(sdfFlushCode).not.toContain('fn sdf_eval_edge_part_m(');
     expect(sdfFlushCode).toContain('atomicStore(&counters[2], 0u)');
+
+    // Dead-WGSL feature gating for pure MeshSDF scenes (no hulls, no primitives, no overflow fallback).
+    const sdfOnlyCode = narrowWGSL(
+      baseC({
+        HAS_SDF: 1,
+        HAS_HULLS: 0,
+        HAS_PRIM: 0,
+        SDF_NEED_FALLBACK: 0,
+        SF_SDF_HDR: 200,
+        SF_SDF_DATA: 212,
+        SF_SDF_EDGES: 500,
+        SU_SDF_HDR: 600,
+        SU_SDF_TABLE: 616,
+      }),
+    );
+    checkBalancedWGSL(sdfOnlyCode);
+    expect(sdfOnlyCode).not.toContain('fn sdf_sample_grid_val_m(');
+    expect(sdfOnlyCode).not.toContain('fn sdf_vs_sphere_capsule(');
+    expect(sdfOnlyCode).not.toContain('fn sdf_vs_sdf(');
+    expect(sdfOnlyCode).not.toContain('fn build_manifold(');
+    expect(sdfOnlyCode).toContain('fn sdf_vs_convex(');
   });
 
   test('loadPreCookedMeshSDF unpacks serialized brick-sparse SDF identically to cookBrickSparseMeshSDF', () => {

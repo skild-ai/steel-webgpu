@@ -1,6 +1,6 @@
 // WebGPU port of SolverSteel's colored articulated contact path.
 import {
-  BUFFER_NAMES, shapesWGSL, broadWGSL, argsWGSL, narrowWGSL, narrowSdfWGSL, narrowSdfFlushWGSL, SDF_CHUNKS, csortWGSL, prepareWGSL, solveWGSL,
+  BUFFER_NAMES, shapesWGSL, broadWGSL, argsWGSL, narrowWGSL, narrowSdfWGSL, narrowSdfFlushWGSL, SDF_CHUNKS, SDF_SLOTS, sdfMaxPairs, csortWGSL, prepareWGSL, prepareSplitStages, solveWGSL, solveSplitStages,
   CLOSURE_USES, closureBuildWGSL, closureSolveWGSL,
   pinchDetectWGSL, pinchSolveWGSL,
   rodTreeForwardWGSL, rodTreeFactorWGSL, rodTreeIntegrateWGSL, rodTreeSolveHooksWGSL, rodTreeBackwardABAWGSL,
@@ -710,6 +710,7 @@ export class Sim {
       ['S_USIZE_TMP', MAXU], ['S_UKEY', MAXU], ['S_USIZE', MAXU], ['S_USTART', MAXU + 1], ['S_CSTART', ncolw * 32 + 2], ['S_META', 8], ['S_CORDER', MAXC], ['S_RK0', MAXC], ['S_RK1', MAXC], ['S_RK2', MAXC], ['S_KEPT', MAXC], ['S_OSTART', MAXU], ['S_LEAD', MAXC], ['S_SLOT', MAXC * 26], ['S_ROWOF', MAXC], ['S_RUNIT', MAXC], ['S_PCOL', MAXC], ['S_PORD', MAXC], ['S_UTC', MAXU], ['S_UTP', MAXU], ['S_UF', NB + NA + rodNa], ['S_UFF', NB + NA + rodNa],
       ['S_RCON', MAXC], ['S_WWIN', WH], ['S_UWOFF', UH], ['S_WALK', MAXC], ['S_WSLOT', MAXC + MAXDENSE],
       ['S_RHT', RH], ['S_SHCNT', NBP * NBATCH], ['S_SHLIST', NBP], ['S_SHACC', NBP * 12],
+      ['S_LINKHIT', NBP],
       ['S_UTORS', sparseTors ? MAXU : 1], ['S_TMEM', sparseTors ? MAXC : 1],
       ['S_PINCH_OWNED', pinchActive ? MAXC : 1]]) {
       Sd[k] = so; so += n;
@@ -743,31 +744,29 @@ export class Sim {
         ['A_ROD_TOUCH', rodTree.articulationCount], ['A_ROD_CLOS', Math.max(rodTree.closures.length, 1) * 16],
         ['A_ROD_RESP', rodTree.bodyCount * 36], ['A_ROD_RESP_EXACT', rodTree.bodyCount * 36],
         ['A_ROD_ACT', rodTree.bodyCount], ['A_ROD_WGT', rodTree.bodyCount],
-        ['A_ROD_CHUNK', Math.max(rodTree.chunkCount ?? 0, 1) * 180],
+        ['A_ROD_CHUNK', Math.max(rodTree.chunkCount ?? 0, 1) * 36],
       );
     }
     for (const [k, n] of aEntries) {
       A[k] = ao; ao += Math.max(n, 1);
     }
     const sgOn = this.device.features.has('subgroups') ? 1 : 0;
-    const sg32On = sgOn && this.device.adapterInfo?.subgroupMinSize === 32 && this.device.adapterInfo?.subgroupMaxSize === 32 && this.device.limits.maxComputeInvocationsPerWorkgroup >= 32 ? 1 : 0;
+    const adapterInfo = this.device.adapterInfo ?? this.device._steelAdapterInfo;
+    const sg32On = sgOn && adapterInfo?.subgroupMinSize === 32 && adapterInfo?.subgroupMaxSize === 32 && this.device.limits.maxComputeInvocationsPerWorkgroup >= 32 ? 1 : 0;
     const solveDirSram = (closPlan?.constants?.NCLOS_BLOCKS ?? 0) > 0 ? 13800 : 0;
-    const solveBaseSram = NBP * 2 * 32 + Math.max(ND, 1) * 4 + (ncolw * 32 + 2) * 4 + 1024 + (closPlan?.constants?.MAX_BLOCK_ROWS ?? 1) * 8 + 384 + solveDirSram;
+    const solveBaseSram = NBP * 2 * 32 + Math.max(ND, 1) * 4 + (ncolw * 32 + 2) * 12 + 1024 + (closPlan?.constants?.MAX_BLOCK_ROWS ?? 1) * 8 + 384 + solveDirSram;
     const rodChunkCount = rodTree?.chunkCount ?? 0;
     let rodMaxArtChunks = 0;
+    let rodAllChunked = rodTree && rodChunkCount > 0 ? 1 : 0;
     if (rodTree && rodChunkCount > 0) {
       for (let a = 0; a < rodTree.articulationCount; a++) {
-        rodMaxArtChunks = Math.max(rodMaxArtChunks, rodTree.rodStatU[rodTree.layout.RU_CHUNK_ART + a * 2 + 1]);
+        const cm = rodTree.rodStatU[rodTree.layout.RU_CHUNK_ART + a * 2 + 1];
+        rodMaxArtChunks = Math.max(rodMaxArtChunks, cm);
+        if (cm < 2) rodAllChunked = 0;
       }
     }
-    const rodChunkLevels = rodMaxArtChunks > 2 ? Math.min(4, Math.ceil(Math.log2(rodMaxArtChunks - 1))) : 0;
-    const rodClampSram = (rodTree?.closures?.length ?? 0) > 0 ? Math.max(rodTree.closures.length, 1) * 84 : 0;
-    const rodChunkSram = rodChunkCount * 48 + Math.max(rodTree?.articulationCount ?? 1, 1) * 28 + rodClampSram + 192;
-    const rodChunkOn = SV.rod_chunk_scan !== false && sgOn && sg32On && rodChunkCount > 0 && rodChunkCount <= 40 && solveBaseSram + rodChunkSram <= 31500 ? 1 : 0;
-    const rodChunk2Lvl = rodChunkOn && (rodTree?.chunk2Lvl ?? 0) === 1 ? 1 : 0;
     const rodAllSpatial =
       SV.rod_all_spatial !== false &&
-      sg32On &&
       rodTree &&
       rodTree.artFlags.every((f) => (f & 32) !== 0) &&
       rodTree.jointDofCount.every((d) => d === 0 || d === 6) &&
@@ -776,6 +775,11 @@ export class Sim {
       )
         ? 1
         : 0;
+    const rodChunkLevels = 0;
+    const rodClampSram = (rodTree?.closures?.length ?? 0) > 0 ? Math.max(rodTree.closures.length, 1) * 84 : 0;
+    const rodChunkSram = rodChunkCount * 48 + Math.max(rodTree?.articulationCount ?? 1, 1) * 28 + rodClampSram + 192;
+    const rodChunkOn = SV.rod_chunk_scan !== false && rodAllSpatial === 1 && rodChunkCount > 0 && rodChunkCount <= 128 && solveBaseSram + rodChunkSram <= 31500 ? 1 : 0;
+    const rodChunk2Lvl = 0;
     const rodPropInt = Math.max(1, Math.floor(SV.propagation_interval ?? 1));
     const rodSplitSame = SV.propagation_split_same_articulation_rows !== false ? 1 : 0;
     this.C = {
@@ -795,9 +799,18 @@ export class Sim {
       SLEEP_MOTION: sleepMotion > 0 ? 1 : 0, F_SLEEP_MOTION: sleepMotion > 0 ? sleepMotion : 0.005,
       CONV_EPS_ON: convEps > 0 ? 1 : 0, F_CONV_EPS: convEps,
       HERTZ: contactHertz > 0 ? 1 : 0, F_CONTACT_HERTZ: contactHertz, F_CONTACT_DAMPING: SV.contact_damping_ratio ?? 1.0,
-      SAMPLE_SUBSTEPS: this.opts.substeps,
+      SAMPLE_SUBSTEPS: contactHertz > 0 ? this.opts.substeps : 1,
       SPARSE_TORS: sparseTors ? 1 : 0, MAXTORS,
-      HAS_HULL_ADJ: NH > 0 ? 1 : 0, HAS_SDF: NSDF > 0 ? 1 : 0, SWEEP_VEL: sweepVel ? 1 : 0, DETECT_EVERY_SUBSTEP: 1,
+      HAS_HULL_ADJ: shapes.some((s) => s.hull && !s.plane && !(s.mesh && s.sdf) && !(s.prim?.kind > 0) && s.hull.nv > 32) ? 1 : 0,
+      HAS_LARGE_HULL: shapes.some((s) => s.hull && !s.plane && !(s.mesh && s.sdf) && !(s.prim?.kind > 0) && s.hull.nv > 16) ? 1 : 0,
+      HAS_SDF: NSDF > 0 ? 1 : 0, SWEEP_VEL: sweepVel ? 1 : 0, DETECT_EVERY_SUBSTEP: 1,
+      HAS_HULLS: shapes.some((s) => !s.plane && !(s.mesh && s.sdf) && !(s.prim?.kind > 0)) ? 1 : 0,
+      HAS_PRIM: shapes.some((s) => !s.plane && !(s.mesh && s.sdf) && (s.prim?.kind ?? 0) > 0) ? 1 : 0,
+      HAS_FREE_BODIES: bodyKind.some((k) => k === 1) ? 1 : 0,
+      SDF_NEED_FALLBACK: (() => {
+        const sc = shapes.filter((s) => s.mesh && s.sdf).length;
+        return (sc * (sc - 1)) / 2 > sdfMaxPairs({ MAXC }) ? 1 : 0;
+      })(),
       DIRECT_CLOSURE: directClosureOn ? 1 : 0,
       PINCH_BLOCKS: pinchActive ? 1 : 0,
       HAS_CABLES: hasCables ? 1 : 0,
@@ -807,7 +820,7 @@ export class Sim {
       ...(rodTree ? {
         ROD_NA: rodTree.articulationCount, ROD_NJ: rodTree.jointCount, ROD_NB: rodTree.bodyCount,
         ROD_ND: rodTree.dofCount, ROD_NC: rodTree.coordCount, ROD_NCLOS: rodTree.closures.length,
-        ROD_NCHUNK: rodChunkCount, ROD_CHUNK_ON: rodChunkOn, ROD_CHUNK_LEVELS: rodChunkLevels, ROD_CHUNK_2LVL: rodChunk2Lvl, ROD_PROP_INT: rodPropInt, ROD_SPLIT_SAME: rodSplitSame,
+        ROD_NCHUNK: rodChunkCount, ROD_CHUNK_ON: rodChunkOn, ROD_CHUNK_LEVELS: rodChunkLevels, ROD_CHUNK_2LVL: rodChunk2Lvl, ROD_ALL_CHUNKED: rodChunkOn ? rodAllChunked : 0, ROD_PROP_INT: rodPropInt, ROD_SPLIT_SAME: rodSplitSame,
         ROD_ALL_SPATIAL: rodAllSpatial,
         ROD_HAS_DC6: rodTree.jointDofCount.some((d) => d === 6) ? 1 : 0,
         ROD_HAS_DC3: rodTree.jointDofCount.some((d) => d === 3) ? 1 : 0,
@@ -873,7 +886,7 @@ export class Sim {
       art: mk('art', ao * 4),
       stats: mk('stats', 64),
       indirect: dev.createBuffer({ label: 'indirect', size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT }),
-      scratch: mk('scratch', MAXC * 16),  // contact sort keys
+      scratch: mk('scratch', Math.max(MAXC, NSDF > 0 ? sdfMaxPairs({ MAXC }) * SDF_CHUNKS * SDF_SLOTS * 2 : 0) * 16),  // contact sort keys + SDF winner payloads
       craw: mk('craw', MAXC * 6 * 16),  // narrowphase contacts before the sort
       pinchU: mk('pinchU', pinchActive ? pinchLayout.buffers.pinchU.bytes : 16),
       pinchF: mk('pinchF', pinchActive ? pinchLayout.buffers.pinchF.bytes : 16),
@@ -888,12 +901,15 @@ export class Sim {
       args: [argsWGSL, ['counters', 'indirect']],
       narrow: [narrowWGSL, NSDF > 0 ? ['statF', 'statU', 'poses', 'counters', 'pairs', 'contacts', 'sched'] : ['statF', 'statU', 'poses', 'counters', 'pairs', 'contacts']],
       csort: [csortWGSL, ['counters', 'contacts', 'scratch', 'craw']],
-      prepare: [prepareWGSL, ['statF', 'statU', 'poses', 'vel', 'counters', 'contacts', 'sched', 'rows', 'warm', 'art']],
-      solve: [(C) => solveWGSL(C, hasCables ? { cablesWGSL: rodTreeSolveHooksWGSL(C) } : {}), ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'warm', 'art', 'stats']],
+      ...(this.C.LONGEST_FIRST === 1 ? { prepare: [prepareWGSL, ['statF', 'statU', 'poses', 'vel', 'counters', 'contacts', 'sched', 'rows', 'warm', 'art']] } : {}),
+    };
+    const multiStageKernels = {
+      ...(this.C.LONGEST_FIRST === 0 ? { prepare: prepareSplitStages(this.C) } : {}),
+      solve: solveSplitStages(this.C, hasCables ? { cablesWGSL: rodTreeSolveHooksWGSL(this.C) } : {}),
     };
     if (NSDF > 0) {
-      kernels.narrowSdf = [narrowSdfWGSL, ['statF', 'statU', 'poses', 'counters', 'sched']];
-      kernels.narrowSdfFlush = [narrowSdfFlushWGSL, ['statF', 'statU', 'poses', 'counters', 'sched', 'craw']];
+      kernels.narrowSdf = [narrowSdfWGSL, ['statF', 'statU', 'poses', 'counters', 'sched', 'scratch']];
+      kernels.narrowSdfFlush = [narrowSdfFlushWGSL, ['statF', 'statU', 'counters', 'sched', 'scratch', 'craw']];
     }
     if (directClosureOn) {
       kernels.closureBuild = [closureBuildWGSL, CLOSURE_USES];
@@ -950,17 +966,24 @@ export class Sim {
             return { ...st, pipeline: this.opts.asyncCompile ? null : dev.createComputePipeline(sd), desc: sd };
           });
           entry.pipeline = true;
-        } else if (name === 'rodTreeFactor' && this.C.SG32 === 1) {
-          const rodFacStages = [{ entry: 'main_bwd', groups: Math.max(1, Math.ceil(this.C.ROD_NA / 10)) }];
-          if (this.C.ROD_CHUNK_ON === 1 && this.C.ROD_ALL_SPATIAL === 1) {
-            if (this.C.ROD_CHUNK_LEVELS > 0 || this.C.ROD_CHUNK_2LVL === 1) rodFacStages.push({ entry: 'main_chunks', groups: 1 });
+        } else if (name === 'rodTreeFactor' && this.C.ROD_ALL_SPATIAL === 1) {
+          const rodFacStages = [{ entry: 'main_bwd', groups: Math.max(1, Math.ceil(this.C.ROD_NA / 64)) }];
+          if (this.C.ROD_CHUNK_ON === 1) {
+            rodFacStages.push({ entry: 'main_chunks', groups: Math.max(1, Math.ceil(this.C.ROD_NCHUNK / 64)) });
             rodFacStages.push({ entry: 'main_fwd_chunks', groups: 1 });
           } else {
-            rodFacStages.push({ entry: 'main_fwd', groups: Math.max(1, Math.ceil(this.C.ROD_NA / 10)) });
-            if (this.C.ROD_CHUNK_ON === 1 && (this.C.ROD_CHUNK_LEVELS > 0 || this.C.ROD_CHUNK_2LVL === 1)) {
-              rodFacStages.push({ entry: 'main_chunks', groups: 1 });
-            }
+            rodFacStages.push({ entry: 'main_fwd', groups: Math.max(1, Math.ceil(this.C.ROD_NA / 64)) });
           }
+          entry.stages = rodFacStages.map((st) => {
+            const sd = { ...desc, compute: { module: shaderModule, entryPoint: st.entry } };
+            return { ...st, pipeline: this.opts.asyncCompile ? null : dev.createComputePipeline(sd), desc: sd };
+          });
+          entry.pipeline = true;
+        } else if (name === 'rodTreeFactor' && this.C.SG32 === 1) {
+          const rodFacStages = [
+            { entry: 'main_bwd', groups: Math.max(1, Math.ceil(this.C.ROD_NA / 10)) },
+            { entry: 'main_fwd', groups: Math.max(1, Math.ceil(this.C.ROD_NA / 10)) },
+          ];
           entry.stages = rodFacStages.map((st) => {
             const sd = { ...desc, compute: { module: shaderModule, entryPoint: st.entry } };
             return { ...st, pipeline: this.opts.asyncCompile ? null : dev.createComputePipeline(sd), desc: sd };
@@ -1004,6 +1027,48 @@ export class Sim {
         entry.pipeline = dev.createComputePipeline(entry.desc);
         this.pipes[name].pipeline = entry.pipeline;
       }
+    }
+    // Parallel-compiled multi-module compute stages (prepare split + solve split).
+    for (const [name, stageSpecs] of Object.entries(multiStageKernels)) {
+      const stages = stageSpecs.map((spec) => {
+        const ep = spec.entryPoint ?? 'main';
+        const key = `${spec.name}:${ep}\n${spec.code}`;
+        let entry = cache.get(key);
+        if (!entry) {
+          const shaderModule = dev.createShaderModule({ label: spec.name, code: spec.code });
+          const layout = dev.createBindGroupLayout({
+            entries: spec.uses.map((u) => ({
+              binding: BUFFER_NAMES.indexOf(u),
+              visibility: GPUShaderStage.COMPUTE,
+              buffer: { type: u === 'statF' || u === 'statU' ? 'read-only-storage' : 'storage' },
+            })),
+          });
+          const desc = {
+            label: spec.name,
+            layout: dev.createPipelineLayout({ bindGroupLayouts: [layout, this.paramLayout] }),
+            compute: { module: shaderModule, entryPoint: ep },
+          };
+          entry = { module: shaderModule, layout, desc, pipeline: null, compiling: null };
+          cache.set(key, entry);
+        }
+        const group = dev.createBindGroup({
+          layout: entry.layout,
+          entries: spec.uses.map((u) => ({ binding: BUFFER_NAMES.indexOf(u), resource: { buffer: this.buffers[u] } })),
+        });
+        const st = { entry: ep, groups: spec.groups ?? 1, pipeline: entry.pipeline, group };
+        if (!entry.pipeline) {
+          if (this.opts.asyncCompile) {
+            const e = entry;
+            e.compiling ??= dev.createComputePipelineAsync(e.desc).then((p) => { e.pipeline = p; return p; });
+            pending.push(e.compiling.then((p) => { st.pipeline = p; }));
+          } else {
+            entry.pipeline = dev.createComputePipeline(entry.desc);
+            st.pipeline = entry.pipeline;
+          }
+        }
+        return st;
+      });
+      this.pipes[name] = { pipeline: true, stages };
     }
     // Differentiable GPU tape & adjoint buffers + pipelines (@group(2)).
     if (diffOn && tapeLayout) {
@@ -1154,9 +1219,13 @@ export class Sim {
   dispatch(pass, name, paramGroup) {
     const p = this.pipes[name];
     if (p.stages) {
-      pass.setBindGroup(0, p.group);
+      if (p.group) pass.setBindGroup(0, p.group);
       pass.setBindGroup(1, paramGroup);
-      for (const st of p.stages) { pass.setPipeline(st.pipeline); pass.dispatchWorkgroups(st.groups); }
+      for (const st of p.stages) {
+        if (st.group) pass.setBindGroup(0, st.group);
+        pass.setPipeline(st.pipeline);
+        pass.dispatchWorkgroups(st.groups);
+      }
       return;
     }
     pass.setPipeline(p.pipeline);

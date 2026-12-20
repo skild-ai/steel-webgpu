@@ -45,6 +45,7 @@ const DEFAULT_ROD_CONSTS = {
   ROD_CHUNK_ON: 0,
   ROD_CHUNK_LEVELS: 0,
   ROD_CHUNK_2LVL: 0,
+  ROD_ALL_CHUNKED: 0,
   ROD_ALL_SPATIAL: 0,
   // Dynamic art[] float offsets for RodTree state & scratch
   A_ROD_Q: 0,
@@ -1713,8 +1714,447 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
  *   `R_child = 0.5 * (M + M^T)` where `M = B^T * R_parent * B + S * D^-1 * S^T`
  *   in `A_ROD_RESP` for coupled contact Delassus assembly in `prepare.js`.
  */
+// Zero-subgroup, zero-array-spill 6x6 block-3x3 algebra (works identically on Chrome, Safari, Firefox).
+// Compact subset used by prepareResp (omits 6x6 Schur inverse and V6 matvecs).
+export const ROD_M6_PREP_WGSL = /* wgsl */ `
+struct RodM6 { a: mat3x3f, b: mat3x3f, c: mat3x3f, d: mat3x3f };
+
+fn rm6_zero() -> RodM6 {
+  let z = mat3x3f(vec3f(0.0), vec3f(0.0), vec3f(0.0));
+  return RodM6(z, z, z, z);
+}
+fn rm6_load(off: u32) -> RodM6 {
+  let a0 = vec3f(art[off], art[off + 1u], art[off + 2u]);
+  let b0 = vec3f(art[off + 3u], art[off + 4u], art[off + 5u]);
+  let a1 = vec3f(art[off + 6u], art[off + 7u], art[off + 8u]);
+  let b1 = vec3f(art[off + 9u], art[off + 10u], art[off + 11u]);
+  let a2 = vec3f(art[off + 12u], art[off + 13u], art[off + 14u]);
+  let b2 = vec3f(art[off + 15u], art[off + 16u], art[off + 17u]);
+  let c0 = vec3f(art[off + 18u], art[off + 19u], art[off + 20u]);
+  let d0 = vec3f(art[off + 21u], art[off + 22u], art[off + 23u]);
+  let c1 = vec3f(art[off + 24u], art[off + 25u], art[off + 26u]);
+  let d1 = vec3f(art[off + 27u], art[off + 28u], art[off + 29u]);
+  let c2 = vec3f(art[off + 30u], art[off + 31u], art[off + 32u]);
+  let d2 = vec3f(art[off + 33u], art[off + 34u], art[off + 35u]);
+  return RodM6(transpose(mat3x3f(a0, a1, a2)), transpose(mat3x3f(b0, b1, b2)),
+               transpose(mat3x3f(c0, c1, c2)), transpose(mat3x3f(d0, d1, d2)));
+}
+fn rm6_store(off: u32, m: RodM6) {
+  let at = transpose(m.a); let bt = transpose(m.b);
+  let ct = transpose(m.c); let dt = transpose(m.d);
+  art[off] = at[0].x; art[off + 1u] = at[0].y; art[off + 2u] = at[0].z;
+  art[off + 3u] = bt[0].x; art[off + 4u] = bt[0].y; art[off + 5u] = bt[0].z;
+  art[off + 6u] = at[1].x; art[off + 7u] = at[1].y; art[off + 8u] = at[1].z;
+  art[off + 9u] = bt[1].x; art[off + 10u] = bt[1].y; art[off + 11u] = bt[1].z;
+  art[off + 12u] = at[2].x; art[off + 13u] = at[2].y; art[off + 14u] = at[2].z;
+  art[off + 15u] = bt[2].x; art[off + 16u] = bt[2].y; art[off + 17u] = bt[2].z;
+  art[off + 18u] = ct[0].x; art[off + 19u] = ct[0].y; art[off + 20u] = ct[0].z;
+  art[off + 21u] = dt[0].x; art[off + 22u] = dt[0].y; art[off + 23u] = dt[0].z;
+  art[off + 24u] = ct[1].x; art[off + 25u] = ct[1].y; art[off + 26u] = ct[1].z;
+  art[off + 27u] = dt[1].x; art[off + 28u] = dt[1].y; art[off + 29u] = dt[1].z;
+  art[off + 30u] = ct[2].x; art[off + 31u] = ct[2].y; art[off + 32u] = ct[2].z;
+  art[off + 33u] = dt[2].x; art[off + 34u] = dt[2].y; art[off + 35u] = dt[2].z;
+}
+fn rm6_add(x: RodM6, y: RodM6) -> RodM6 { return RodM6(x.a + y.a, x.b + y.b, x.c + y.c, x.d + y.d); }
+fn rm6_neg(x: RodM6) -> RodM6 { return RodM6(x.a * -1.0, x.b * -1.0, x.c * -1.0, x.d * -1.0); }
+fn rm6_scale(x: RodM6, s: f32) -> RodM6 { return RodM6(x.a * s, x.b * s, x.c * s, x.d * s); }
+fn rm6_mul(x: RodM6, y: RodM6) -> RodM6 {
+  return RodM6(
+    x.a * y.a + x.b * y.c, x.a * y.b + x.b * y.d,
+    x.c * y.a + x.d * y.c, x.c * y.b + x.d * y.d,
+  );
+}
+fn rm6_transpose(m: RodM6) -> RodM6 { return RodM6(transpose(m.a), transpose(m.c), transpose(m.b), transpose(m.d)); }
+fn rm6_sym(m: RodM6) -> RodM6 {
+  return RodM6(
+    0.5 * (m.a + transpose(m.a)), 0.5 * (m.b + transpose(m.c)),
+    0.5 * (m.c + transpose(m.b)), 0.5 * (m.d + transpose(m.d)),
+  );
+}
+fn rm6_conj_add(B: RodM6, R: RodM6, add: RodM6) -> RodM6 {
+  return rm6_sym(rm6_add(rm6_mul(rm6_mul(rm6_transpose(B), R), B), add));
+}
+`;
+
+export const ROD_M6_WGSL =
+  ROD_M6_PREP_WGSL +
+  /* wgsl */ `
+struct RodV6 { l: vec3f, a: vec3f };
+
+fn rv6_zero() -> RodV6 { return RodV6(vec3f(0.0), vec3f(0.0)); }
+fn rv6_add(x: RodV6, y: RodV6) -> RodV6 { return RodV6(x.l + y.l, x.a + y.a); }
+fn rv6_sub(x: RodV6, y: RodV6) -> RodV6 { return RodV6(x.l - y.l, x.a - y.a); }
+fn rv6_shift_wrench(v: RodV6, e: vec3f) -> RodV6 { return RodV6(v.l, v.a + cross(e, v.l)); }
+fn rv6_load(off: u32) -> RodV6 {
+  return RodV6(vec3f(art[off], art[off + 1u], art[off + 2u]), vec3f(art[off + 3u], art[off + 4u], art[off + 5u]));
+}
+fn rv6_store(off: u32, v: RodV6) {
+  art[off] = v.l.x; art[off + 1u] = v.l.y; art[off + 2u] = v.l.z;
+  art[off + 3u] = v.a.x; art[off + 4u] = v.a.y; art[off + 5u] = v.a.z;
+}
+
+fn rm6_id() -> RodM6 {
+  let I = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
+  let z = mat3x3f(vec3f(0.0), vec3f(0.0), vec3f(0.0));
+  return RodM6(I, z, z, I);
+}
+fn rm6_skew(e: vec3f) -> mat3x3f {
+  return mat3x3f(vec3f(0.0, e.z, -e.y), vec3f(-e.z, 0.0, e.x), vec3f(e.y, -e.x, 0.0));
+}
+fn rm6_shift_left(m: RodM6, e: vec3f) -> RodM6 {
+  let E = rm6_skew(e);
+  return RodM6(m.a, m.b, m.c + E * m.a, m.d + E * m.b);
+}
+fn rm6_shift_right(m: RodM6, e: vec3f) -> RodM6 {
+  let E = rm6_skew(e);
+  return RodM6(m.a, m.b - m.a * E, m.c, m.d - m.c * E);
+}
+fn rm6_inv3(m: mat3x3f) -> mat3x3f {
+  let s = max(max(abs(m[0][0]), abs(m[1][1])), max(abs(m[2][2]), 1e-30));
+  let inv_s = 1.0 / s;
+  let ms = m * inv_s;
+  let c0 = ms[0]; let c1 = ms[1]; let c2 = ms[2];
+  let r0 = cross(c1, c2); let r1 = cross(c2, c0); let r2 = cross(c0, c1);
+  let det = dot(c0, r0);
+  let inv_d = select(0.0, inv_s / det, abs(det) > 1e-30);
+  return transpose(mat3x3f(r0, r1, r2)) * inv_d;
+}
+fn rm6_inv_sym(m: RodM6) -> RodM6 {
+  let ai = rm6_inv3(m.a);
+  let t = ai * m.b;
+  let s = m.d - transpose(m.b) * t;
+  let si = rm6_inv3(s);
+  let bd = (t * si) * -1.0;
+  let aa = ai - bd * transpose(t);
+  return RodM6(aa, bd, transpose(bd), si);
+}
+fn rm6_mul_v6(m: RodM6, v: RodV6) -> RodV6 {
+  return RodV6(m.a * v.l + m.b * v.a, m.c * v.l + m.d * v.a);
+}
+fn rm6_load_mul_v6(off: u32, v: RodV6) -> RodV6 {
+  let lx = v.l.x; let ly = v.l.y; let lz = v.l.z;
+  let ax = v.a.x; let ay = v.a.y; let az = v.a.z;
+  var o = off;
+  let r0 = fma(art[o], lx, fma(art[o + 1u], ly, fma(art[o + 2u], lz, fma(art[o + 3u], ax, fma(art[o + 4u], ay, art[o + 5u] * az))))); o += 6u;
+  let r1 = fma(art[o], lx, fma(art[o + 1u], ly, fma(art[o + 2u], lz, fma(art[o + 3u], ax, fma(art[o + 4u], ay, art[o + 5u] * az))))); o += 6u;
+  let r2 = fma(art[o], lx, fma(art[o + 1u], ly, fma(art[o + 2u], lz, fma(art[o + 3u], ax, fma(art[o + 4u], ay, art[o + 5u] * az))))); o += 6u;
+  let r3 = fma(art[o], lx, fma(art[o + 1u], ly, fma(art[o + 2u], lz, fma(art[o + 3u], ax, fma(art[o + 4u], ay, art[o + 5u] * az))))); o += 6u;
+  let r4 = fma(art[o], lx, fma(art[o + 1u], ly, fma(art[o + 2u], lz, fma(art[o + 3u], ax, fma(art[o + 4u], ay, art[o + 5u] * az))))); o += 6u;
+  let r5 = fma(art[o], lx, fma(art[o + 1u], ly, fma(art[o + 2u], lz, fma(art[o + 3u], ax, fma(art[o + 4u], ay, art[o + 5u] * az)))));
+  return RodV6(vec3f(r0, r1, r2), vec3f(r3, r4, r5));
+}
+fn rm6_load_mulT_v6(off: u32, v: RodV6) -> RodV6 {
+  var l = vec3f(0.0); var a = vec3f(0.0);
+  var o = off;
+  var s = v.l.x; l = fma(vec3f(art[o], art[o + 1u], art[o + 2u]), vec3f(s), l); a = fma(vec3f(art[o + 3u], art[o + 4u], art[o + 5u]), vec3f(s), a); o += 6u;
+  s = v.l.y; l = fma(vec3f(art[o], art[o + 1u], art[o + 2u]), vec3f(s), l); a = fma(vec3f(art[o + 3u], art[o + 4u], art[o + 5u]), vec3f(s), a); o += 6u;
+  s = v.l.z; l = fma(vec3f(art[o], art[o + 1u], art[o + 2u]), vec3f(s), l); a = fma(vec3f(art[o + 3u], art[o + 4u], art[o + 5u]), vec3f(s), a); o += 6u;
+  s = v.a.x; l = fma(vec3f(art[o], art[o + 1u], art[o + 2u]), vec3f(s), l); a = fma(vec3f(art[o + 3u], art[o + 4u], art[o + 5u]), vec3f(s), a); o += 6u;
+  s = v.a.y; l = fma(vec3f(art[o], art[o + 1u], art[o + 2u]), vec3f(s), l); a = fma(vec3f(art[o + 3u], art[o + 4u], art[o + 5u]), vec3f(s), a); o += 6u;
+  s = v.a.z; l = fma(vec3f(art[o], art[o + 1u], art[o + 2u]), vec3f(s), l); a = fma(vec3f(art[o + 3u], art[o + 4u], art[o + 5u]), vec3f(s), a);
+  return RodV6(l, a);
+}
+`;
+
 export function rodTreeFactorWGSL(C) {
   const MC = mergeConsts(C);
+  const allSpatial = (C?.ROD_ALL_SPATIAL ?? 0) === 1;
+  if (allSpatial) {
+    const chunkOn = (C?.ROD_CHUNK_ON ?? 0) === 1 && (C?.ROD_NCHUNK ?? 0) > 0;
+    const allChunked = chunkOn && (C?.ROD_ALL_CHUNKED ?? 0) === 1;
+    const nChunk = Math.max(C?.ROD_NCHUNK ?? 1, 1);
+    return (
+      HEADER(MC, ['statF', 'statU', 'poses', 'vel', 'art']) +
+      ROD_COMMON_WGSL +
+      ROD_M6_WGSL +
+      /* wgsl */ `
+// Stage 1: Zero-barrier, zero-subgroup 1-thread-per-cable O(N) ABA factorization (block 3x3 Schur).
+@compute @workgroup_size(64)
+fn main_bwd(@builtin(global_invocation_id) gid: vec3u) {
+  let a = gid.x;
+  if (a >= ROD_NA) { return; }
+  let j_start = rod_art_jstart(a);
+  let j_end = rod_art_jend(a);
+  if (j_end <= j_start) { return; }
+  let anchor_sb_p1 = rod_anchor_sb(a);
+  let can_sleep = (ROD_SLEEP_ON == 1u) && (anchor_sb_p1 == 0u) && (CTRL_KIND != 3u);
+  if (can_sleep && art[A_ROD_SLP + a * 2u + 1u] > 0.5) { return; }
+
+  var carry_child: i32 = -1;
+  var carry_I = rm6_zero();
+  var carry_p = rv6_zero();
+  for (var jj = j_end; jj > j_start; jj = jj - 1u) {
+    let j = jj - 1u;
+    let parent = rod_j_pbody(j);
+    let child = rod_j_cbody(j);
+    let ds = rod_j_dstart(j);
+    let dc = rod_j_dcount(j);
+    let sub_end = rod_j_subend(j);
+    let acc_base = A_ROD_ACC + child * ROD_ABA_ACCUM_FLOATS;
+    let rec_base = A_ROD_REC + j * ROD_CHAIN_REC_FLOATS;
+    let e_off = vec3f(art[rec_base + 144u], art[rec_base + 145u], art[rec_base + 146u]);
+
+    var Ia = rm6_load(acc_base);
+    var pa = rv6_load(acc_base + 36u);
+    if (carry_child == i32(child)) {
+      Ia = rm6_add(Ia, carry_I);
+      pa = rv6_add(pa, carry_p);
+      carry_child = -1;
+    }
+
+    if (dc == 0u) {
+      rm6_store(rec_base, rm6_shift_left(rm6_id(), e_off));
+      rm6_store(rec_base + 36u, rm6_zero());
+      rv6_store(acc_base + 42u, rv6_zero());
+      if (parent >= 0) {
+        let Ish = rm6_shift_right(rm6_shift_left(Ia, e_off), e_off);
+        let psh = rv6_shift_wrench(pa, e_off);
+        let p_j = rod_j_pjoint(j);
+        let sole_child = (p_j >= 0) && (j == u32(p_j) + 1u) && (sub_end == rod_j_subend(u32(p_j)));
+        if (sole_child) {
+          carry_child = parent; carry_I = Ish; carry_p = psh;
+        } else {
+          let p_acc = A_ROD_ACC + u32(parent) * ROD_ABA_ACCUM_FLOATS;
+          rm6_store(p_acc, rm6_add(rm6_load(p_acc), Ish));
+          rv6_store(p_acc + 36u, rv6_add(rv6_load(p_acc + 36u), psh));
+        }
+      }
+      continue;
+    }
+
+    var Kw = rm6_load(A_ROD_MMAT + j * 36u);
+    var Dw = rm6_add(Ia, Kw);
+    if (F_ROD_MASS_LOAD != 0.0) {
+      let la = vec3f(Dw.a[0][0], Dw.a[1][1], Dw.a[2][2]) * F_ROD_MASS_LOAD;
+      let ld = vec3f(Dw.d[0][0], Dw.d[1][1], Dw.d[2][2]) * F_ROD_MASS_LOAD;
+      Dw.a[0][0] += la.x; Dw.a[1][1] += la.y; Dw.a[2][2] += la.z;
+      Dw.d[0][0] += ld.x; Dw.d[1][1] += ld.y; Dw.d[2][2] += ld.z;
+      Kw.a[0][0] += la.x; Kw.a[1][1] += la.y; Kw.a[2][2] += la.z;
+      Kw.d[0][0] += ld.x; Kw.d[1][1] += ld.y; Kw.d[2][2] += ld.z;
+    }
+    let Minv = rm6_inv_sym(Dw);
+    rm6_store(rec_base + 36u, rm6_neg(Minv));
+    let tau = rv6_load(A_ROD_TAU + ds);
+    let s_du = rm6_mul_v6(Minv, rv6_sub(tau, pa));
+    rv6_store(acc_base + 42u, s_du);
+    let P = rm6_mul(Kw, Minv);
+    rm6_store(rec_base, rm6_shift_left(P, e_off));
+
+    if (parent >= 0) {
+      let psh = rv6_shift_wrench(rv6_add(pa, rm6_mul_v6(Ia, s_du)), e_off);
+      let Ired = rm6_sym(rm6_mul(P, Ia));
+      let Ish = rm6_shift_right(rm6_shift_left(Ired, e_off), e_off);
+      let p_j = rod_j_pjoint(j);
+      let sole_child = (p_j >= 0) && (j == u32(p_j) + 1u) && (sub_end == rod_j_subend(u32(p_j)));
+      if (sole_child) {
+        carry_child = parent; carry_I = Ish; carry_p = psh;
+      } else {
+        let p_acc = A_ROD_ACC + u32(parent) * ROD_ABA_ACCUM_FLOATS;
+        rm6_store(p_acc, rm6_add(rm6_load(p_acc), Ish));
+        rv6_store(p_acc + 36u, rv6_add(rv6_load(p_acc + 36u), psh));
+      }
+    }
+  }
+}
+${
+  chunkOn
+    ? /* wgsl */ `
+// Stage 2: Parallel per-chunk product P0 = B_{j_lo} * ... * B_{j_hi} (36 floats/chunk, 0 barriers).
+@compute @workgroup_size(64)
+fn main_chunks(@builtin(global_invocation_id) gid: vec3u) {
+  let cid = gid.x;
+  if (cid >= ROD_NCHUNK) { return; }
+  let co = RU_CHUNK + cid * 4u;
+  let a = statU[co];
+  let anchor_sb_p1 = rod_anchor_sb(a);
+  let can_sleep = (ROD_SLEEP_ON == 1u) && (anchor_sb_p1 == 0u) && (CTRL_KIND != 3u);
+  if (can_sleep && art[A_ROD_SLP + a * 2u + 1u] > 0.5) { return; }
+  let j_lo = statU[co + 1u];
+  let j_hi = statU[co + 2u];
+  var acc = rm6_load(A_ROD_REC + j_lo * ROD_CHAIN_REC_FLOATS);
+  for (var j = j_lo + 1u; j <= j_hi; j = j + 1u) {
+    acc = rm6_mul(acc, rm6_load(A_ROD_REC + j * ROD_CHAIN_REC_FLOATS));
+  }
+  rm6_store(A_ROD_CHUNK + cid * 36u, acc);
+}
+
+var<workgroup> wFIn: array<f32, ${nChunk * 6}>;
+var<workgroup> wFOut: array<f32, ${nChunk * 6}>;
+
+fn wf_ld_in(cid: u32) -> RodV6 {
+  let o = cid * 6u;
+  return RodV6(vec3f(wFIn[o], wFIn[o + 1u], wFIn[o + 2u]), vec3f(wFIn[o + 3u], wFIn[o + 4u], wFIn[o + 5u]));
+}
+fn wf_st_in(cid: u32, v: RodV6) {
+  let o = cid * 6u;
+  wFIn[o] = v.l.x; wFIn[o + 1u] = v.l.y; wFIn[o + 2u] = v.l.z;
+  wFIn[o + 3u] = v.a.x; wFIn[o + 4u] = v.a.y; wFIn[o + 5u] = v.a.z;
+}
+fn wf_ld_out(cid: u32) -> RodV6 {
+  let o = cid * 6u;
+  return RodV6(vec3f(wFOut[o], wFOut[o + 1u], wFOut[o + 2u]), vec3f(wFOut[o + 3u], wFOut[o + 4u], wFOut[o + 5u]));
+}
+fn wf_st_out(cid: u32, v: RodV6) {
+  let o = cid * 6u;
+  wFOut[o] = v.l.x; wFOut[o + 1u] = v.l.y; wFOut[o + 2u] = v.l.z;
+  wFOut[o + 3u] = v.a.x; wFOut[o + 4u] = v.a.y; wFOut[o + 5u] = v.a.z;
+}
+
+// Stage 3: Zero-subgroup 1-thread-per-chunk forward pass (2 barriers total!).
+@compute @workgroup_size(256)
+fn main_fwd_chunks(@builtin(local_invocation_index) tid: u32) {
+  let dt = P.dt;
+  var is_act = false;
+  var j_lo = 0u;
+  var j_hi = 0u;
+  var local_idx = 0u;
+  var art_chunks = 0u;
+  if (tid < ROD_NCHUNK) {
+    let co = RU_CHUNK + tid * 4u;
+    let a = statU[co];
+    j_lo = statU[co + 1u];
+    j_hi = statU[co + 2u];
+    let cmeta = statU[co + 3u];
+    local_idx = cmeta & 0xffffu;
+    art_chunks = cmeta >> 16u;
+    let anchor_sb_p1 = rod_anchor_sb(a);
+    let can_sleep = (ROD_SLEEP_ON == 1u) && (anchor_sb_p1 == 0u) && (CTRL_KIND != 3u);
+    is_act = !(can_sleep && art[A_ROD_SLP + a * 2u + 1u] > 0.5);
+  }
+  if (is_act && (local_idx + 1u < art_chunks)) {
+    let is_first = (local_idx == 0u);
+    var a_cur = rv6_zero();
+    for (var j = j_lo; j <= j_hi; j = j + 1u) {
+      let child = rod_j_cbody(j);
+      let s_du = rv6_load(A_ROD_ACC + child * ROD_ABA_ACCUM_FLOATS + 42u);
+      if (j > j_lo) {
+        a_cur = rv6_add(rm6_load_mulT_v6(A_ROD_REC + j * ROD_CHAIN_REC_FLOATS, a_cur), s_du);
+      } else {
+        a_cur = s_du;
+      }
+      if (is_first) {
+        let tw_c = A_ROD_TWIST + child * 6u;
+        let v_old = rv6_load(tw_c);
+        let v_new = RodV6(v_old.l + dt * a_cur.l, v_old.a + dt * a_cur.a);
+        rv6_store(tw_c, v_new);
+        let csb = rod_b_scene(child);
+        vel[csb * 2u] = vec4f(v_new.l, 0.0);
+        vel[csb * 2u + 1u] = vec4f(v_new.a, 0.0);
+      }
+    }
+    wf_st_in(tid, a_cur);
+  }
+  workgroupBarrier();
+  if (tid < ROD_NA) {
+    let c0 = statU[RU_CHUNK_ART + tid * 2u];
+    let cm = statU[RU_CHUNK_ART + tid * 2u + 1u];
+    let anchor_sb_p1 = rod_anchor_sb(tid);
+    let can_sleep = (ROD_SLEEP_ON == 1u) && (anchor_sb_p1 == 0u) && (CTRL_KIND != 3u);
+    let awake = !(can_sleep && art[A_ROD_SLP + tid * 2u + 1u] > 0.5);
+    if (awake && cm >= 2u) {
+      var acc = wf_ld_in(c0);
+      wf_st_out(c0 + 1u, acc);
+      for (var k = 1u; k + 1u < cm; k = k + 1u) {
+        acc = rv6_add(rm6_load_mulT_v6(A_ROD_CHUNK + (c0 + k) * 36u, acc), wf_ld_in(c0 + k));
+        wf_st_out(c0 + k + 1u, acc);
+      }
+    }
+  }
+  workgroupBarrier();
+  if (is_act && local_idx > 0u) {
+    var a_cur = wf_ld_out(tid);
+    for (var j = j_lo; j <= j_hi; j = j + 1u) {
+      let child = rod_j_cbody(j);
+      let s_du = rv6_load(A_ROD_ACC + child * ROD_ABA_ACCUM_FLOATS + 42u);
+      a_cur = rv6_add(rm6_load_mulT_v6(A_ROD_REC + j * ROD_CHAIN_REC_FLOATS, a_cur), s_du);
+      let tw_c = A_ROD_TWIST + child * 6u;
+      let v_old = rv6_load(tw_c);
+      let v_new = RodV6(v_old.l + dt * a_cur.l, v_old.a + dt * a_cur.a);
+      rv6_store(tw_c, v_new);
+      let csb = rod_b_scene(child);
+      vel[csb * 2u] = vec4f(v_new.l, 0.0);
+      vel[csb * 2u + 1u] = vec4f(v_new.a, 0.0);
+    }
+  }
+${
+  allChunked
+    ? ''
+    : `  for (var a = tid; a < ROD_NA; a += 256u) {
+    if (statU[RU_CHUNK_ART + a * 2u + 1u] >= 2u) { continue; }
+    let anchor_sb_p1 = rod_anchor_sb(a);
+    let can_sleep = (ROD_SLEEP_ON == 1u) && (anchor_sb_p1 == 0u) && (CTRL_KIND != 3u);
+    if (can_sleep && art[A_ROD_SLP + a * 2u + 1u] > 0.5) { continue; }
+    let j_start = rod_art_jstart(a);
+    let j_end = rod_art_jend(a);
+    var prev_child: i32 = -1;
+    var prev_a = rv6_zero();
+    for (var j = j_start; j < j_end; j = j + 1u) {
+      let parent = rod_j_pbody(j);
+      let child = rod_j_cbody(j);
+      let csb = rod_b_scene(child);
+      let sub_end = rod_j_subend(j);
+      let is_branch = (sub_end > j) && (rod_j_subend(j + 1u) < sub_end);
+      var a_c = rv6_load(A_ROD_ACC + child * ROD_ABA_ACCUM_FLOATS + 42u);
+      if (parent >= 0) {
+        var a_par = prev_a;
+        if (parent != prev_child) { a_par = rv6_load(A_ROD_ACC + u32(parent) * ROD_ABA_ACCUM_FLOATS + 36u); }
+        a_c = rv6_add(a_c, rm6_load_mulT_v6(A_ROD_REC + j * ROD_CHAIN_REC_FLOATS, a_par));
+      }
+      prev_child = i32(child);
+      prev_a = a_c;
+      if (is_branch) { rv6_store(A_ROD_ACC + child * ROD_ABA_ACCUM_FLOATS + 36u, a_c); }
+      let tw_c = A_ROD_TWIST + child * 6u;
+      let v_old = rv6_load(tw_c);
+      let v_new = RodV6(v_old.l + dt * a_c.l, v_old.a + dt * a_c.a);
+      rv6_store(tw_c, v_new);
+      vel[csb * 2u] = vec4f(v_new.l, 0.0);
+      vel[csb * 2u + 1u] = vec4f(v_new.a, 0.0);
+    }
+  }`
+}
+}
+`
+    : /* wgsl */ `
+// Stage 2: Unchunked forward pass (branched trees / short spatial cables, 0 barriers).
+@compute @workgroup_size(64)
+fn main_fwd(@builtin(global_invocation_id) gid: vec3u) {
+  let a = gid.x;
+  if (a >= ROD_NA) { return; }
+  let anchor_sb_p1 = rod_anchor_sb(a);
+  let can_sleep = (ROD_SLEEP_ON == 1u) && (anchor_sb_p1 == 0u) && (CTRL_KIND != 3u);
+  if (can_sleep && art[A_ROD_SLP + a * 2u + 1u] > 0.5) { return; }
+  let dt = P.dt;
+  let j_start = rod_art_jstart(a);
+  let j_end = rod_art_jend(a);
+  var prev_child: i32 = -1;
+  var prev_a = rv6_zero();
+  for (var j = j_start; j < j_end; j = j + 1u) {
+    let parent = rod_j_pbody(j);
+    let child = rod_j_cbody(j);
+    let csb = rod_b_scene(child);
+    let sub_end = rod_j_subend(j);
+    let is_branch = (sub_end > j) && (rod_j_subend(j + 1u) < sub_end);
+    var a_c = rv6_load(A_ROD_ACC + child * ROD_ABA_ACCUM_FLOATS + 42u);
+    if (parent >= 0) {
+      var a_par = prev_a;
+      if (parent != prev_child) { a_par = rv6_load(A_ROD_ACC + u32(parent) * ROD_ABA_ACCUM_FLOATS + 36u); }
+      a_c = rv6_add(a_c, rm6_load_mulT_v6(A_ROD_REC + j * ROD_CHAIN_REC_FLOATS, a_par));
+    }
+    prev_child = i32(child);
+    prev_a = a_c;
+    if (is_branch) { rv6_store(A_ROD_ACC + child * ROD_ABA_ACCUM_FLOATS + 36u, a_c); }
+    let tw_c = A_ROD_TWIST + child * 6u;
+    let v_old = rv6_load(tw_c);
+    let v_new = RodV6(v_old.l + dt * a_c.l, v_old.a + dt * a_c.a);
+    rv6_store(tw_c, v_new);
+    vel[csb * 2u] = vec4f(v_new.l, 0.0);
+    vel[csb * 2u + 1u] = vec4f(v_new.a, 0.0);
+  }
+}
+`
+}`
+    );
+  }
   const useSg32 = Boolean(C?.SG32);
   if (useSg32) {
     const allSpatial = (C?.ROD_ALL_SPATIAL ?? 0) === 1;
@@ -3315,7 +3755,7 @@ fn main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid: v
 export function rodTreeSolveHooksWGSL(C) {
   const hasClosures = (C?.ROD_NCLOS ?? 0) > 0;
   const useSg32 = Boolean(C?.SG && C?.SG32);
-  const allSpatial = useSg32 && (C?.ROD_ALL_SPATIAL ?? 0) === 1;
+  const allSpatial = (C?.ROD_ALL_SPATIAL ?? 0) === 1;
   const fallbackConsts = {
     RF_JOINT: 0,
     RF_ANCHOR: 0,
@@ -3333,6 +3773,7 @@ export function rodTreeSolveHooksWGSL(C) {
     ROD_CHUNK_ON: 0,
     ROD_CHUNK_LEVELS: 0,
     ROD_CHUNK_2LVL: 0,
+    ROD_ALL_CHUNKED: 0,
     ROD_ALL_SPATIAL: 0,
     ROD_SLEEP_ON: 0,
     A_ROD_VHAT: 0,
@@ -3446,6 +3887,421 @@ fn rod_s_apply_world_clamps(a: u32, tw_state: vec2f) -> bool {
 }
 `
     : '';
+
+  if (allSpatial) {
+    const useChunk = (C?.ROD_CHUNK_ON ?? 0) === 1 && (C?.ROD_NCHUNK ?? 0) > 0;
+    const allChunked = useChunk && (C?.ROD_ALL_CHUNKED ?? 0) === 1;
+    const nChunk = Math.max(C?.ROD_NCHUNK ?? 1, 1);
+    const nArt = Math.max(C?.ROD_NA ?? 1, 1);
+    return (
+      defs +
+      /* wgsl */ `
+struct RodSV6 { l: vec3f, a: vec3f };
+fn rsv_zero() -> RodSV6 { return RodSV6(vec3f(0.0), vec3f(0.0)); }
+fn rsv_add(x: RodSV6, y: RodSV6) -> RodSV6 { return RodSV6(x.l + y.l, x.a + y.a); }
+fn rsv_ld(off: u32) -> RodSV6 {
+  return RodSV6(vec3f(art[off], art[off + 1u], art[off + 2u]), vec3f(art[off + 3u], art[off + 4u], art[off + 5u]));
+}
+fn rsv_st(off: u32, v: RodSV6) {
+  art[off] = v.l.x; art[off + 1u] = v.l.y; art[off + 2u] = v.l.z;
+  art[off + 3u] = v.a.x; art[off + 4u] = v.a.y; art[off + 5u] = v.a.z;
+}
+fn rsv_mul(off: u32, v: RodSV6) -> RodSV6 {
+  let lx = v.l.x; let ly = v.l.y; let lz = v.l.z;
+  let ax = v.a.x; let ay = v.a.y; let az = v.a.z;
+  var o = off;
+  let r0 = fma(art[o], lx, fma(art[o + 1u], ly, fma(art[o + 2u], lz, fma(art[o + 3u], ax, fma(art[o + 4u], ay, art[o + 5u] * az))))); o += 6u;
+  let r1 = fma(art[o], lx, fma(art[o + 1u], ly, fma(art[o + 2u], lz, fma(art[o + 3u], ax, fma(art[o + 4u], ay, art[o + 5u] * az))))); o += 6u;
+  let r2 = fma(art[o], lx, fma(art[o + 1u], ly, fma(art[o + 2u], lz, fma(art[o + 3u], ax, fma(art[o + 4u], ay, art[o + 5u] * az))))); o += 6u;
+  let r3 = fma(art[o], lx, fma(art[o + 1u], ly, fma(art[o + 2u], lz, fma(art[o + 3u], ax, fma(art[o + 4u], ay, art[o + 5u] * az))))); o += 6u;
+  let r4 = fma(art[o], lx, fma(art[o + 1u], ly, fma(art[o + 2u], lz, fma(art[o + 3u], ax, fma(art[o + 4u], ay, art[o + 5u] * az))))); o += 6u;
+  let r5 = fma(art[o], lx, fma(art[o + 1u], ly, fma(art[o + 2u], lz, fma(art[o + 3u], ax, fma(art[o + 4u], ay, art[o + 5u] * az)))));
+  return RodSV6(vec3f(r0, r1, r2), vec3f(r3, r4, r5));
+}
+fn rsv_mulT(off: u32, v: RodSV6) -> RodSV6 {
+  var l = vec3f(0.0); var a = vec3f(0.0);
+  var o = off;
+  var s = v.l.x; l = fma(vec3f(art[o], art[o + 1u], art[o + 2u]), vec3f(s), l); a = fma(vec3f(art[o + 3u], art[o + 4u], art[o + 5u]), vec3f(s), a); o += 6u;
+  s = v.l.y; l = fma(vec3f(art[o], art[o + 1u], art[o + 2u]), vec3f(s), l); a = fma(vec3f(art[o + 3u], art[o + 4u], art[o + 5u]), vec3f(s), a); o += 6u;
+  s = v.l.z; l = fma(vec3f(art[o], art[o + 1u], art[o + 2u]), vec3f(s), l); a = fma(vec3f(art[o + 3u], art[o + 4u], art[o + 5u]), vec3f(s), a); o += 6u;
+  s = v.a.x; l = fma(vec3f(art[o], art[o + 1u], art[o + 2u]), vec3f(s), l); a = fma(vec3f(art[o + 3u], art[o + 4u], art[o + 5u]), vec3f(s), a); o += 6u;
+  s = v.a.y; l = fma(vec3f(art[o], art[o + 1u], art[o + 2u]), vec3f(s), l); a = fma(vec3f(art[o + 3u], art[o + 4u], art[o + 5u]), vec3f(s), a); o += 6u;
+  s = v.a.z; l = fma(vec3f(art[o], art[o + 1u], art[o + 2u]), vec3f(s), l); a = fma(vec3f(art[o + 3u], art[o + 4u], art[o + 5u]), vec3f(s), a);
+  return RodSV6(l, a);
+}
+fn rsv_load_clear_imp(csb: u32, child: u32, it: u32) -> RodSV6 {
+  var f_i = imp[csb * 2u].xyz;
+  var t_i = imp[csb * 2u + 1u].xyz;
+  imp[csb * 2u] = vec4f(0.0);
+  imp[csb * 2u + 1u] = vec4f(0.0);
+  if (it == 0u) {
+    let ic = A_ROD_IMP + child * 6u;
+    let el = vec3f(art[ic], art[ic + 1u], art[ic + 2u]);
+    let ea = vec3f(art[ic + 3u], art[ic + 4u], art[ic + 5u]);
+    if (any(el != vec3f(0.0)) || any(ea != vec3f(0.0))) {
+      f_i += el; t_i += ea;
+      art[ic] = 0.0; art[ic + 1u] = 0.0; art[ic + 2u] = 0.0;
+      art[ic + 3u] = 0.0; art[ic + 4u] = 0.0; art[ic + 5u] = 0.0;
+    }
+  }
+  return RodSV6(f_i, t_i);
+}
+fn rod_s_twist_state() -> vec2f {
+  if (CTRL_KIND != 3u) { return vec2f(0.0, 0.0); }
+  let c = statF[SF_CTRL];
+  let t = P.phase + (f32(P.substep) + 0.5) * P.dt;
+  let dur = max(c.z - c.y, 1e-6);
+  let u = clamp((t - c.y) / dur, 0.0, 1.0);
+  let angle = c.x * (u * u * (3.0 - 2.0 * u));
+  let rate = select(0.0, c.x * (6.0 * u * (1.0 - u)) / dur, t >= c.y && t <= c.z);
+  return vec2f(angle, rate);
+}
+${clampSolverWGSL}${
+        useChunk
+          ? /* wgsl */ `
+var<workgroup> wCabIn: array<f32, ${nChunk * 6}>;
+var<workgroup> wCabOut: array<f32, ${nChunk * 6}>;
+var<workgroup> wCabTouch: array<atomic<u32>, ${nArt}>;
+var<workgroup> wCabDroot: array<f32, ${nArt * 6}>;
+var<workgroup> wCabHasAnc: array<u32, ${nArt}>;
+
+fn wcab_ld_in(cid: u32) -> RodSV6 {
+  let o = cid * 6u;
+  return RodSV6(vec3f(wCabIn[o], wCabIn[o + 1u], wCabIn[o + 2u]), vec3f(wCabIn[o + 3u], wCabIn[o + 4u], wCabIn[o + 5u]));
+}
+fn wcab_st_in(cid: u32, v: RodSV6) {
+  let o = cid * 6u;
+  wCabIn[o] = v.l.x; wCabIn[o + 1u] = v.l.y; wCabIn[o + 2u] = v.l.z;
+  wCabIn[o + 3u] = v.a.x; wCabIn[o + 4u] = v.a.y; wCabIn[o + 5u] = v.a.z;
+}
+fn wcab_ld_out(cid: u32) -> RodSV6 {
+  let o = cid * 6u;
+  return RodSV6(vec3f(wCabOut[o], wCabOut[o + 1u], wCabOut[o + 2u]), vec3f(wCabOut[o + 3u], wCabOut[o + 4u], wCabOut[o + 5u]));
+}
+fn wcab_st_out(cid: u32, v: RodSV6) {
+  let o = cid * 6u;
+  wCabOut[o] = v.l.x; wCabOut[o + 1u] = v.l.y; wCabOut[o + 2u] = v.l.z;
+  wCabOut[o + 3u] = v.a.x; wCabOut[o + 4u] = v.a.y; wCabOut[o + 5u] = v.a.z;
+}
+
+// Zero-subgroup 1-thread-per-chunk O(N/m) cable ABA propagation (5 barriers total, identical on Chrome & Safari).
+fn solve_cables_chunks(tid: u32, it: u32, tw_state: vec2f) {
+  if (tid < ROD_NA) {
+    atomicStore(&wCabTouch[tid], 0u);
+    wCabHasAnc[tid] = 0u;
+${hasClosures ? '    if (rod_s_apply_world_clamps(tid, tw_state)) { atomicStore(&wCabTouch[tid], 1u); }\n' : ''}  }
+${hasClosures ? '  storageBarrier();\n' : ''}  workgroupBarrier();
+
+  let has_chunk = tid < ROD_NCHUNK;
+  var a = 0u;
+  var j_lo = 0u;
+  var j_hi = 0u;
+  var local_idx = 0u;
+  var art_chunks = 0u;
+  if (has_chunk) {
+    let co = RU_CHUNK + tid * 4u;
+    a = statU[co];
+    j_lo = statU[co + 1u];
+    j_hi = statU[co + 2u];
+    let cmeta = statU[co + 3u];
+    local_idx = cmeta & 0xffffu;
+    art_chunks = cmeta >> 16u;
+
+    var local_touched = false;
+    if (atomicLoad(&wCabTouch[a]) == 0u) {
+      for (var j = j_lo; j <= j_hi; j = j + 1u) {
+        let child = statU[RU_JOINT + j * 8u + 3u];
+        let csb = statU[RU_SB + child];
+        if (any(imp[csb * 2u].xyz != vec3f(0.0)) || any(imp[csb * 2u + 1u].xyz != vec3f(0.0))) {
+          local_touched = true;
+          break;
+        } else if (it == 0u) {
+          let ic = A_ROD_IMP + child * 6u;
+          let sq = art[ic] * art[ic] + art[ic + 1u] * art[ic + 1u] + art[ic + 2u] * art[ic + 2u]
+                 + art[ic + 3u] * art[ic + 3u] + art[ic + 4u] * art[ic + 4u] + art[ic + 5u] * art[ic + 5u];
+          if (sq > 1.0e-20) { local_touched = true; break; }
+        }
+      }
+    }
+    if (local_idx == 0u) {
+      let anchor_sb_p1 = statU[RU_ANCHOR + a * 2u];
+      if (anchor_sb_p1 > 0u && statU[RU_JOINT + j_lo * 8u + 5u] == 0u) {
+        let asb = anchor_sb_p1 - 1u;
+        let root_child = statU[RU_JOINT + j_lo * 8u + 3u];
+        let root_rec = A_ROD_REC + j_lo * 148u;
+        let root_e = vec3f(art[root_rec + 144u], art[root_rec + 145u], art[root_rec + 146u]);
+        let aw = tw[asb * 2u + 1u].xyz;
+        let vl = tw[asb * 2u].xyz + cross(aw, root_e);
+        let tw_r = rsv_ld(A_ROD_TWIST + root_child * 6u);
+        let dl = vl - tw_r.l;
+        let da = aw - tw_r.a;
+        wCabDroot[a * 6u] = dl.x; wCabDroot[a * 6u + 1u] = dl.y; wCabDroot[a * 6u + 2u] = dl.z;
+        wCabDroot[a * 6u + 3u] = da.x; wCabDroot[a * 6u + 4u] = da.y; wCabDroot[a * 6u + 5u] = da.z;
+        wCabHasAnc[a] = 1u;
+        if (dot(dl, dl) + dot(da, da) > 1.0e-12) { local_touched = true; }
+      }
+    }
+    if (local_touched) { atomicOr(&wCabTouch[a], 1u); }
+  }
+  workgroupBarrier();
+
+  // Phase 1: Parallel per-chunk backward local sweep.
+  let touched = has_chunk && (atomicLoad(&wCabTouch[a]) != 0u);
+  if (touched) {
+    if (local_idx == 0u && ROD_SLEEP_ON == 1u && art[A_ROD_SLP + a * 2u + 1u] > 0.5) {
+      art[A_ROD_SLP + a * 2u] = 0.0;
+      art[A_ROD_SLP + a * 2u + 1u] = 0.0;
+      art[A_SLP + (NB + NA + a) * 4u] = 0.0;
+      art[A_SLP + (NB + NA + a) * 4u + 1u] = 0.0;
+    }
+    if (local_idx == 0u) {
+      for (var j = j_lo; j <= j_hi; j = j + 1u) {
+        let child = statU[RU_JOINT + j * 8u + 3u];
+        let csb = statU[RU_SB + child];
+        let imp_v = rsv_load_clear_imp(csb, child, it);
+        rsv_st(A_ROD_EXTRA + child * 12u, RodSV6(-imp_v.l, -imp_v.a));
+      }
+    } else {
+      let is_last = (local_idx + 1u == art_chunks);
+      var p_in = rsv_zero();
+      for (var jj = j_hi + 1u; jj > j_lo; jj = jj - 1u) {
+        let j = jj - 1u;
+        let child = statU[RU_JOINT + j * 8u + 3u];
+        let dc = statU[RU_JOINT + j * 8u + 5u];
+        let csb = statU[RU_SB + child];
+        let rec_base = A_ROD_REC + j * 148u;
+        let ex_c = A_ROD_EXTRA + child * 12u;
+        let imp_v = rsv_load_clear_imp(csb, child, it);
+        let f_v = RodSV6(-imp_v.l, -imp_v.a);
+        if (!is_last) { rsv_st(ex_c, f_v); }
+        let p_v = rsv_add(f_v, p_in);
+        if (is_last && dc > 0u) {
+          rsv_st(ex_c + 6u, rsv_mul(rec_base + 36u, p_v));
+        }
+        p_in = rsv_mul(rec_base, p_v);
+      }
+      wcab_st_in(tid, p_in);
+    }
+  }
+  workgroupBarrier();
+
+  // Phase 2: 1-thread-per-cable backward boundary scan across m chunks (m ~ 6..13).
+  if (tid < ROD_NA && atomicLoad(&wCabTouch[tid]) != 0u) {
+    let c0 = statU[RU_CHUNK_ART + tid * 2u];
+    let cm = statU[RU_CHUNK_ART + tid * 2u + 1u];
+    if (cm >= 2u) {
+      var acc = wcab_ld_in(c0 + cm - 1u);
+      wcab_st_out(c0 + cm - 2u, acc);
+      for (var k = cm - 2u; k > 0u; k = k - 1u) {
+        acc = rsv_add(rsv_mul(A_ROD_CHUNK + (c0 + k) * 36u, acc), wcab_ld_in(c0 + k));
+        wcab_st_out(c0 + k - 1u, acc);
+      }
+    }
+  }
+  workgroupBarrier();
+
+  // Phase 3 (backward finish) + Phase 4 (forward local sweep) fused with 0 intermediate barrier.
+  if (touched && (local_idx + 1u < art_chunks)) {
+    var p_in = wcab_ld_out(tid);
+    for (var jj = j_hi + 1u; jj > j_lo; jj = jj - 1u) {
+      let j = jj - 1u;
+      let child = statU[RU_JOINT + j * 8u + 3u];
+      let dc = statU[RU_JOINT + j * 8u + 5u];
+      let rec_base = A_ROD_REC + j * 148u;
+      let ex_c = A_ROD_EXTRA + child * 12u;
+      let p_v = rsv_add(rsv_ld(ex_c), p_in);
+      if (dc > 0u) {
+        rsv_st(ex_c + 6u, rsv_mul(rec_base + 36u, p_v));
+      }
+      if (j > j_lo) { p_in = rsv_mul(rec_base, p_v); }
+    }
+
+    let is_first = (local_idx == 0u);
+    let has_anc = is_first && (wCabHasAnc[a] != 0u);
+    var d_cur = rsv_zero();
+    for (var j = j_lo; j <= j_hi; j = j + 1u) {
+      let child = statU[RU_JOINT + j * 8u + 3u];
+      let dc = statU[RU_JOINT + j * 8u + 5u];
+      let rec_base = A_ROD_REC + j * 148u;
+      let ex_c = A_ROD_EXTRA + child * 12u;
+      if (is_first && j == j_lo && has_anc) {
+        d_cur = RodSV6(
+          vec3f(wCabDroot[a * 6u], wCabDroot[a * 6u + 1u], wCabDroot[a * 6u + 2u]),
+          vec3f(wCabDroot[a * 6u + 3u], wCabDroot[a * 6u + 4u], wCabDroot[a * 6u + 5u]),
+        );
+      } else {
+        var w_v = rsv_zero();
+        if (dc > 0u) { w_v = rsv_ld(ex_c + 6u); }
+        if (j > j_lo) {
+          d_cur = rsv_add(rsv_mulT(rec_base, d_cur), w_v);
+        } else {
+          d_cur = w_v;
+        }
+      }
+      if (is_first) {
+        let tw_c = A_ROD_TWIST + child * 6u;
+        let v_new = rsv_add(rsv_ld(tw_c), d_cur);
+        rsv_st(tw_c, v_new);
+        let csb = statU[RU_SB + child];
+        tw[csb * 2u] = vec4f(v_new.l, 0.0);
+        tw[csb * 2u + 1u] = vec4f(v_new.a, 0.0);
+      }
+    }
+    wcab_st_in(tid, d_cur);
+  }
+  workgroupBarrier();
+
+  // Phase 5: 1-thread-per-cable forward boundary scan across m chunks.
+  if (tid < ROD_NA && atomicLoad(&wCabTouch[tid]) != 0u) {
+    let c0 = statU[RU_CHUNK_ART + tid * 2u];
+    let cm = statU[RU_CHUNK_ART + tid * 2u + 1u];
+    if (cm >= 2u) {
+      var acc = wcab_ld_in(c0);
+      wcab_st_out(c0 + 1u, acc);
+      for (var k = 1u; k + 1u < cm; k = k + 1u) {
+        acc = rsv_add(rsv_mulT(A_ROD_CHUNK + (c0 + k) * 36u, acc), wcab_ld_in(c0 + k));
+        wcab_st_out(c0 + k + 1u, acc);
+      }
+    }
+  }
+  workgroupBarrier();
+
+  // Phase 6: Parallel per-chunk forward finish for chunks 1 .. art_chunks - 1.
+  if (touched && local_idx > 0u) {
+    var d_cur = wcab_ld_out(tid);
+    for (var j = j_lo; j <= j_hi; j = j + 1u) {
+      let child = statU[RU_JOINT + j * 8u + 3u];
+      let dc = statU[RU_JOINT + j * 8u + 5u];
+      let rec_base = A_ROD_REC + j * 148u;
+      let ex_c = A_ROD_EXTRA + child * 12u;
+      var w_v = rsv_zero();
+      if (dc > 0u) { w_v = rsv_ld(ex_c + 6u); }
+      d_cur = rsv_add(rsv_mulT(rec_base, d_cur), w_v);
+      let tw_c = A_ROD_TWIST + child * 6u;
+      let v_new = rsv_add(rsv_ld(tw_c), d_cur);
+      rsv_st(tw_c, v_new);
+      let csb = statU[RU_SB + child];
+      tw[csb * 2u] = vec4f(v_new.l, 0.0);
+      tw[csb * 2u + 1u] = vec4f(v_new.a, 0.0);
+    }
+  }
+}
+`
+          : ''
+      }
+fn solve_cables(tid: u32, it: u32) {
+  let tw_state = rod_s_twist_state();
+${useChunk ? '  solve_cables_chunks(tid, it, tw_state);\n' : ''}${
+        allChunked
+          ? ''
+          : `  for (var a = tid; a < ROD_NA; a += WG) {
+${useChunk ? '    if (statU[RU_CHUNK_ART + a * 2u + 1u] >= 2u) { continue; }\n' : ''}    let j_start = statU[RU_ART + a * 4u];
+    let j_end = statU[RU_ART + a * 4u + 1u];
+    if (j_end <= j_start) { continue; }
+    var touched = false;
+    var max_j = j_start;
+    for (var j = j_start; j < j_end; j = j + 1u) {
+      let child = statU[RU_JOINT + j * 8u + 3u];
+      let csb = statU[RU_SB + child];
+      if (any(imp[csb * 2u].xyz != vec3f(0.0)) || any(imp[csb * 2u + 1u].xyz != vec3f(0.0))) {
+        touched = true; max_j = j;
+      } else if (it == 0u) {
+        let ic = A_ROD_IMP + child * 6u;
+        let sq = art[ic] * art[ic] + art[ic + 1u] * art[ic + 1u] + art[ic + 2u] * art[ic + 2u]
+               + art[ic + 3u] * art[ic + 3u] + art[ic + 4u] * art[ic + 4u] + art[ic + 5u] * art[ic + 5u];
+        if (sq > 1.0e-20) { touched = true; max_j = j; }
+      }
+    }
+    var has_anc = false;
+    var d_root = rsv_zero();
+    let anchor_sb_p1 = statU[RU_ANCHOR + a * 2u];
+    if (anchor_sb_p1 > 0u && statU[RU_JOINT + j_start * 8u + 5u] == 0u) {
+      let asb = anchor_sb_p1 - 1u;
+      let root_child = statU[RU_JOINT + j_start * 8u + 3u];
+      let root_rec = A_ROD_REC + j_start * 148u;
+      let root_e = vec3f(art[root_rec + 144u], art[root_rec + 145u], art[root_rec + 146u]);
+      let aw = tw[asb * 2u + 1u].xyz;
+      let vl = tw[asb * 2u].xyz + cross(aw, root_e);
+      let tw_r = rsv_ld(A_ROD_TWIST + root_child * 6u);
+      d_root = RodSV6(vl - tw_r.l, aw - tw_r.a);
+      has_anc = true;
+      if (dot(d_root.l, d_root.l) + dot(d_root.a, d_root.a) > 1.0e-12) { touched = true; }
+    }
+${hasClosures ? '    if (rod_s_apply_world_clamps(a, tw_state)) { touched = true; max_j = j_end - 1u; }\n' : ''}    if (!touched) { continue; }
+    if (ROD_SLEEP_ON == 1u && art[A_ROD_SLP + a * 2u + 1u] > 0.5) {
+      art[A_ROD_SLP + a * 2u] = 0.0;
+      art[A_ROD_SLP + a * 2u + 1u] = 0.0;
+      art[A_SLP + (NB + NA + a) * 4u] = 0.0;
+      art[A_SLP + (NB + NA + a) * 4u + 1u] = 0.0;
+    }
+    for (var j = j_start; j <= max_j; j = j + 1u) {
+      let child = statU[RU_JOINT + j * 8u + 3u];
+      rsv_st(A_ROD_EXTRA + child * 12u, rsv_zero());
+    }
+    var carry_for: i32 = -1;
+    var carry_p = rsv_zero();
+    for (var jj = max_j + 1u; jj > j_start; jj = jj - 1u) {
+      let j = jj - 1u;
+      let parent = i32(statU[RU_JOINT + j * 8u + 2u]) - 1;
+      let child = statU[RU_JOINT + j * 8u + 3u];
+      let dc = statU[RU_JOINT + j * 8u + 5u];
+      let csb = statU[RU_SB + child];
+      let rec_base = A_ROD_REC + j * 148u;
+      let ex_c = A_ROD_EXTRA + child * 12u;
+      let imp_v = rsv_load_clear_imp(csb, child, it);
+      var p_v = RodSV6(-imp_v.l, -imp_v.a);
+      if (carry_for == i32(child)) { p_v = rsv_add(p_v, carry_p); carry_for = -1; }
+      p_v = rsv_add(p_v, rsv_ld(ex_c));
+      if (dc > 0u) { rsv_st(ex_c + 6u, rsv_mul(rec_base + 36u, p_v)); }
+      if (parent >= 0) {
+        let p_up = rsv_mul(rec_base, p_v);
+        let p_j = i32(statU[RU_JOINT + j * 8u + 1u]) - 1;
+        let sub_end = statU[RU_JOINT + j * 8u + 7u];
+        let sole = (p_j >= 0) && (j == u32(p_j) + 1u) && (sub_end == statU[RU_JOINT + u32(p_j) * 8u + 7u]);
+        if (sole) { carry_for = parent; carry_p = p_up; }
+        else { let ep = A_ROD_EXTRA + u32(parent) * 12u; rsv_st(ep, rsv_add(rsv_ld(ep), p_up)); }
+      }
+    }
+    var prev_child: i32 = -1;
+    var prev_d = rsv_zero();
+    for (var j = j_start; j < j_end; j = j + 1u) {
+      let parent = i32(statU[RU_JOINT + j * 8u + 2u]) - 1;
+      let child = statU[RU_JOINT + j * 8u + 3u];
+      let csb = statU[RU_SB + child];
+      let dc = statU[RU_JOINT + j * 8u + 5u];
+      let sub_end = statU[RU_JOINT + j * 8u + 7u];
+      let is_branch = (sub_end > j) && (statU[RU_JOINT + (j + 1u) * 8u + 7u] < sub_end);
+      let rec_base = A_ROD_REC + j * 148u;
+      let ex_c = A_ROD_EXTRA + child * 12u;
+      var d_c = rsv_zero();
+      if (parent < 0 && has_anc) {
+        d_c = d_root;
+      } else {
+        var w_v = rsv_zero();
+        if (dc > 0u && j <= max_j) { w_v = rsv_ld(ex_c + 6u); }
+        if (parent >= 0) {
+          var d_par = prev_d;
+          if (parent != prev_child) { d_par = rsv_ld(A_ROD_ACC + u32(parent) * 48u + 36u); }
+          d_c = rsv_add(rsv_mulT(rec_base, d_par), w_v);
+        } else {
+          d_c = w_v;
+        }
+      }
+      prev_child = i32(child);
+      prev_d = d_c;
+      if (is_branch) { rsv_st(A_ROD_ACC + child * 48u + 36u, d_c); }
+      let tw_c = A_ROD_TWIST + child * 6u;
+      let v_new = rsv_add(rsv_ld(tw_c), d_c);
+      rsv_st(tw_c, v_new);
+      tw[csb * 2u] = vec4f(v_new.l, 0.0);
+      tw[csb * 2u + 1u] = vec4f(v_new.a, 0.0);
+    }
+  }`
+      }
+}
+`
+    );
+  }
 
   const useChunkScan = useSg32 && (C?.ROD_CHUNK_ON ?? 0) === 1 && (C?.ROD_NCHUNK ?? 0) > 0;
   if (useSg32) {

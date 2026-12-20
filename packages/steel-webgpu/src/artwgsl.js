@@ -4,7 +4,22 @@
 // (t_com, f); parent/child exchange goes through point shifts. Steel's propagation response:
 // per-step factorization with implicit drives in D, exact link responses with the
 // joint split, and impulse propagation after each colored sweep.
-export const ART = /* wgsl */ `
+// Minimal sleep & art-buffer helpers for scenes with zero tree articulations (NA == 0).
+export const ART_MIN = /* wgsl */ `
+fn body_node(b: i32) -> i32 {
+  if (b < 0) { return -1; }
+  let k = body_kind(b);
+  if (k == 1u) { return b; }
+  if (k == 2u || k == 3u) { return i32(NB) + body_art(b); }
+  if (k == 4u) { return i32(NB + NA) + body_art(b); }
+  return -1;
+}
+fn node_asleep(n: i32) -> bool { return SLEEP == 1u && n >= 0 && art[A_SLP + u32(n) * 4u + 1u] > 0.5; }
+fn ld3(o: u32) -> vec3f { return vec3f(art[o], art[o + 1u], art[o + 2u]); }
+fn st3(o: u32, v: vec3f) { art[o] = v.x; art[o + 1u] = v.y; art[o + 2u] = v.z; }
+`;
+
+const ART_ACCESS_CORE = /* wgsl */ `
 const LB: u32 = 268u;      // floats per link block in art[] (room for JM = 6)
 const L_S: u32 = 0u;       // JM motion columns
 const L_U: u32 = 36u;      // U = I^A S
@@ -96,6 +111,10 @@ fn add_shifted_inertia(o: u32, A: mat3x3f, B: mat3x3f, C: mat3x3f, r: vec3f) {
   stm(o + 18u, ldm(o + 18u) + C);
 }
 
+fn link_rot(l: u32) -> vec4f { return vec4f(ld3(lo(l) + L_ROT), art[lo(l) + L_ROT + 3u]); }
+`;
+
+const ART_FK = /* wgsl */ `
 // Link poses, COMs and world motion subspaces.
 fn art_fk(a: u32) {
   let ai = art_info(a);
@@ -187,9 +206,11 @@ fn art_fk(a: u32) {
     }
   }
 }
+`;
 
-fn link_rot(l: u32) -> vec4f { return vec4f(ld3(lo(l) + L_ROT), art[lo(l) + L_ROT + 3u]); }
+const ART_BASE = ART_ACCESS_CORE + ART_FK;
 
+const ART_FACTOR_ONLY = /* wgsl */ `
 // Inverse of the leading n x n block of an SPD JM x JM matrix (Gauss-Jordan, row-major).
 fn inv_spd(D: ptr<function, array<f32, 36>>, n: u32) -> array<f32, 36> {
   var Di: array<f32, 36>;
@@ -429,7 +450,9 @@ fn art_factor(a: u32) {
     }
   }
 }
+`;
 
+const ART_RESP_ONLY = /* wgsl */ `
 // Response of link 'target' to a spatial impulse F (or a generalized impulse tau at
 // local dof td of path link tl): returns the target's spatial velocity change and fills
 // ub (joint biases u along the path) for the split term. Only the root path moves the target.
@@ -578,7 +601,9 @@ fn dof_hinv(l: u32, r: u32) -> f32 {
   var ub: array<f32, PD>;
   return path_test(l, sv0(), i32(l), r, 1.0, &ub, &path, np).dqd_t;
 }
+`;
 
+const ART_DENSE = /* wgsl */ `
 
 // Dense (generalized) rows for same-articulation contacts, as Steel's dense family:
 // J over the articulation's dofs and Y = H^-1 J^T, solved with exact Gauss-Seidel.
@@ -689,7 +714,9 @@ fn art_solve_gen(a: u32, tau: ptr<function, array<f32, NDA>>, out: ptr<function,
     dvs[k] = dv;
   }
 }
+`;
 
+const ART_SPARSE_CHOL = /* wgsl */ `
 // Sparse kinematic-tree mass assembly and fill-free reverse Cholesky factorization (H = L^T L).
 // Exploits the kinematic tree parent[j] so assembly, factorization, and triangular solves skip
 // all zero off-branch entries without fill-in.
@@ -872,3 +899,15 @@ fn art_cholesky_solve_sparse(
   }
 }
 `;
+
+const ART_FACTOR = ART_FACTOR_ONLY + ART_RESP_ONLY;
+
+export const ART_ACCESS = ART_ACCESS_CORE;
+export const ART_SOLVE = ART_BASE;
+export const ART_PREPARE_PRE = ART_ACCESS_CORE + ART_FK + ART_FACTOR_ONLY;
+export const ART_PREPARE_RESP = ART_ACCESS_CORE + ART_RESP_ONLY;
+export const ART_PREPARE_DENSE = ART_ACCESS_CORE + ART_DENSE;
+export function artPrepareWGSL(hasDense) {
+  return hasDense ? ART_BASE + ART_FACTOR + ART_DENSE : ART_BASE + ART_FACTOR;
+}
+export const ART = ART_BASE + ART_FACTOR + ART_DENSE + ART_SPARSE_CHOL;

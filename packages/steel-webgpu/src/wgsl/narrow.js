@@ -1,5 +1,5 @@
-import { HEADER, MATH, BODY } from './common.js';
-import { sdfWGSL, sdfCoreWGSL, sdfReductionBinsWGSL } from './sdf.js';
+import { HEADER, BODY } from './common.js';
+import { sdfWGSL, sdfCoreWGSL, sdfLayoutConstsWGSL, sdfReductionBinsWGSL } from './sdf.js';
 
 const COMBINE_WGSL = /* wgsl */ `
 // 0 average, 1 min, 2 multiply, 3 max.
@@ -12,13 +12,224 @@ fn combine(a: f32, b: f32, mode: u32) -> f32 {
 `;
 
 export function narrowWGSL(C) {
+  const hasHulls = (C.HAS_HULLS ?? 1) === 1;
+  const hasPrim = (C.HAS_PRIM ?? 1) === 1;
+  const hasLargeHull = hasHulls && (C.HAS_LARGE_HULL ?? 1) === 1;
+  const needSdfFallback = (C.SDF_NEED_FALLBACK ?? 1) === 1;
   const uses = C.HAS_SDF ? ['statF', 'statU', 'poses', 'counters', 'pairs', 'contacts', 'sched'] : ['statF', 'statU', 'poses', 'counters', 'pairs', 'contacts'];
   return (
     (C.SG ? 'enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n' : '') +
     HEADER(C, uses) +
     BODY +
     /* wgsl */ `
+const NLANE: u32 = ${C.HAS_SDF ? 64 : 32}u;
+const GT_PLANE: u32 = 1u;
+const GT_SPHERE: u32 = 3u;
+const GT_CAPSULE: u32 = 4u;
+const GT_CYL: u32 = 6u;
+const GT_BOX: u32 = 7u;
+const GT_MESH: u32 = 8u;
+const GT_CONE: u32 = 9u;
+const GT_CONVEX: u32 = 10u;
 
+fn geo_type(s: u32) -> u32 { return u32(statF[SF_SHAPE + s * 7u + 6u].x); }
+fn shape_prim(s: u32) -> vec4f { return statF[SF_SHAPE + s * 7u + 3u]; }  // kind (0 hull, 1 sphere, 2 capsule, 4 plane), radius, half height
+
+// 0 average, 1 min, 2 multiply, 3 max.
+fn combine(a: f32, b: f32, mode: u32) -> f32 {
+  if (mode == 1u) { return min(a, b); }
+  if (mode == 2u) { return a * b; }
+  if (mode == 3u) { return max(a, b); }
+  return 0.5 * (a + b);
+}
+
+fn emit(sa: u32, sb: u32, p: vec3f, n: vec3f, phi: f32, key: u32) {
+  let ba = i32(statF[SF_SHAPE + sa * 7u].x);
+  let bb = i32(statF[SF_SHAPE + sb * 7u].x);
+  // Pair materials by Steel's friction_combine (mu, torsional, rolling) and restitution_combine.
+  let ma = statF[SF_SHAPE + sa * 7u + 4u]; let mb = statF[SF_SHAPE + sb * 7u + 4u];
+  let mu = combine(statF[SF_SHAPE + sa * 7u].z, statF[SF_SHAPE + sb * 7u].z, FRICTION_COMBINE);
+  // Angular coefficients: articulated contacts combine them under enable_torsional_rolling_friction;
+  // free-body contacts take the larger of the shapes' steel:condim >= 4 (spin) / 6 (rolling) values.
+  let art_c = (ba >= 0 && body_kind(ba) >= 2u) || (bb >= 0 && body_kind(bb) >= 2u);
+  var mt = 0.0; var mr = 0.0;
+  if (art_c) {
+    if (ANG_ART == 1u) { mt = combine(ma.y, mb.y, FRICTION_COMBINE); mr = combine(ma.z, mb.z, FRICTION_COMBINE); }
+  } else {
+    mt = max(select(0.0, ma.y, ma.w >= 4.0), select(0.0, mb.y, mb.w >= 4.0));
+    mr = max(select(0.0, ma.z, ma.w >= 6.0), select(0.0, mb.z, mb.w >= 6.0));
+    if (F_FR_MUT >= 0.0) { mt = F_FR_MUT; }
+    if (F_FR_MUR >= 0.0) { mr = F_FR_MUR; }
+  }
+  // Contact torsion radius (articulated contacts only): the larger of the two shapes'.
+  let tr = select(0.0, max(statF[SF_SHAPE + sa * 7u + 3u].w, statF[SF_SHAPE + sb * 7u + 3u].w), art_c);
+  let mat = vec3f(combine(clamp(ma.x, 0.0, 1.0), clamp(mb.x, 0.0, 1.0), RESTITUTION_COMBINE), mt, mr);
+  var a = ba; var b = bb; var nn = n;
+  var shape_mu = vec2f(statF[SF_SHAPE + sa * 7u].z, statF[SF_SHAPE + sb * 7u].z);
+  if (a > b) { a = bb; b = ba; nn = -n; shape_mu = shape_mu.yx; }
+  let k = atomicAdd(&counters[1], 1u);
+  if (k >= MAXC) { return; }
+  contacts[MAXC * 5u + k] = vec4f(shape_mu, 0.0, 0.0);
+  contacts[k * 5u] = vec4f(p, phi);
+  contacts[k * 5u + 1u] = vec4f(nn, mu);
+  contacts[k * 5u + 2u] = vec4f(f32(a), f32(b), f32(key & 0xffffu), f32(key >> 16u));
+  contacts[k * 5u + 3u] = vec4f(mat, tr);  // restitution, torsional, rolling, torsion radius
+  // Contact compliance (contact_compliance): shapes' ke in series, kd summed.
+  let ka = statF[SF_SHAPE + sa * 7u + 5u].x; let kb = statF[SF_SHAPE + sb * 7u + 5u].x;
+  let kc = select(0.0, ka * kb / (ka + kb), ka > 0.0 && kb > 0.0);
+  // Reduction groups of the A and B shapes (body-pair contact reduction).
+  var ga = statF[SF_SHAPE + sa * 7u + 5u].z; var gb = statF[SF_SHAPE + sb * 7u + 5u].z;
+  if (ba > bb) { let t = ga; ga = gb; gb = t; }
+  contacts[k * 5u + 4u] = vec4f(kc, statF[SF_SHAPE + sa * 7u + 5u].y + statF[SF_SHAPE + sb * 7u + 5u].y, ga, gb);
+}
+
+var<workgroup> wflag: u32;
+
+// Make a value every lane computes identically provably uniform for barriers.
+fn uniform_bool(lane: u32, b: bool) -> bool {
+  if (lane == 0u) { wflag = select(0u, 1u, b); }
+  return workgroupUniformLoad(&wflag) != 0u;
+}
+${
+  hasPrim
+    ? `
+// Newton's collide_sphere_sphere on core points p1, p2: distance, contact point, normal.
+fn sphere_sphere(p1: vec3f, r1: f32, p2: vec3f, r2: f32) -> array<vec4f, 2> {
+  let dv = p2 - p1;
+  let l = length(dv);
+  let n = select(dv / l, vec3f(1.0, 0.0, 0.0), l == 0.0);
+  let d = l - (r1 + r2);
+  return array<vec4f, 2>(vec4f(p1 + n * (r1 + 0.5 * d), d), vec4f(n, 0.0));
+}
+
+// Sphere/capsule pairs (sphere first): Newton's collide_sphere_sphere, collide_sphere_capsule and
+// collide_capsule_capsule (two contacts only for exactly parallel capsules).
+fn prim_prim(sa: u32, sb: u32, pa: vec3f, qa: vec4f, pb: vec3f, qb: vec4f, thresh: f32) {
+  let A = statF[SF_SHAPE + sa * 7u + 6u]; let B = statF[SF_SHAPE + sb * 7u + 6u];
+  let ua = qrot(qa, vec3f(0.0, 0.0, A.z)); let ub = qrot(qb, vec3f(0.0, 0.0, B.z));
+  let base = hash_u32(sa * 7919u + sb * 104729u);
+  var c: array<array<vec4f, 2>, 2>;
+  var nc = 1u;
+  if (u32(A.x) == GT_SPHERE) {
+    let a = pb - ub; let ab = (pb + ub) - a;
+    c[0] = sphere_sphere(pa, A.y, a + clamp(dot(pa - a, ab) / (dot(ab, ab) + 1e-6), 0.0, 1.0) * ab, B.y);
+  } else {
+    let dif = pa - pb;
+    let ma = dot(ua, ua); let mb = -dot(ua, ub); let mc = dot(ub, ub);
+    let u = -dot(ua, dif); let v = dot(ub, dif);
+    let det = ma * mc - mb * mb;
+    if (abs(det) >= 1e-15) {
+      let inv_det = 1.0 / det;
+      var x1 = (mc * u - mb * v) * inv_det; var x2 = (ma * v - mb * u) * inv_det;
+      if (x1 > 1.0) { x1 = 1.0; x2 = (v - mb) / mc; } else if (x1 < -1.0) { x1 = -1.0; x2 = (v + mb) / mc; }
+      if (x2 > 1.0) { x2 = 1.0; x1 = clamp((u - mb) / ma, -1.0, 1.0); } else if (x2 < -1.0) { x2 = -1.0; x1 = clamp((u + mb) / ma, -1.0, 1.0); }
+      c[0] = sphere_sphere(pa + ua * x1, A.y, pb + ub * x2, B.y);
+    } else {
+      c[0] = sphere_sphere(pa + ua, A.y, pb + ub * clamp((v - mb) / mc, -1.0, 1.0), B.y);
+      c[1] = sphere_sphere(pa - ua, A.y, pb + ub * clamp((v + mb) / mc, -1.0, 1.0), B.y);
+      c[1][1] = c[0][1];
+      nc = 2u;
+    }
+  }
+  for (var i = 0u; i < nc; i++) {
+    if (c[i][0].w <= thresh) { emit(sa, sb, c[i][0].xyz, c[0][1].xyz, c[i][0].w, hash_u32(base ^ (i * 977u + 13u))); }
+  }
+}
+`
+    : ''
+}
+// Plane (shape pl, normal = its local z) against sphere, capsule, box or cylinder os: Newton's
+// analytic routines (collide_plane_sphere/capsule/box/cylinder). flip when the plane is shape B.
+fn plane_contacts(pl: u32, os: u32, pp: vec3f, pq: vec4f, op: vec3f, oq: vec4f, thresh: f32, flip: bool) {
+  let n = qrot(pq, vec3f(0.0, 0.0, 1.0));
+  let sa = select(pl, os, flip); let sb = select(os, pl, flip);
+  let nab = select(n, -n, flip);
+  let base = hash_u32(sa * 7919u + sb * 104729u);
+  let g = statF[SF_SHAPE + os * 7u + 6u];
+  let gt = u32(g.x);
+  var d = array<f32, 4>(1e30, 1e30, 1e30, 1e30);
+  var x: array<vec3f, 4>;
+  var nc = 0u;
+  if (gt == GT_SPHERE || gt == GT_CAPSULE) {
+    let u = qrot(oq, vec3f(0.0, 0.0, g.z));
+    for (var i = 0u; i < select(2u, 1u, gt == GT_SPHERE); i++) {
+      let e = op + select(u, -u, i == 1u);
+      d[i] = dot(n, e - pp) - g.y; x[i] = e - n * (g.y + 0.5 * d[i]);
+    }
+    nc = select(2u, 1u, gt == GT_SPHERE);
+  }${
+    hasHulls
+      ? ` else if (gt == GT_BOX) {
+    // The four deepest corners within the margin.
+    let cd0 = dot(op - pp, n);
+    var worst = 0u;
+    let rot = qmat(oq);
+    for (var i = 0u; i < 8u; i++) {
+      let c = rot * vec3f(select(-g.y, g.y, (i & 1u) != 0u), select(-g.z, g.z, (i & 2u) != 0u), select(-g.w, g.w, (i & 4u) != 0u));
+      let cd = cd0 + dot(n, c);
+      if (cd > thresh) { continue; }
+      let cp = c + op - 0.5 * n * cd;
+      if (nc < 4u) {
+        d[nc] = cd; x[nc] = cp;
+        if (nc == 0u || cd > d[worst]) { worst = nc; }
+        nc++;
+      } else if (cd < d[worst]) {
+        d[worst] = cd; x[worst] = cp;
+        worst = 0u;
+        for (var k = 1u; k < 4u; k++) { if (d[k] > d[worst]) { worst = k; } }
+      }
+    }
+  } else if (gt == GT_CYL) {
+    // Deepest rim point, then three cap points (within 22.5 deg of upright) or the opposite rim
+    // and the cap's side point (rolling).
+    var ax = qrot(oq, vec3f(0.0, 0.0, 1.0));
+    var dna = dot(n, ax);
+    if (dna > 0.0) { ax = -ax; dna = -dna; }
+    let cap = op + ax * g.z;
+    var pa = -n + ax * dna;
+    let l2 = dot(pa, pa);
+    let has = l2 > 1e-10;
+    if (has) { pa = pa * (1.0 / sqrt(l2)); }
+    let flat = -dna >= 0.9238795325112867;
+    var pf = vec3f(0.0);
+    if (flat || !has) {
+      var rf = vec3f(1.0, 0.0, 0.0);
+      if (abs(dot(ax, rf)) > 0.9) { rf = vec3f(0.0, 1.0, 0.0); }
+      pf = normalize(rf - ax * dot(ax, rf));
+    }
+    let dp = select(pf, pa, has);
+    let dpt = cap + dp * g.y;
+    d[0] = dot(dpt - pp, n); x[0] = dpt - n * (d[0] * 0.5);
+    nc = 1u;
+    let mt = 0.01 * max(g.y, g.z);
+    var cand: array<vec3f, 3>;
+    var ncand = 0u;
+    if (flat) {
+      let u = pf * g.y; let v = cross(ax, pf) * g.y;
+      cand[0] = cap + u; cand[1] = cap - 0.5 * u + 0.8660254 * v; cand[2] = cap - 0.5 * u - 0.8660254 * v;
+      ncand = 3u;
+    } else {
+      let u = dp * g.y; let v = cross(ax, dp) * g.y;
+      cand[0] = op - ax * g.z + u;
+      let dpv = dot(cap + v - pp, n); let dnv = dot(cap - v - pp, n);
+      cand[1] = select(cap - v, cap + v, dpv <= dnv);
+      ncand = 2u;
+    }
+    for (var k = 0u; k < ncand; k++) {
+      let dk = dot(cand[k] - pp, n);
+      let pk = cand[k] - n * (dk * 0.5);
+      if (nc < 4u && dot(pk - x[0], pk - x[0]) > mt * mt) { d[nc] = dk; x[nc] = pk; nc++; }
+    }
+  }`
+      : ''
+  }
+  for (var i = 0u; i < nc; i++) {
+    if (d[i] <= thresh) { emit(sa, sb, x[i], nab, d[i], hash_u32(base ^ (i + 7u))); }
+  }
+}
+${
+  hasHulls
+    ? `
 fn hv(h: u32, i: u32) -> vec3f { return statF[SF_VERTS + statU[SU_HULL + h * 4u] + i].xyz; }
 fn hnv(h: u32) -> u32 { return statU[SU_HULL + h * 4u + 1u]; }
 fn hfo(h: u32) -> u32 { return statU[SU_HULL + h * 4u + 2u]; }
@@ -188,57 +399,9 @@ fn edge_query(ha: u32, hb: u32, rq: vec4f, t: vec3f, lane: u32) -> EdgeQ {
   return best;
 }
 
-// 0 average, 1 min, 2 multiply, 3 max.
-fn combine(a: f32, b: f32, mode: u32) -> f32 {
-  if (mode == 1u) { return min(a, b); }
-  if (mode == 2u) { return a * b; }
-  if (mode == 3u) { return max(a, b); }
-  return 0.5 * (a + b);
-}
-
-fn emit(sa: u32, sb: u32, p: vec3f, n: vec3f, phi: f32, key: u32) {
-  let ba = i32(statF[SF_SHAPE + sa * 7u].x);
-  let bb = i32(statF[SF_SHAPE + sb * 7u].x);
-  // Pair materials by Steel's friction_combine (mu, torsional, rolling) and restitution_combine.
-  let ma = statF[SF_SHAPE + sa * 7u + 4u]; let mb = statF[SF_SHAPE + sb * 7u + 4u];
-  let mu = combine(statF[SF_SHAPE + sa * 7u].z, statF[SF_SHAPE + sb * 7u].z, FRICTION_COMBINE);
-  // Angular coefficients: articulated contacts combine them under enable_torsional_rolling_friction;
-  // free-body contacts take the larger of the shapes' steel:condim >= 4 (spin) / 6 (rolling) values.
-  let art_c = (ba >= 0 && body_kind(ba) >= 2u) || (bb >= 0 && body_kind(bb) >= 2u);
-  var mt = 0.0; var mr = 0.0;
-  if (art_c) {
-    if (ANG_ART == 1u) { mt = combine(ma.y, mb.y, FRICTION_COMBINE); mr = combine(ma.z, mb.z, FRICTION_COMBINE); }
-  } else {
-    mt = max(select(0.0, ma.y, ma.w >= 4.0), select(0.0, mb.y, mb.w >= 4.0));
-    mr = max(select(0.0, ma.z, ma.w >= 6.0), select(0.0, mb.z, mb.w >= 6.0));
-    if (F_FR_MUT >= 0.0) { mt = F_FR_MUT; }
-    if (F_FR_MUR >= 0.0) { mr = F_FR_MUR; }
-  }
-  // Contact torsion radius (articulated contacts only): the larger of the two shapes'.
-  let tr = select(0.0, max(statF[SF_SHAPE + sa * 7u + 3u].w, statF[SF_SHAPE + sb * 7u + 3u].w), art_c);
-  let mat = vec3f(combine(clamp(ma.x, 0.0, 1.0), clamp(mb.x, 0.0, 1.0), RESTITUTION_COMBINE), mt, mr);
-  var a = ba; var b = bb; var nn = n;
-  var shape_mu = vec2f(statF[SF_SHAPE + sa * 7u].z, statF[SF_SHAPE + sb * 7u].z);
-  if (a > b) { a = bb; b = ba; nn = -n; shape_mu = shape_mu.yx; }
-  let k = atomicAdd(&counters[1], 1u);
-  if (k >= MAXC) { return; }
-  contacts[MAXC * 5u + k] = vec4f(shape_mu, 0.0, 0.0);
-  contacts[k * 5u] = vec4f(p, phi);
-  contacts[k * 5u + 1u] = vec4f(nn, mu);
-  contacts[k * 5u + 2u] = vec4f(f32(a), f32(b), f32(key & 0xffffu), f32(key >> 16u));
-  contacts[k * 5u + 3u] = vec4f(mat, tr);  // restitution, torsional, rolling, torsion radius
-  // Contact compliance (contact_compliance): shapes' ke in series, kd summed.
-  let ka = statF[SF_SHAPE + sa * 7u + 5u].x; let kb = statF[SF_SHAPE + sb * 7u + 5u].x;
-  let kc = select(0.0, ka * kb / (ka + kb), ka > 0.0 && kb > 0.0);
-  // Reduction groups of the A and B shapes (body-pair contact reduction).
-  var ga = statF[SF_SHAPE + sa * 7u + 5u].z; var gb = statF[SF_SHAPE + sb * 7u + 5u].z;
-  if (ba > bb) { let t = ga; ga = gb; gb = t; }
-  contacts[k * 5u + 4u] = vec4f(kc, statF[SF_SHAPE + sa * 7u + 5u].y + statF[SF_SHAPE + sb * 7u + 5u].y, ga, gb);
-}
-
-const NLANE: u32 = ${C.HAS_SDF ? 64 : 32}u;
-
-// Hull support point along d (hull frame), computed across the workgroup/subgroup.
+${
+  hasLargeHull
+    ? `// Hull support point along d (hull frame), computed across the workgroup/subgroup.
 ${
   C.SG && !C.HAS_SDF
     ? `fn sup_lane(h: u32, d: vec3f, lane: u32) -> vec3f {
@@ -332,9 +495,9 @@ fn mpr(ha: u32, hb: u32, rq: vec4f, t: vec3f, r: f32, lane: u32) -> vec4f {
   if (d1 < 0.0) { return none; }
   return vec4f(n, d1);
 }
-
-fn shape_prim(s: u32) -> vec4f { return statF[SF_SHAPE + s * 7u + 3u]; }  // kind (0 hull, 1 sphere, 2 capsule, 4 plane), radius, half height
-
+`
+    : ''
+}
 fn closest_seg(a0: vec3f, a1: vec3f, b0: vec3f, b1: vec3f) -> array<vec3f, 2> {
   let d1 = a1 - a0; let d2 = b1 - b0; let r = a0 - b0;
   let a = dot(d1, d1); let e = dot(d2, d2); let f = dot(d2, r);
@@ -354,136 +517,9 @@ fn closest_seg(a0: vec3f, a1: vec3f, b0: vec3f, b1: vec3f) -> array<vec3f, 2> {
   }
   return array<vec3f, 2>(a0 + d1 * s, b0 + d2 * t);
 }
-
-// Newton's collide_sphere_sphere on core points p1, p2: distance, contact point, normal.
-fn sphere_sphere(p1: vec3f, r1: f32, p2: vec3f, r2: f32) -> array<vec4f, 2> {
-  let dv = p2 - p1;
-  let l = length(dv);
-  let n = select(dv / l, vec3f(1.0, 0.0, 0.0), l == 0.0);
-  let d = l - (r1 + r2);
-  return array<vec4f, 2>(vec4f(p1 + n * (r1 + 0.5 * d), d), vec4f(n, 0.0));
-}
-
-// Sphere/capsule pairs (sphere first): Newton's collide_sphere_sphere, collide_sphere_capsule and
-// collide_capsule_capsule (two contacts only for exactly parallel capsules).
-fn prim_prim(sa: u32, sb: u32, pa: vec3f, qa: vec4f, pb: vec3f, qb: vec4f, thresh: f32) {
-  let A = statF[SF_SHAPE + sa * 7u + 6u]; let B = statF[SF_SHAPE + sb * 7u + 6u];
-  let ua = qrot(qa, vec3f(0.0, 0.0, A.z)); let ub = qrot(qb, vec3f(0.0, 0.0, B.z));
-  let base = hash_u32(sa * 7919u + sb * 104729u);
-  var c: array<array<vec4f, 2>, 2>;
-  var nc = 1u;
-  if (u32(A.x) == GT_SPHERE) {
-    let a = pb - ub; let ab = (pb + ub) - a;
-    c[0] = sphere_sphere(pa, A.y, a + clamp(dot(pa - a, ab) / (dot(ab, ab) + 1e-6), 0.0, 1.0) * ab, B.y);
-  } else {
-    let dif = pa - pb;
-    let ma = dot(ua, ua); let mb = -dot(ua, ub); let mc = dot(ub, ub);
-    let u = -dot(ua, dif); let v = dot(ub, dif);
-    let det = ma * mc - mb * mb;
-    if (abs(det) >= 1e-15) {
-      let inv_det = 1.0 / det;
-      var x1 = (mc * u - mb * v) * inv_det; var x2 = (ma * v - mb * u) * inv_det;
-      if (x1 > 1.0) { x1 = 1.0; x2 = (v - mb) / mc; } else if (x1 < -1.0) { x1 = -1.0; x2 = (v + mb) / mc; }
-      if (x2 > 1.0) { x2 = 1.0; x1 = clamp((u - mb) / ma, -1.0, 1.0); } else if (x2 < -1.0) { x2 = -1.0; x1 = clamp((u + mb) / ma, -1.0, 1.0); }
-      c[0] = sphere_sphere(pa + ua * x1, A.y, pb + ub * x2, B.y);
-    } else {
-      c[0] = sphere_sphere(pa + ua, A.y, pb + ub * clamp((v - mb) / mc, -1.0, 1.0), B.y);
-      c[1] = sphere_sphere(pa - ua, A.y, pb + ub * clamp((v + mb) / mc, -1.0, 1.0), B.y);
-      c[1][1] = c[0][1];
-      nc = 2u;
-    }
-  }
-  for (var i = 0u; i < nc; i++) {
-    if (c[i][0].w <= thresh) { emit(sa, sb, c[i][0].xyz, c[0][1].xyz, c[i][0].w, hash_u32(base ^ (i * 977u + 13u))); }
-  }
-}
-
-// Plane (shape pl, normal = its local z) against sphere, capsule, box or cylinder os: Newton's
-// analytic routines (collide_plane_sphere/capsule/box/cylinder). flip when the plane is shape B.
-fn plane_contacts(pl: u32, os: u32, pp: vec3f, pq: vec4f, op: vec3f, oq: vec4f, thresh: f32, flip: bool) {
-  let n = qrot(pq, vec3f(0.0, 0.0, 1.0));
-  let sa = select(pl, os, flip); let sb = select(os, pl, flip);
-  let nab = select(n, -n, flip);
-  let base = hash_u32(sa * 7919u + sb * 104729u);
-  let g = statF[SF_SHAPE + os * 7u + 6u];
-  let gt = u32(g.x);
-  var d = array<f32, 4>(1e30, 1e30, 1e30, 1e30);
-  var x: array<vec3f, 4>;
-  var nc = 0u;
-  if (gt == GT_SPHERE || gt == GT_CAPSULE) {
-    let u = qrot(oq, vec3f(0.0, 0.0, g.z));
-    for (var i = 0u; i < select(2u, 1u, gt == GT_SPHERE); i++) {
-      let e = op + select(u, -u, i == 1u);
-      d[i] = dot(n, e - pp) - g.y; x[i] = e - n * (g.y + 0.5 * d[i]);
-    }
-    nc = select(2u, 1u, gt == GT_SPHERE);
-  } else if (gt == GT_BOX) {
-    // The four deepest corners within the margin.
-    let cd0 = dot(op - pp, n);
-    var worst = 0u;
-    let rot = qmat(oq);
-    for (var i = 0u; i < 8u; i++) {
-      let c = rot * vec3f(select(-g.y, g.y, (i & 1u) != 0u), select(-g.z, g.z, (i & 2u) != 0u), select(-g.w, g.w, (i & 4u) != 0u));
-      let cd = cd0 + dot(n, c);
-      if (cd > thresh) { continue; }
-      let cp = c + op - 0.5 * n * cd;
-      if (nc < 4u) {
-        d[nc] = cd; x[nc] = cp;
-        if (nc == 0u || cd > d[worst]) { worst = nc; }
-        nc++;
-      } else if (cd < d[worst]) {
-        d[worst] = cd; x[worst] = cp;
-        worst = 0u;
-        for (var k = 1u; k < 4u; k++) { if (d[k] > d[worst]) { worst = k; } }
-      }
-    }
-  } else if (gt == GT_CYL) {
-    // Deepest rim point, then three cap points (within 22.5 deg of upright) or the opposite rim
-    // and the cap's side point (rolling).
-    var ax = qrot(oq, vec3f(0.0, 0.0, 1.0));
-    var dna = dot(n, ax);
-    if (dna > 0.0) { ax = -ax; dna = -dna; }
-    let cap = op + ax * g.z;
-    var pa = -n + ax * dna;
-    let l2 = dot(pa, pa);
-    let has = l2 > 1e-10;
-    if (has) { pa = pa * (1.0 / sqrt(l2)); }
-    let flat = -dna >= 0.9238795325112867;
-    var pf = vec3f(0.0);
-    if (flat || !has) {
-      var rf = vec3f(1.0, 0.0, 0.0);
-      if (abs(dot(ax, rf)) > 0.9) { rf = vec3f(0.0, 1.0, 0.0); }
-      pf = normalize(rf - ax * dot(ax, rf));
-    }
-    let dp = select(pf, pa, has);
-    let dpt = cap + dp * g.y;
-    d[0] = dot(dpt - pp, n); x[0] = dpt - n * (d[0] * 0.5);
-    nc = 1u;
-    let mt = 0.01 * max(g.y, g.z);
-    var cand: array<vec3f, 3>;
-    var ncand = 0u;
-    if (flat) {
-      let u = pf * g.y; let v = cross(ax, pf) * g.y;
-      cand[0] = cap + u; cand[1] = cap - 0.5 * u + 0.8660254 * v; cand[2] = cap - 0.5 * u - 0.8660254 * v;
-      ncand = 3u;
-    } else {
-      let u = dp * g.y; let v = cross(ax, dp) * g.y;
-      cand[0] = op - ax * g.z + u;
-      let dpv = dot(cap + v - pp, n); let dnv = dot(cap - v - pp, n);
-      cand[1] = select(cap - v, cap + v, dpv <= dnv);
-      ncand = 2u;
-    }
-    for (var k = 0u; k < ncand; k++) {
-      let dk = dot(cand[k] - pp, n);
-      let pk = cand[k] - n * (dk * 0.5);
-      if (nc < 4u && dot(pk - x[0], pk - x[0]) > mt * mt) { d[nc] = dk; x[nc] = pk; nc++; }
-    }
-  }
-  for (var i = 0u; i < nc; i++) {
-    if (d[i] <= thresh) { emit(sa, sb, x[i], nab, d[i], hash_u32(base ^ (i + 7u))); }
-  }
-}
-
+${
+  hasPrim
+    ? `
 // Segment (sphere/capsule core, endpoints e0/e1 in hull frame, radius r) against the faces of hull h.
 fn face_query_seg(h: u32, e0: vec3f, e1: vec3f, r: f32, lane: u32) -> FaceQ {
   var best = FaceQ(-1e30, 0u);
@@ -567,16 +603,10 @@ fn seg_on_face(hs: u32, ps: u32, h: u32, f: u32, e0: vec3f, e1: vec3f, r: f32, w
     emit(sa, sb, wp + qrot(wq, mid), select(nw, -nw, flip), phi, hash_u32(base ^ (f * 131u + i * 7u + 3u)));
   }
 }
+`
+    : ''
+}
 // Newton's generic convex manifold (geometry/multicontact.py build_manifold) with its support maps.
-// Geometry: Newton type and scale; spheres and capsules use Newton's 1e-4 Minkowski core.
-const GT_PLANE: u32 = 1u;
-const GT_SPHERE: u32 = 3u;
-const GT_CAPSULE: u32 = 4u;
-const GT_CYL: u32 = 6u;
-const GT_BOX: u32 = 7u;
-const GT_MESH: u32 = 8u;
-const GT_CONE: u32 = 9u;
-const GT_CONVEX: u32 = 10u;
 const MEPS: f32 = 1e-5;
 const COS_TILT: f32 = 0.9993908270190958;
 const SIN_TILT: f32 = 0.03489949670250097;
@@ -589,7 +619,6 @@ const PENT = array<vec2f, 5>(vec2f(1.0, 0.0), vec2f(0.30901699437494745, 0.95105
 
 struct Geo { t: u32, s: vec3f, h: u32 };
 
-fn geo_type(s: u32) -> u32 { return u32(statF[SF_SHAPE + s * 7u + 6u].x); }
 fn geo(s: u32) -> Geo {
   let g = statF[SF_SHAPE + s * 7u + 6u];
   var r = Geo(u32(g.x), g.yzw, u32(statF[SF_SHAPE + s * 7u].y));
@@ -1116,15 +1145,7 @@ var<workgroup> rsep: array<f32, NLANE>;
 var<workgroup> rface: array<u32, NLANE>;
 var<workgroup> wbest: vec2f;
 var<workgroup> wedge: EdgeQ;
-var<workgroup> wflag: u32;
-var<workgroup> wseg: SegQ;
-
-// Make a value every lane computes identically provably uniform for barriers.
-fn uniform_bool(lane: u32, b: bool) -> bool {
-  if (lane == 0u) { wflag = select(0u, 1u, b); }
-  return workgroupUniformLoad(&wflag) != 0u;
-}
-
+${hasPrim ? 'var<workgroup> wseg: SegQ;\n' : ''}
 fn reduce_face(lane: u32, q: FaceQ) -> FaceQ {
   rsep[lane] = q.sep; rface[lane] = q.face;
   workgroupBarrier();
@@ -1136,29 +1157,60 @@ fn reduce_face(lane: u32, q: FaceQ) -> FaceQ {
   let r = workgroupUniformLoad(&wbest);
   return FaceQ(r.x, u32(r.y));
 }
+${
+  hasPrim
+    ? `
+// Capsule (shape c, world pose pc/qc) against hull shape h (pose wp/wq): witnesses and normal in the
+// hull frame, the manifold in the capsule's frame.
+fn capsule_generic(c: u32, h: u32, pc: vec3f, qc: vec4f, wp: vec3f, wq: vec4f, wc: vec3f, wh: vec3f, nh: vec3f, thresh: f32) {
+  if (dot(wh - wc, nh) - statF[SF_SHAPE + c * 7u + 6u].y > thresh) { return; }
+  let rq = qmul(qconj(qc), wq); let rt = qinvrot(qc, wp - pc);
+  gen_emit(c, h, geo(c), geo(h), pc, qc, rq, rt, qrot(rq, wc) + rt, qrot(rq, wh) + rt, qrot(rq, nh), thresh);
+}
+`
+    : ''
+}${
+        hasLargeHull
+          ? `
+// Large hulls: MPR's normal, reference side from face alignment.
+fn mpr_generic(sa: u32, sb: u32, ha: u32, hb: u32, pa: vec3f, qa: vec4f, rBA: vec4f, tBA: vec3f, thresh: f32, n: vec3f) {
+  var alA = -2.0;
+  for (var f = 0u; f < hnf(ha); f++) { alA = max(alA, dot(fplane(hfo(ha) + f).xyz, n)); }
+  var alB = -2.0;
+  for (var f = 0u; f < hnf(hb); f++) { alB = max(alB, -dot(qrot(rBA, fplane(hfo(hb) + f).xyz), n)); }
+  let ga = geo(sa); let gb = geo(sb);
+  let w = sup_witness(ga, gb, rBA, tBA, n, alA >= alB);
+  gen_emit(sa, sb, ga, gb, pa, qa, rBA, tBA, w[0], w[1], n, thresh);
+}
+`
+          : ''
+      }
+`
+    : ''
+}
 ${sdfWGSL(C)}
 @compute @workgroup_size(${C.HAS_SDF ? 64 : 32})
 fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lane: u32) {
   narrow_pair(wid.x, lane);
-  if (job.on) {
+${
+  hasHulls
+    ? `  if (job.on) {
     let j = job;
     gen_run(j.sa, j.sb, j.ga, j.gb, j.pa, j.qa, j.rq, j.rt, j.wa, j.wb, j.n, j.thresh);
   }
-}
+`
+    : ''
+}}
 
 fn narrow_pair(pi: u32, lane: u32) {
   let pr0 = pairs[pi];
   // Newton's pair order: shape A has the lower geometry type.
   let swp = geo_type(pr0.x) > geo_type(pr0.y);
   let sa = select(pr0.x, pr0.y, swp); let sb = select(pr0.y, pr0.x, swp);
-  let ha = u32(statF[SF_SHAPE + sa * 7u].y);
-  let hb = u32(statF[SF_SHAPE + sb * 7u].y);
   let pa = poses[P_SHAPE + sa * 2u].xyz; let qa = poses[P_SHAPE + sa * 2u + 1u];
   let pb = poses[P_SHAPE + sb * 2u].xyz; let qb = poses[P_SHAPE + sb * 2u + 1u];
   // Newton's detection margin: the shapes' gaps.
   let thresh = min(statF[SF_SHAPE + sa * 7u].w + statF[SF_SHAPE + sb * 7u].w, F_GAP_GATE);
-  let rBA = qmul(qconj(qa), qb); let tBA = qinvrot(qa, pb - pa);
-  let rAB = qconj(rBA); let tAB = qinvrot(qb, pa - pb);
   let ka = shape_prim(sa); let kb = shape_prim(sb);
   ${
     C.HAS_SDF
@@ -1180,32 +1232,45 @@ fn narrow_pair(pi: u32, lane: u32) {
         }
         return;
       }
-      sdf_vs_sdf(sa, sb, pa, qa, pb, qb, thresh, lane);
-      return;
+${needSdfFallback ? '      sdf_vs_sdf(sa, sb, pa, qa, pb, qb, thresh, lane);\n' : ''}      return;
     }
     let flip = is_mb;
-    let other_gt = select(geo_type(sb), geo_type(sa), flip);
+${
+  hasPrim
+    ? `    let other_gt = select(geo_type(sb), geo_type(sa), flip);
     if (uniform_bool(lane, other_gt == GT_SPHERE || other_gt == GT_CAPSULE)) {
       sdf_vs_sphere_capsule(sa, sb, pa, qa, pb, qb, thresh, flip, lane);
       return;
     }
-    sdf_vs_convex(sa, sb, pa, qa, pb, qb, thresh, flip, lane);
+`
+    : ''
+}    sdf_vs_convex(sa, sb, pa, qa, pb, qb, thresh, flip, lane);
     return;
   }`
       : ''
   }
   if (uniform_bool(lane, ka.x == 4.0 || kb.x == 4.0)) {
     if (lane == 0u) {
-      if (geo_type(sb) == GT_CONVEX) { hull_on_plane(sa, sb, hb, pa, pb, qb, qrot(qa, vec3f(0.0, 0.0, 1.0)), thresh, 0u); }
-      else { plane_contacts(sa, sb, pa, qa, pb, qb, thresh, false); }
-    }
+${hasHulls ? '      let hb = u32(statF[SF_SHAPE + sb * 7u].y);\n      if (geo_type(sb) == GT_CONVEX) { hull_on_plane(sa, sb, hb, pa, pb, qb, qrot(qa, vec3f(0.0, 0.0, 1.0)), thresh, 0u); }\n      else { plane_contacts(sa, sb, pa, qa, pb, qb, thresh, false); }\n' : '      plane_contacts(sa, sb, pa, qa, pb, qb, thresh, false);\n'}    }
     return;
   }
-  if (uniform_bool(lane, ka.x != 0.0 && kb.x != 0.0)) {
+${
+  hasPrim
+    ? `  if (uniform_bool(lane, ka.x != 0.0 && kb.x != 0.0)) {
     if (lane == 0u) { prim_prim(sa, sb, pa, qa, pb, qb, thresh); }
     return;
   }
-  if (uniform_bool(lane, ka.x != 0.0 || kb.x != 0.0)) {
+`
+    : ''
+}${
+      hasHulls
+        ? `  let ha = u32(statF[SF_SHAPE + sa * 7u].y);
+  let hb = u32(statF[SF_SHAPE + sb * 7u].y);
+  let rBA = qmul(qconj(qa), qb); let tBA = qinvrot(qa, pb - pa);
+  let rAB = qconj(rBA); let tAB = qinvrot(qb, pa - pb);
+${
+  hasPrim
+    ? `  if (uniform_bool(lane, ka.x != 0.0 || kb.x != 0.0)) {
     // One primitive against a hull: work in the hull's frame.
     let flip = ka.x != 0.0;
     let hs = select(sa, sb, flip); let ps = select(sb, sa, flip);
@@ -1267,7 +1332,11 @@ fn narrow_pair(pi: u32, lane: u32) {
     }
     return;
   }
-  let small = uniform_bool(lane, hnv(ha) <= 16u && hnv(hb) <= 16u);
+`
+    : ''
+}${
+            hasLargeHull
+              ? `  let small = uniform_bool(lane, hnv(ha) <= 16u && hnv(hb) <= 16u);
   var m_large = vec4f(0.0, 0.0, 1.0, -1.0);
   if (!small) {
     // Fast bounding-sphere + 6-axis OBB pre-reject before MPR / vertex buffer reads (PR #85).
@@ -1292,10 +1361,15 @@ fn narrow_pair(pi: u32, lane: u32) {
     let has_fixed = uniform_bool(lane, shape_fixed(sa) || shape_fixed(sb));
     if (!has_fixed && uniform_bool(lane, m_large.w < 0.0)) { return; }
   }
-  let fa = reduce_face(lane, face_query(ha, hb, rBA, tBA, lane, thresh));
-  if (uniform_bool(lane, fa.sep > thresh)) { return; }
-  let fb = reduce_face(lane, face_query(hb, ha, rAB, tAB, lane, thresh));
-  if (uniform_bool(lane, fb.sep > thresh)) { return; }
+`
+              : ''
+          }  var fa = FaceQ(-1e30, 0u);
+  var fb = FaceQ(-1e30, 0u);
+  for (var fs = 0u; fs < 2u; fs++) {
+    let fq_i = reduce_face(lane, face_query(select(ha, hb, fs == 1u), select(hb, ha, fs == 1u), select(rBA, rAB, fs == 1u), select(tBA, tAB, fs == 1u), lane, thresh));
+    if (uniform_bool(lane, fq_i.sep > thresh)) { return; }
+    if (fs == 0u) { fa = fq_i; } else { fb = fq_i; }
+  }
   // Fixed planar support face shortcut (uses hull_on_plane with df8a180 fix).
   let fix_a = shape_fixed(sa); let fix_b = shape_fixed(sb);
   if (uniform_bool(lane, (fix_a != fix_b) && (geo_type(select(sb, sa, fix_b)) == GT_CONVEX))) {
@@ -1320,21 +1394,25 @@ fn narrow_pair(pi: u32, lane: u32) {
     }
   }
   var eq = EdgeQ(-1e30, vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), 0u);
-  if (!small) {
+  var do_sat = true;
+${
+  hasLargeHull
+    ? `  if (!small) {
     // Face-only SAT misjudges edge contacts on large hulls; reuse MPR's normal instead, unless a face
     // axis separates the hulls better (MPR can take the far side of a thin wall in deep overlap).
+    do_sat = false;
     if (lane == 0u && m_large.w >= 0.0) {
       let n = -m_large.xyz;
       let sep = dot(n, tBA) + support_min(hb, qinvrot(rBA, n)) - support_max(ha, n);
       if (max(fa.sep, fb.sep) > sep + 1e-4) {
-        sat_generic(sa, sb, ha, hb, pa, qa, rBA, tBA, thresh, fa, fb, EdgeQ(-1e30, vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), 0u));
+        do_sat = true;
       } else {
         mpr_generic(sa, sb, ha, hb, pa, qa, rBA, tBA, thresh, n);
       }
     }
-    return;
-  }
-  if (small) {
+  } else {`
+    : '  {'
+}
     let mine = edge_query(ha, hb, rBA, tBA, lane);
     rsep[lane] = mine.sep;
     workgroupBarrier();
@@ -1348,28 +1426,10 @@ fn narrow_pair(pi: u32, lane: u32) {
     eq = workgroupUniformLoad(&wedge);
     if (uniform_bool(lane, eq.sep > thresh)) { return; }
   }
-  if (lane == 0u) { sat_generic(sa, sb, ha, hb, pa, qa, rBA, tBA, thresh, fa, fb, eq); }
-}
-
-// Capsule (shape c, world pose pc/qc) against hull shape h (pose wp/wq): witnesses and normal in the
-// hull frame, the manifold in the capsule's frame.
-fn capsule_generic(c: u32, h: u32, pc: vec3f, qc: vec4f, wp: vec3f, wq: vec4f, wc: vec3f, wh: vec3f, nh: vec3f, thresh: f32) {
-  if (dot(wh - wc, nh) - statF[SF_SHAPE + c * 7u + 6u].y > thresh) { return; }
-  let rq = qmul(qconj(qc), wq); let rt = qinvrot(qc, wp - pc);
-  gen_emit(c, h, geo(c), geo(h), pc, qc, rq, rt, qrot(rq, wc) + rt, qrot(rq, wh) + rt, qrot(rq, nh), thresh);
-}
-
-// Large hulls: MPR's normal, reference side from face alignment.
-fn mpr_generic(sa: u32, sb: u32, ha: u32, hb: u32, pa: vec3f, qa: vec4f, rBA: vec4f, tBA: vec3f, thresh: f32, n: vec3f) {
-  var alA = -2.0;
-  for (var f = 0u; f < hnf(ha); f++) { alA = max(alA, dot(fplane(hfo(ha) + f).xyz, n)); }
-  var alB = -2.0;
-  for (var f = 0u; f < hnf(hb); f++) { alB = max(alB, -dot(qrot(rBA, fplane(hfo(hb) + f).xyz), n)); }
-  let ga = geo(sa); let gb = geo(sb);
-  let w = sup_witness(ga, gb, rBA, tBA, n, alA >= alB);
-  gen_emit(sa, sb, ga, gb, pa, qa, rBA, tBA, w[0], w[1], n, thresh);
-}
-
+  if (lane == 0u && do_sat) { sat_generic(sa, sb, ha, hb, pa, qa, rBA, tBA, thresh, fa, fb, eq); }
+`
+        : ''
+    }}
 `
   );
 }
@@ -1389,7 +1449,7 @@ export function narrowSdfWGSL(C) {
     return '@compute @workgroup_size(1)\nfn main() {}\n';
   }
   return (
-    HEADER(C, ['statF', 'statU', 'poses', 'counters', 'sched']) +
+    HEADER(C, ['statF', 'statU', 'poses', 'counters', 'sched', 'scratch']) +
     sdfCoreWGSL(C) +
     'const SDF_WG: u32 = 128u;\n' +
     sdfReductionBinsWGSL('SDF_WG') +
@@ -1398,24 +1458,34 @@ var<workgroup> w_pair: vec2u;
 var<workgroup> w_q_edge: array<u32, 256>;
 var<workgroup> w_q_mid: array<f32, 256>;
 var<workgroup> w_mask4: array<atomic<u32>, 4>;
+var<workgroup> w_has_tie: atomic<u32>;
+var<workgroup> sdf_win_p: array<vec4f, 100>;
+var<workgroup> sdf_win_n: array<vec4f, 100>;
 
-fn sdf_flush_q_batch(side: u32, drain_off: u32, lane: u32) {
+// Register-only lockstep commit: each lane that offered to bin checks its 5 slots directly
+// (at most one lane matches packed local_id per slot -> zero races, zero 512-slot SRAM!).
+fn sdf_commit_wave_winner(
+  offered: bool, bin: u32, my_local_id: u32, id: u32, cp: vec3f, gap: f32, nab: vec3f, lane: u32
+) {
   workgroupBarrier();
-  if (lane < SDF_SLOTS) {
-    let packed = atomicLoad(&sdf_bins[lane]);
-    atomicStore(&sdf_bins[lane], 0u);
-    if (packed != 0u) {
-      let rank = packed >> 10u;
-      let local_id = (SDF_BLOCK - 1u) - (packed & (SDF_BLOCK - 1u));
-      let win_ei = w_q_edge[drain_off + (local_id >> 2u)];
-      let win_part = local_id & 3u;
-      let id = (side << 28u) | (win_ei << 2u) | win_part;
-      if (rank > sdf_win_rank[lane] || (rank == sdf_win_rank[lane] && id < sdf_win_key[lane])) {
-        sdf_win_rank[lane] = rank;
-        sdf_win_key[lane] = id;
+  if (offered) {
+    let base = bin * (SDF_SPATIAL_DIRS + 1u);
+    for (var d = 0u; d <= SDF_SPATIAL_DIRS; d++) {
+      let slot = base + d;
+      let packed = atomicLoad(&sdf_bins[slot]);
+      if (packed != 0u && ((SDF_BLOCK - 1u) - (packed & (SDF_BLOCK - 1u))) == my_local_id) {
+        let rank = packed >> 10u;
+        if (rank > sdf_win_rank[slot] || (rank == sdf_win_rank[slot] && id < sdf_win_key[slot])) {
+          sdf_win_rank[slot] = rank;
+          sdf_win_key[slot] = id;
+          sdf_win_p[slot] = vec4f(cp, gap);
+          sdf_win_n[slot] = vec4f(nab, 0.0);
+        }
       }
     }
   }
+  workgroupBarrier();
+  if (lane < SDF_SLOTS) { atomicStore(&sdf_bins[lane], 0u); }
   workgroupBarrier();
 }
 
@@ -1539,61 +1609,102 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lane
         var drain_off = 0u;
         while (drain_off < q_cnt) {
           let take = min(q_cnt - drain_off, SDF_WG);
+          if (lane == 0u) { atomicStore(&w_has_tie, 0u); }
+          workgroupBarrier();
+
+          var ei = 0u;
+          var owned = 0u;
+          var v0 = vec3f(0.0);
+          var v1 = vec3f(0.0);
+          var res = SdfEdgeRes(1e30, vec3f(0.0), 0u, vec2f(1e30));
+          var tie = 0.0;
+          var hit_ok = false;
+
+          var offered0 = false;
+          var bin0 = 0u;
+          var lid0 = 0u;
+          var id0 = 0u;
+          var cp0 = vec3f(0.0);
+          var nab0 = vec3f(0.0);
+
+          let dp_p = poses[P_SHAPE + dst_shape * 2u].xyz;
+          let dmat = qmat(poses[P_SHAPE + dst_shape * 2u + 1u]);
+          let pa_ref = poses[P_SHAPE + sa * 2u].xyz;
+
           if (lane < take) {
-            let ei = w_q_edge[drain_off + lane];
+            ei = w_q_edge[drain_off + lane];
             let mid = w_q_mid[drain_off + lane];
             let eo = SF_SDF_EDGES + (src_edge_off + ei) * 2u;
             let r0 = statF[eo];
             let r1 = statF[eo + 1u];
-            let owned = u32(r0.w);
-            let v0 = off + rmat * r0.xyz;
-            let v1 = off + rmat * r1.xyz;
+            owned = u32(r0.w);
+            v0 = off + rmat * r0.xyz;
+            v1 = off + rmat * r1.xyz;
             let half_len = 0.5 * length(v1 - v0);
-            let res = sdf_edge_search_m(v0, v1, mid, dst_m, prec);
+            res = sdf_edge_search_m(v0, v1, mid, dst_m, prec);
             if (res.gap <= thresh) {
-              // Reload uniform poses from L1 only on hit to minimize live registers across Brent.
-              let dp_p = poses[P_SHAPE + dst_shape * 2u].xyz;
-              let dmat = qmat(poses[P_SHAPE + dst_shape * 2u + 1u]);
-              let pa_ref = poses[P_SHAPE + sa * 2u].xyz;
-              let tie = max(0.5 * min(prec, dst_m.half_diag), 2e-5 * half_len);
-              let local_base = lane << 2u;
-
-              // Winner part
+              hit_ok = true;
+              tie = max(0.5 * min(prec, dst_m.half_diag), 2e-5 * half_len);
               if (res.endpoint == 0u || (owned & res.endpoint) != 0u) {
                 let dir = sdf_safe_unit_dir(sdf_grad_m(dst_m, res.point), res.point);
                 let outward = dmat * dir;
-                let cp = dp_p + dmat * res.point - (0.5 * res.gap) * outward;
-                let nab = select(-outward, outward, side == 1u);
-                sdf_offer_tiered(cp, nab, res.gap, local_base | res.endpoint, res.gap < inner_cut, pa_ref);
+                cp0 = dp_p + dmat * res.point - (0.5 * res.gap) * outward;
+                nab0 = select(-outward, outward, side == 1u);
+                lid0 = (lane << 2u) | res.endpoint;
+                id0 = (side << 28u) | (ei << 2u) | res.endpoint;
+                bin0 = sdf_offer_tiered_bin(cp0, nab0, res.gap, lid0, res.gap < inner_cut, pa_ref);
+                offered0 = true;
               }
-              // Tied owned endpoints (857e2bc)
-              for (var part = 1u; part <= 2u; part++) {
-                if (part == res.endpoint || (owned & part) == 0u) { continue; }
-                let ep_d = select(res.ends.y, res.ends.x, part == 1u);
-                if (!(ep_d <= res.gap + tie) || !(ep_d <= thresh)) { continue; }
-                let corner = select(v1, v0, part == 1u);
-                let dir = sdf_safe_unit_dir(sdf_grad_m(dst_m, corner), corner);
-                let outward = dmat * dir;
-                let cp = dp_p + dmat * corner - (0.5 * ep_d) * outward;
-                let nab = select(-outward, outward, side == 1u);
-                sdf_offer_tiered(cp, nab, ep_d, local_base | part, ep_d < inner_cut, pa_ref);
-              }
+              let t1 = (res.endpoint != 1u) && ((owned & 1u) != 0u) && (res.ends.x <= res.gap + tie) && (res.ends.x <= thresh);
+              let t2 = (res.endpoint != 2u) && ((owned & 2u) != 0u) && (res.ends.y <= res.gap + tie) && (res.ends.y <= thresh);
+              if (t1 || t2) { atomicStore(&w_has_tie, 1u); }
             }
           }
-          sdf_flush_q_batch(side, drain_off, lane);
+          sdf_commit_wave_winner(offered0, bin0, lid0, id0, cp0, res.gap, nab0, lane);
+
+          if (lane == 0u) { wsdf_unif = atomicLoad(&w_has_tie); }
+          if (workgroupUniformLoad(&wsdf_unif) != 0u) {
+            for (var part = 1u; part <= 2u; part++) {
+              var offered_t = false;
+              var bin_t = 0u;
+              var lid_t = 0u;
+              var id_t = 0u;
+              var cp_t = vec3f(0.0);
+              var nab_t = vec3f(0.0);
+              var ep_d = 1e30;
+              if (hit_ok && part != res.endpoint && (owned & part) != 0u) {
+                ep_d = select(res.ends.y, res.ends.x, part == 1u);
+                if (ep_d <= res.gap + tie && ep_d <= thresh) {
+                  let corner = select(v1, v0, part == 1u);
+                  let dir = sdf_safe_unit_dir(sdf_grad_m(dst_m, corner), corner);
+                  let outward = dmat * dir;
+                  cp_t = dp_p + dmat * corner - (0.5 * ep_d) * outward;
+                  nab_t = select(-outward, outward, side == 1u);
+                  lid_t = (lane << 2u) | part;
+                  id_t = (side << 28u) | (ei << 2u) | part;
+                  bin_t = sdf_offer_tiered_bin(cp_t, nab_t, ep_d, lid_t, ep_d < inner_cut, pa_ref);
+                  offered_t = true;
+                }
+              }
+              sdf_commit_wave_winner(offered_t, bin_t, lid_t, id_t, cp_t, ep_d, nab_t, lane);
+            }
+          }
           drain_off += take;
         }
         q_cnt = 0u;
       }
     }
 
-    // Lock-free deterministic merge of this workgroup's <= 100 local winners into global sched slots.
+    // Lock-free deterministic merge of this workgroup's <= 100 local winners (key + precomputed cp/nab/gap).
     if (wg_touched && lane < SDF_SLOTS) {
       let key = sdf_win_key[lane];
       if (key != 0xffffffffu) {
         let rank = sdf_win_rank[lane];
         let gpacked = ((rank + 1u) << 6u) | (SDF_CHUNKS - 1u - wid.x);
-        atomicStore(&sched[SDF_KEY_OFF + (sp * SDF_CHUNKS + wid.x) * SDF_SLOTS + lane], key);
+        let gslot = (sp * SDF_CHUNKS + wid.x) * SDF_SLOTS + lane;
+        atomicStore(&sched[SDF_KEY_OFF + gslot], key);
+        scratch[gslot * 2u] = bitcast<vec4u>(sdf_win_p[lane]);
+        scratch[gslot * 2u + 1u] = bitcast<vec4u>(sdf_win_n[lane]);
         atomicMax(&sched[SDF_SCORE_OFF + sp * SDF_SLOTS + lane], gpacked);
       }
     }
@@ -1605,28 +1716,25 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lane
 }
 
 // ---------------------------------------------------------------------------
-// Parallel MeshSDF-vs-MeshSDF contact flush (1 workgroup x 128 threads):
-//   - Reads global lock-free winners from sched[SDF_SCORE_OFF / SDF_KEY_OFF].
-//   - Deduplicates in exact Pass 1 (deepest per normal bin) -> Pass 2 (spatial extremes) order.
-//   - Evaluates all <= 100 unique winners in parallel (1 thread per contact) and batch-emits
-//     up to SDF_MAX_EMIT (64) contacts directly into craw, then resets counters[2] = 0.
+// Zero-recompute MeshSDF-vs-MeshSDF contact flush (1 workgroup x 128 threads):
+//   - Reads winning (key, cp/gap, nab) directly from sched + scratch (zero Brent/SDF recompute!).
+//   - Deduplicates in exact Pass 1 (deepest per normal bin) -> Pass 2 (spatial extremes) order
+//     and emits up to SDF_MAX_EMIT (64) contacts directly into craw, then resets counters[2] = 0.
 export function narrowSdfFlushWGSL(C) {
   if (!C.HAS_SDF) {
     return '@compute @workgroup_size(1)\nfn main() {}\n';
   }
   return (
-    HEADER(C, ['statF', 'statU', 'poses', 'counters', 'sched', 'craw']) +
+    HEADER(C, ['statF', 'statU', 'counters', 'sched', 'scratch', 'craw']) +
     BODY +
     COMBINE_WGSL +
-    sdfCoreWGSL(C) +
+    sdfLayoutConstsWGSL(C) +
     /* wgsl */ `
 var<workgroup> wf_unif: u32;
 var<workgroup> wf_pair: vec2u;
 var<workgroup> wf_slot_key: array<u32, 100>;
-var<workgroup> wf_uniq_id: array<u32, 100>;
 var<workgroup> wf_out_p: array<vec4f, 100>;
 var<workgroup> wf_out_n: array<vec4f, 100>;
-var<workgroup> wf_out_ok: array<u32, 100>;
 var<workgroup> wf_emit_src: array<u32, 64>;
 var<workgroup> wf_emit_meta: vec2u;
 
@@ -1650,84 +1758,46 @@ fn main(@builtin(local_invocation_index) lane: u32) {
     let sa = pr.x;
     let sb = pr.y;
 
-    // 1. Gather winning candidate id per reduction slot in parallel.
+    // 1. Gather winning candidate id and precomputed (cp, gap, nab) per reduction slot in parallel.
     if (lane < SDF_SLOTS) {
       let win = atomicLoad(&sched[SDF_SCORE_OFF + sp * SDF_SLOTS + lane]);
       if (win != 0u) {
         let win_wg = (SDF_CHUNKS - 1u) - (win & (SDF_CHUNKS - 1u));
-        wf_slot_key[lane] = atomicLoad(&sched[SDF_KEY_OFF + (sp * SDF_CHUNKS + win_wg) * SDF_SLOTS + lane]);
+        let gslot = (sp * SDF_CHUNKS + win_wg) * SDF_SLOTS + lane;
+        wf_slot_key[lane] = atomicLoad(&sched[SDF_KEY_OFF + gslot]);
+        wf_out_p[lane] = bitcast<vec4f>(scratch[gslot * 2u]);
+        wf_out_n[lane] = bitcast<vec4f>(scratch[gslot * 2u + 1u]);
       } else {
         wf_slot_key[lane] = 0xffffffffu;
       }
     }
     workgroupBarrier();
 
-    // 2. Deduplicate unique winning candidate ids in Pass 1 (deepest) -> Pass 2 (spatial) order.
+    // 2. Deduplicate unique winning candidate ids in Pass 1 (deepest) -> Pass 2 (spatial) order
+    //    and reserve up to SDF_MAX_EMIT slots in craw.
     if (lane == 0u) {
-      var ucnt = 0u;
+      var cnt = 0u;
       for (var emit_pass = 0u; emit_pass < 2u; emit_pass++) {
         let d_start = select(0u, 4u, emit_pass == 0u);
         let d_end = select(4u, 5u, emit_pass == 0u);
         for (var bin = 0u; bin < SDF_NORMAL_BINS; bin++) {
           for (var d = d_start; d < d_end; d++) {
-            let id = wf_slot_key[bin * 5u + d];
+            let slot = bin * 5u + d;
+            let id = wf_slot_key[slot];
             if (id == 0xffffffffu || (id & 3u) == 3u) { continue; }
             var dup = false;
-            for (var e = 0u; e < ucnt; e++) {
-              if (wf_uniq_id[e] == id) { dup = true; break; }
+            for (var e = 0u; e < cnt; e++) {
+              if (wf_slot_key[wf_emit_src[e]] == id) { dup = true; break; }
             }
             if (!dup) {
-              wf_uniq_id[ucnt] = id;
-              ucnt++;
+              wf_emit_src[cnt] = slot;
+              cnt++;
+              if (cnt >= SDF_MAX_EMIT) { break; }
             }
           }
+          if (cnt >= SDF_MAX_EMIT) { break; }
         }
-      }
-      wf_unif = ucnt;
-    }
-    let n_uniq = workgroupUniformLoad(&wf_unif);
-    if (n_uniq == 0u) { continue; }
-
-    // 3. Evaluate all unique winning contacts in parallel across lanes 0..n_uniq-1.
-    let sdf_a = u32(statF[SF_SHAPE + sa * 7u].y);
-    let sdf_b = u32(statF[SF_SHAPE + sb * 7u].y);
-    let prec = statF[SF_SHAPE + sa * 7u].w + statF[SF_SHAPE + sb * 7u].w;
-    let thresh = min(prec, F_GAP_GATE);
-    let pa = poses[P_SHAPE + sa * 2u].xyz;
-    let qa = poses[P_SHAPE + sa * 2u + 1u];
-    let pb = poses[P_SHAPE + sb * 2u].xyz;
-    let qb = poses[P_SHAPE + sb * 2u + 1u];
-
-    if (lane < n_uniq) {
-      let id = wf_uniq_id[lane];
-      let side = id >> 28u;
-      let ei = (id >> 2u) & 0x03ffffffu;
-      let part = id & 3u;
-      let src_sdf = select(sdf_a, sdf_b, side == 1u);
-      let dst_sdf = select(sdf_b, sdf_a, side == 1u);
-      let sp_p = select(pa, pb, side == 1u);
-      let sq_q = select(qa, qb, side == 1u);
-      let dp_p = select(pb, pa, side == 1u);
-      let dq_q = select(qb, qa, side == 1u);
-      let dst_m = sdf_load_meta(dst_sdf);
-      let rmat = qmat(qmul(qconj(dq_q), sq_q));
-      let off = qinvrot(dq_q, sp_p - dp_p);
-      let dmat = qmat(dq_q);
-      let c = sdf_eval_edge_part_m(sdf_edge_off(src_sdf), dst_m, rmat, off, dp_p, dmat, ei, part, thresh, prec, side);
-      wf_out_p[lane] = vec4f(c.p, c.phi);
-      wf_out_n[lane] = vec4f(c.n, bitcast<f32>(id));
-      wf_out_ok[lane] = select(0u, 1u, c.valid);
-    }
-    workgroupBarrier();
-
-    // 4. Compact up to SDF_MAX_EMIT valid contacts and reserve a contiguous slice of craw.
-    if (lane == 0u) {
-      var cnt = 0u;
-      for (var i = 0u; i < n_uniq && cnt < SDF_MAX_EMIT; i++) {
-        if (wf_out_ok[i] != 0u) {
-          wf_emit_src[cnt] = i;
-          cnt++;
-        }
+        if (cnt >= SDF_MAX_EMIT) { break; }
       }
       var bk = 0u;
       if (cnt > 0u) { bk = atomicAdd(&counters[1], cnt); }
@@ -1736,8 +1806,9 @@ fn main(@builtin(local_invocation_index) lane: u32) {
     let em = workgroupUniformLoad(&wf_emit_meta);
     let emit_cnt = em.x;
     let base_k = em.y;
+    if (emit_cnt == 0u) { continue; }
 
-    // 5. Write all winning contacts into craw in parallel.
+    // 3. Write all winning contacts directly into craw in parallel (0 SDF lookups!).
     if (lane < emit_cnt) {
       let k = base_k + lane;
       if (k < MAXC) {
@@ -1768,10 +1839,10 @@ fn main(@builtin(local_invocation_index) lane: u32) {
         if (ba > bb) { let t = ga; ga = gb; gb = t; }
         let kd_sum = statF[SF_SHAPE + sa * 7u + 5u].y + statF[SF_SHAPE + sb * 7u + 5u].y;
 
-        let src = wf_emit_src[lane];
-        let cp = wf_out_p[src];
-        let cn = wf_out_n[src];
-        let id = bitcast<u32>(cn.w);
+        let slot = wf_emit_src[lane];
+        let cp = wf_out_p[slot];
+        let cn = wf_out_n[slot];
+        let id = wf_slot_key[slot];
         let base_key = hash_u32(sa * 7919u + sb * 104729u);
         let key = hash_u32(base_key ^ id);
         let nn = select(cn.xyz, -cn.xyz, flip_n);
