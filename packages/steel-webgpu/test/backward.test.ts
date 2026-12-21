@@ -1064,14 +1064,18 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     expect(adjointRowDrive).toContain('const DRIVE_ROWS: u32 = 2u;');
     expect(adjointRowDrive).toContain('if (DRIVE_ROWS == 2u)');
     expect(adjointRowDrive).toContain('if (art[A_DRV + d] < 0.5)');
-    // Pre-clamp contact overflow, articulated-contact, and active joint-limit rejection
+    // Pre-clamp contact overflow, articulated-contact, joint-limit, velocity-limit, and joint-friction rejection
     expect(capture).toContain('art[A_LIM + 2u * idx] > 0.0 || art[A_LIM + 2u * idx + 1u] > 0.0');
+    expect(capture).toContain('let vlg = art[A_VLG + idx];');
+    expect(capture).toContain('abs(art[A_FRIC + idx]) > 0.0');
     expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 2u]');
     expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 1u] = 1.0;');
     expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 3u] = 1.0;');
+    expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 4u] = 1.0;');
+    expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 5u] = 1.0;');
   });
 
-  it('rejects incomplete backward passes on tape step, contact, active-row, articulated-contact, loop-closure, and joint-limit overflows', async () => {
+  it('rejects incomplete backward passes on tape step, contact, active-row, articulated-contact, loop-closure, mimic, joint-limit, velocity-limit, and friction overflows', async () => {
     const layout = tapeBufferLayout(4, 32, 4, 4);
     const makeMockSim = (
       tapeOverflowed: boolean,
@@ -1079,13 +1083,17 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
       artContactFlag = 0,
       contactTapeOverflow = 0,
       jointLimitFlag = 0,
-      C: Record<string, number> = { NLOOP: 0, NCLOS: 0 },
+      C: Record<string, number> = { NLOOP: 0, NCLOS: 0, NMIMIC: 0 },
+      velocityLimitFlag = 0,
+      jointFrictionFlag = 0,
     ) => {
       const outF = new Float32Array(layout.sizes.adjointFBytes / 4);
       outF[layout.constants.ADJ_OFF_OVERFLOW] = overflowActiveRows;
       outF[layout.constants.ADJ_OFF_OVERFLOW + 1] = artContactFlag;
       outF[layout.constants.ADJ_OFF_OVERFLOW + 2] = contactTapeOverflow;
       outF[layout.constants.ADJ_OFF_OVERFLOW + 3] = jointLimitFlag;
+      outF[layout.constants.ADJ_OFF_OVERFLOW + 4] = velocityLimitFlag;
+      outF[layout.constants.ADJ_OFF_OVERFLOW + 5] = jointFrictionFlag;
       return {
         differentiable: true,
         tapeLayout: layout,
@@ -1157,9 +1165,15 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     const simDirectClos = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 1 });
     await expect(Sim.prototype.backward.call(simDirectClos, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/loop closures/i);
 
-    // Active joint limit impulse on any recorded substep must reject explicitly.
+    // Active joint limit, velocity limit, joint friction, and mimic joints must reject explicitly.
     const simJointLim = makeMockSim(false, 0, 0, 0, 1);
     await expect(Sim.prototype.backward.call(simJointLim, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/active joint limits/i);
+    const simVelLim = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0 }, 1, 0);
+    await expect(Sim.prototype.backward.call(simVelLim, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/active velocity limits/i);
+    const simFric = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0 }, 0, 1);
+    await expect(Sim.prototype.backward.call(simFric, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/active joint friction/i);
+    const simMimic = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 1 });
+    await expect(Sim.prototype.backward.call(simMimic, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/mimic joints/i);
 
     // Unconstrained (or inactive-limit) rollout succeeds cleanly.
     const simOk = makeMockSim(false, 0, 0, 0, 0);

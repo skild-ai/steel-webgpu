@@ -46,9 +46,13 @@ const FALLBACK_SCENE_CONSTS = {
   A_JF: 384,
   A_DRV: 448,
   A_LIM: 512,
-  A_LINK: 640,
+  A_VLG: 640,
+  A_FRIC: 768,
+  A_LINK: 896,
   DRIVE_ROWS: 0,
   FUSE_VLIM: 1,
+  VLIM_ON: 0,
+  VLIM_FREE: 0,
   JFL: 0,
 };
 
@@ -129,7 +133,8 @@ export function tapeCaptureWGSL(C0 = {}) {
     TAPE_HELPERS +
     /* wgsl */ `
 // Capture body poses (pos + quat), COM twists (lin + ang), and post-solve DOF flags
-// (bit 0: row-drive saturation; bit 1: active joint limit impulse) at end of substep.
+// (bit 0: row-drive saturation; bit 1: active joint limit; bit 2: active joint velocity limit;
+// bit 3: active joint friction) at end of substep.
 @compute @workgroup_size(64)
 fn tape_capture_bodies(@builtin(global_invocation_id) gid: vec3u) {
   let idx = gid.x;
@@ -150,6 +155,15 @@ fn tape_capture_bodies(@builtin(global_invocation_id) gid: vec3u) {
     }
     if (art[A_LIM + 2u * idx] > 0.0 || art[A_LIM + 2u * idx + 1u] > 0.0) {
       flags |= 2u;
+    }
+    if (VLIM_ON == 1u) {
+      let vlg = art[A_VLG + idx];
+      if (vlg > 1.5 || vlg < -0.5) {
+        flags |= 4u;
+      }
+    }
+    if (abs(art[A_FRIC + idx]) > 0.0) {
+      flags |= 8u;
     }
     tapeF[tape_dof_offset(tapeCtrl.step_index, idx) + 7u] = f32(flags);
   }
@@ -175,7 +189,14 @@ fn tape_capture_bodies(@builtin(global_invocation_id) gid: vec3u) {
   tapeF[off + 10u] = w.x;
   tapeF[off + 11u] = w.y;
   tapeF[off + 12u] = w.z;
-  tapeF[off + 13u] = body_inv_mass(i32(b));
+  var freeVlimHit = false;
+  if (VLIM_FREE == 1u && body_kind(i32(b)) == 1u) {
+    let g = A_VLG + ND + b * 6u;
+    for (var k = 0u; k < 6u; k = k + 1u) {
+      if (art[g + k] > 1.5) { freeVlimHit = true; }
+    }
+  }
+  tapeF[off + 13u] = select(body_inv_mass(i32(b)), -1.0, freeVlimHit);
 }
 
 // Capture articulated generalized coordinates, velocities, PD targets, and gains (called right after prepare, before solve/integrate).
@@ -536,9 +557,19 @@ fn backward_solve_adjoint(@builtin(local_invocation_id) lid: vec3u) {
   //   ADJ_OFF_OVERFLOW + 1u: unsupported active contact on articulated link (body_kind == 2u)
   //   ADJ_OFF_OVERFLOW + 2u: pre-clamp contact tape overflow (rawRows > maxCapRows)
   //   ADJ_OFF_OVERFLOW + 3u: unsupported active joint limit on articulated DOF (set in backward_pullback_dofs)
+  //   ADJ_OFF_OVERFLOW + 4u: unsupported active velocity limit (joint or free-body)
+  //   ADJ_OFF_OVERFLOW + 5u: unsupported active joint friction (set in backward_pullback_dofs)
   if (tid == 0u) {
     if (rawRows > maxCapRows) {
       adjointF[ADJ_OFF_OVERFLOW + 2u] = max(adjointF[ADJ_OFF_OVERFLOW + 2u], f32(rawRows / 3u));
+    }
+    if (VLIM_FREE == 1u) {
+      let nBodies = min(tapeU[ub + 2u], min(NB, TAPE_MAX_BODIES));
+      for (var b = 0u; b < nBodies; b = b + 1u) {
+        if (tapeF[tape_body_offset(step, b) + 13u] < -0.5) {
+          adjointF[ADJ_OFF_OVERFLOW + 4u] = 1.0;
+        }
+      }
     }
     var cnt = 0u;
     var totalAct = 0u;
@@ -729,6 +760,12 @@ fn backward_pullback_dofs(@builtin(global_invocation_id) gid: vec3u) {
       let dofFlags = u32(round(tapeF[off + 7u]));
       if ((dofFlags & 2u) != 0u) {
         adjointF[ADJ_OFF_OVERFLOW + 3u] = 1.0;
+      }
+      if ((dofFlags & 4u) != 0u) {
+        adjointF[ADJ_OFF_OVERFLOW + 4u] = 1.0;
+      }
+      if ((dofFlags & 8u) != 0u) {
+        adjointF[ADJ_OFF_OVERFLOW + 5u] = 1.0;
       }
       art[A_Q + qs + r] = tapeF[off + 0u];
       art[A_QD + d] = tapeF[off + 1u];

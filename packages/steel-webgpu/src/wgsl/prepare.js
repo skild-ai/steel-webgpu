@@ -2142,7 +2142,8 @@ ${
       for (var k = 0u; k < ai.w; k++) {
         let d = ai.z + k;
         let on = abs(art[A_QD + d]) >= F_VLIM_FRAC * dof_passive(d).z;
-        art[A_VLG + d] = select(0.0, 1.0, on);
+        let scaled = ratio < 1.0 && scalar_dof(d) && !fused_dof(d);
+        art[A_VLG + d] = select(select(0.0, 1.0, on), select(-1.0, 2.0, on), scaled);
         any = any || (on && dof_passive(d).z >= 0.0 && scalar_dof(d));
       }
       art[A_AVL + tid] = select(0.0, 1.0, any);
@@ -3331,7 +3332,8 @@ ${
       for (var k = 0u; k < ai.w; k++) {
         let d = ai.z + k;
         let on = abs(art[A_QD + d]) >= F_VLIM_FRAC * dof_passive(d).z;
-        art[A_VLG + d] = select(0.0, 1.0, on);
+        let scaled = ratio < 1.0 && scalar_dof(d) && !fused_dof(d);
+        art[A_VLG + d] = select(select(0.0, 1.0, on), select(-1.0, 2.0, on), scaled);
         any = any || (on && dof_passive(d).z >= 0.0 && scalar_dof(d));
       }
       art[A_AVL + tid] = select(0.0, 1.0, any);

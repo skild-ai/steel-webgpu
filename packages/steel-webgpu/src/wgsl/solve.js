@@ -1997,7 +1997,7 @@ ${hasVpass ? '        if (vpass) { pd = P.dt * art[A_SNAP + NB * 8u + d]; }\n' :
       }
     } else if (do_vlim) {
       let over = aqd[d] - clamp(aqd[d], -pv.z, pv.z);
-      if (over != 0.0) { dl = -over / hinv; }
+      if (over != 0.0) { dl = -over / hinv; art[A_VLG + d] = 2.0; }
     }
     if (dl != 0.0) { art_dof_impulse(a, l, r, dl); }
   }
@@ -2408,7 +2408,12 @@ ${hasCables ? `  if (ph != 2u) {\n    let prop_cab = (mode == 0u) || (ROD_PROP_I
     if (lim.y > 0.0) {
       let v0 = tw[b * 2u].xyz;
       var v = v0;
-      for (var k = 0u; k < 3u; k++) { if (art[g + k] > 0.5) { v[k] = clamp(v[k], -lim.y, lim.y); } }
+      for (var k = 0u; k < 3u; k++) {
+        if (art[g + k] > 0.5) {
+          let vc = clamp(v[k], -lim.y, lim.y);
+          if (vc != v[k]) { v[k] = vc; art[g + k] = 2.0; }
+        }
+      }
 ${convOn ? '      record_dv(v - v0);\n' : ''}      tw[b * 2u] = vec4f(v, 0.0);
     }
     if (lim.z > 0.0) {
@@ -2417,6 +2422,7 @@ ${convOn ? '      record_dv(v - v0);\n' : ''}      tw[b * 2u] = vec4f(v, 0.0);
       for (var k = 0u; k < 3u; k++) {
         let over = w[k] - clamp(w[k], -lim.z, lim.z);
         if (over == 0.0 || art[g + 3u + k] < 0.5) { continue; }
+        art[g + 3u + k] = 2.0;
         var e = vec3f(0.0); e[k] = 1.0;
         let R = qmat(poses[P_BODY + b * 2u + 1u]);
         let iw = R * (body_inv_inertia(i32(b)) * (transpose(R) * e));

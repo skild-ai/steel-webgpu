@@ -1358,7 +1358,7 @@ export function tapeBufferLayout(
   const ADJ_ROW_STRIDE = 12;
   const ADJ_OFF_MAT = ADJ_OFF_ROWS + maxRows * ADJ_ROW_STRIDE;
   const ADJ_OFF_OVERFLOW = ADJ_OFF_MAT + adjMaxActive * adjMaxActive + adjMaxActive * 4;
-  const ADJ_TOTAL_FLOATS = ADJ_OFF_OVERFLOW + 4;
+  const ADJ_TOTAL_FLOATS = ADJ_OFF_OVERFLOW + 8;
 
   const tapeFCount = steps * TAPE_STEP_FLOATS;
   const tapeUCount = steps * TAPE_STEP_UINTS;

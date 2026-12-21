@@ -1500,6 +1500,20 @@ export class Sim {
         this.rodTree.rodStatF.set(this.statF.subarray(ro, ro + 8), rfo);
       }
       this.device.queue.writeBuffer(this.buffers.statF, ro * 4, this.statF.subarray(ro, ro + 8));
+      const rodArt = this.rodTree.bodyArt ? this.rodTree.bodyArt[rb] : Math.round(this.statF[o + 2]);
+      if (this.buffers.art && this.layout.A?.A_ROD_SLP !== undefined && rodArt >= 0) {
+        const wake2 = new Float32Array([0, 0]);
+        this.device.queue.writeBuffer(this.buffers.art, (this.layout.A.A_ROD_SLP + rodArt * 2) * 4, wake2);
+        if (this.layout.A.A_SLP !== undefined) {
+          this.device.queue.writeBuffer(this.buffers.art, (this.layout.A.A_SLP + (this.NB + (this.NA ?? 0) + rodArt) * 4) * 4, wake2);
+        }
+      }
+    } else if (this.buffers.art && this.layout.A?.A_SLP !== undefined && this.C?.SLEEP === 1) {
+      const kind = this.bodyKind[body];
+      const node = kind === 1 ? body : kind === 2 || kind === 3 ? this.NB + Math.round(this.statF[o + 2]) : -1;
+      if (node >= 0) {
+        this.device.queue.writeBuffer(this.buffers.art, (this.layout.A.A_SLP + node * 4) * 4, new Float32Array([0, 0]));
+      }
     }
     return props;
   }
@@ -1514,6 +1528,9 @@ export class Sim {
     }
     if ((this.C?.NLOOP ?? 0) > 0 || (this.C?.NCLOS ?? 0) > 0) {
       throw new Error('Sim.backward(): loop closures are not yet supported in GPU backward; refusing to return unconstrained gradients');
+    }
+    if ((this.C?.NMIMIC ?? 0) > 0) {
+      throw new Error('Sim.backward(): mimic joints are not yet supported in GPU backward; refusing to return unconstrained gradients');
     }
     const steps = Math.min(opts.steps ?? this.tapeSteps, this.tapeSteps);
     const tl = this.tapeLayout.constants;
@@ -1604,6 +1621,14 @@ export class Sim {
     const jointLimitFlag = outF[tl.ADJ_OFF_OVERFLOW + 3];
     if (jointLimitFlag > 0) {
       throw new Error('Sim.backward(): active joint limits are not yet supported in GPU backward; refusing to return unconstrained gradients');
+    }
+    const velocityLimitFlag = outF[tl.ADJ_OFF_OVERFLOW + 4];
+    if (velocityLimitFlag > 0) {
+      throw new Error('Sim.backward(): active velocity limits are not yet supported in GPU backward; refusing to return unconstrained gradients');
+    }
+    const jointFrictionFlag = outF[tl.ADJ_OFF_OVERFLOW + 5];
+    if (jointFrictionFlag > 0) {
+      throw new Error('Sim.backward(): active joint friction is not yet supported in GPU backward; refusing to return unconstrained gradients');
     }
     const overflowCount = outF[tl.ADJ_OFF_OVERFLOW];
     if (overflowCount > 0) {

@@ -1083,21 +1083,26 @@ describe('SceneBuilder cable compilation (world anchors, explicit frames, wake o
     statF[(SF_BODY + seg * 8) * 4 + 3] = 0;
     statF.set(rodTree.rodStatF, RF_BODY * 4);
     const origRadius = statF[RF_BODY * 4 + 7];
-    const writes: Array<{ byteOffset: number; len: number; values: number[] }> = [];
+    const statFBuf = { name: 'statF' };
+    const artBuf = { name: 'art' };
+    const A_SLP = 100;
+    const A_ROD_SLP = 200;
+    const writes: Array<{ buf: unknown; byteOffset: number; len: number; values: number[] }> = [];
     const mockSim = {
       NB: 1,
+      NA: 0,
       bodyKind: [4],
       rodBodyOfSceneBody: new Int32Array([0]),
       rodTree,
       scene,
       statF,
       massEpoch: 0,
-      layout: { SF: { SF_BODY }, RF: { RF_BODY } },
-      buffers: { statF: {} },
+      layout: { SF: { SF_BODY }, RF: { RF_BODY }, A: { A_SLP, A_ROD_SLP } },
+      buffers: { statF: statFBuf, art: artBuf },
       device: {
         queue: {
-          writeBuffer(_buf: unknown, byteOffset: number, data: Float32Array) {
-            writes.push({ byteOffset, len: data.length, values: Array.from(data) });
+          writeBuffer(buf: unknown, byteOffset: number, data: Float32Array) {
+            writes.push({ buf, byteOffset, len: data.length, values: Array.from(data) });
           },
         },
       },
@@ -1114,9 +1119,12 @@ describe('SceneBuilder cable compilation (world anchors, explicit frames, wake o
     expect(statF[ro + 3]).toBeCloseTo(2, 6);
     expect(statF[ro + 6]).toBeCloseTo(0.02, 6);
     expect(statF[ro + 7]).toBe(origRadius);
-    expect(writes).toHaveLength(2);
-    expect(writes[0]).toMatchObject({ byteOffset: 0, len: 32 });
-    expect(writes[1]).toMatchObject({ byteOffset: ro * 4, len: 8 });
+    expect(writes).toHaveLength(4);
+    expect(writes[0]).toMatchObject({ buf: statFBuf, byteOffset: 0, len: 32 });
+    expect(writes[1]).toMatchObject({ buf: statFBuf, byteOffset: ro * 4, len: 8 });
+    // Mass edit must wake the sleeping RodTree cable (both A_ROD_SLP and island A_SLP).
+    expect(writes[2]).toMatchObject({ buf: artBuf, byteOffset: A_ROD_SLP * 4, len: 2, values: [0, 0] });
+    expect(writes[3]).toMatchObject({ buf: artBuf, byteOffset: (A_SLP + 4) * 4, len: 2, values: [0, 0] });
 
     // Off-diagonal inertia and non-positive mass are rejected without mutating RodTree state.
     expect(() =>
