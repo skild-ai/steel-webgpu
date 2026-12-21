@@ -136,7 +136,15 @@ export class Sim {
     for (const [art, js] of artJoints) {
       if (art < 0) { loops.push(...js); continue; }
       if (js.length === 1 && (J.type[js[0]] === JT.FREE || J.type[js[0]] === JT.DISTANCE)) continue;
-      if (js.some((j) => J.type[j] === JT.CABLE) && js.every((j) => J.type[j] === JT.CABLE || J.type[j] === JT.FREE || J.type[j] === JT.FIXED)) continue;
+      if (js.some((j) => J.type[j] === JT.CABLE)) {
+        const unsupported = js.find((j) => J.type[j] !== JT.CABLE && J.type[j] !== JT.FREE);
+        if (unsupported !== undefined) {
+          throw new Error(
+            `Rod/cable articulation ${art} contains unsupported non-FREE joint type ${J.type[unsupported]} on body ${J.child[unsupported]}; mixed rod/arm or FIXED-root rod trees are not yet supported`
+          );
+        }
+        continue;
+      }
       const a = arts.length;
       const linkStart = links.length, dofStart = dofs.length;
       const localLink = new Map();
@@ -224,7 +232,7 @@ export class Sim {
             ? loadPreCookedMeshSDF(s.sdf_cooked, f32, u32)
             : cookBrickSparseMeshSDF(f32(s.mesh.v), u32(s.mesh.i), {
               resolution: s.sdf_resolution ?? 24,
-              margin: s.sdf_margin,
+              padding: s.sdf_margin,
             });
           sdfs.push(cooked);
         }
@@ -249,8 +257,13 @@ export class Sim {
     const sdfDataVec4s = sdfs.reduce((n, d) => n + Math.ceil(d.packedFloats.length / 4), 0);
     const sdfEdgeVec4s = sdfs.reduce((n, d) => n + Math.ceil(d.packedEdges.length / 4), 0);
     const sdfTableU32s = sdfs.reduce((n, d) => n + d.packedTable.length, 0);
-    // Direct supernodal loop-closure plan (b72610b / c5c4e21 / 0d77c88).
-    const directClosureRequested = (this.opts.solver?.direct_loop_closure ?? S.solver?.direct_loop_closure ?? true) !== false;
+    // Direct supernodal loop-closure plan (opt-in, matching steel-metal and Newton).
+    const directClosureRaw = this.opts.solver?.direct_loop_closure ?? this.opts.solver?.closure_direct_solve
+      ?? S.solver?.direct_loop_closure ?? S.solver?.closure_direct_solve;
+    const directClosureFactor = this.opts.solver?.closure_direct_factor ?? S.solver?.closure_direct_factor;
+    const directClosureRequested = directClosureRaw !== undefined
+      ? Boolean(directClosureRaw)
+      : directClosureFactor === 'sparse';
     const loopDescs = loops.map((j) => {
       const t = J.type[j];
       const world = J.parent[j] < 0;
@@ -285,7 +298,8 @@ export class Sim {
     });
     const closPlan = directClosureRequested && loopDescs.length > 0
       ? buildClosurePlan(loopDescs, arts, {
-        rankFloor: this.opts.solver?.closure_rank_floor ?? S.solver?.closure_rank_floor,
+        rankFloor: this.opts.solver?.closure_direct_pivot_floor ?? this.opts.solver?.closure_rank_floor
+          ?? S.solver?.closure_direct_pivot_floor ?? S.solver?.closure_rank_floor,
         cfm: this.opts.solver?.cfm ?? S.solver?.cfm ?? 1e-6,
         warmStart: !!(this.opts.solver?.closure_warmstart ?? S.solver?.closure_warmstart),
       })
@@ -662,7 +676,10 @@ export class Sim {
       hasNonFreeArticulation: arts.some((a) => links[a.linkStart]?.type !== JT.FREE),
       worldDofs: ND,
     });
-    const pinchActive = pinchStatus.active;
+    if (pinchStatus.active) {
+      throw new Error('solver.pinch_blocks is not yet supported on GPU (in-sweep pinch block solve after gravity is not wired)');
+    }
+    const pinchActive = false;
     const pinchLayout = pinchBufferLayout(4, 16, MAXC);
     const convEps = SV.convergence_epsilon ?? 0;
     // Differentiable GPU tape & implicit adjoint (2afa45a / 282031a / 6d9f689).
@@ -1459,6 +1476,9 @@ export class Sim {
         throw new Error(`setBodyMassProperties: RodTree body ${body} requires non-negative diagonal inertia`);
       }
     }
+    if (mass !== undefined && !(props.mass > 0)) {
+      throw new Error(`setBodyMassProperties: body ${body} requires positive mass (got ${props.mass})`);
+    }
     const kinematic = isRod ? false : !!B.kinematic?.[body];
     this.statF[o] = props.mass > 0 && !kinematic ? props.invMass : 0;
     this.statF.set([props.com[0], props.com[1], props.com[2], Math.max(props.mass, 0)], o + 4);
@@ -1533,6 +1553,15 @@ export class Sim {
       throw new Error('Sim.backward(): mimic joints are not yet supported in GPU backward; refusing to return unconstrained gradients');
     }
     const steps = Math.min(opts.steps ?? this.tapeSteps, this.tapeSteps);
+    if (this.ND > 0) {
+      const g = this.scene.json.gravity ?? [0, 0, 0];
+      if (Math.hypot(g[0] ?? 0, g[1] ?? 0, g[2] ?? 0) > 0) {
+        throw new Error('Sim.backward(): articulated GPU backward under non-zero gravity is not yet supported (missing pose-tangent gravity/inverse-dynamics adjoint terms)');
+      }
+      if (steps > 1 && this.links?.some((l) => l.type !== JT.PRISMATIC && l.type !== JT.FIXED)) {
+        throw new Error('Sim.backward(): multi-step articulated GPU backward with rotational joints is not yet supported (missing pose-tangent mass-matrix/Coriolis adjoint terms)');
+      }
+    }
     const tl = this.tapeLayout.constants;
     const adjFloats = this.tapeLayout.sizes.adjointFBytes / 4;
     const adjInit = new Float32Array(adjFloats);

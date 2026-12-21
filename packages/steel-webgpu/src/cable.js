@@ -844,12 +844,18 @@ export function compileRodTree(cables = [], bodies = [], joints = [], extra = {}
         const coordCount = extensible ? 7 : 4;
         const ks = cj.stretch_stiffness ?? 1e4;
         const kdS = cj.stretch_damping ?? 0;
+        const kShear = cj.shear_stiffness ?? ks;
+        const kdShear = cj.shear_damping ?? kdS;
         const kb = cj.bend_stiffness ?? 1;
         const kdB = cj.bend_damping ?? 0.05;
         const kt = cj.twist_stiffness ?? kb;
         const kdT = cj.twist_damping ?? kdB;
         const xwcj = xformMul(rootXf, wa.xc);
         const xRel = xformMul(xformInv(wa.xp), xwcj);
+        const restQ = cj.rest_q;
+        const restRot = cj.rest_rotation
+          ? quatNorm(cj.rest_rotation)
+          : (restQ && restQ.length >= 4 ? quatNorm(restQ.slice(restQ.length - 4)) : xRel.q);
         const twistSign = anchorEntry?.twist_sign ?? 0;
         rawJoints.push({
           type: JOINT_CABLE,
@@ -861,13 +867,13 @@ export function compileRodTree(cables = [], bodies = [], joints = [], extra = {}
           xp: wa.xp,
           xc: wa.xc,
           axis: [0, 0, 1],
-          keLin: extensible ? [ks, ks, ks] : [0, 0, 0],
-          kdLin: extensible ? [kdS, kdS, kdS] : [0, 0, 0],
+          keLin: extensible ? [kShear, kShear, ks] : [0, 0, 0],
+          kdLin: extensible ? [kdShear, kdShear, kdS] : [0, 0, 0],
           keAng: [kb, kb, kt],
           kdAng: [kdB, kdB, kdT],
-          restRotation: xRel.q,
-          dahlEpsMax: 0,
-          dahlTau: 0,
+          restRotation: restRot,
+          dahlEpsMax: cj.dahl_eps_max ?? 0,
+          dahlTau: cj.dahl_tau ?? 0,
           armature: new Array(dofCount).fill(0),
           segmentLength: cj.rest_length ?? 0.05,
           initQ: extensible ? [...xRel.p, ...xRel.q] : [...xRel.q],
@@ -998,10 +1004,16 @@ export function compileRodTree(cables = [], bodies = [], joints = [], extra = {}
           const coordCount = extensible ? 7 : 4;
           const ks = cj.stretch_stiffness ?? 1e4;
           const kdS = cj.stretch_damping ?? 0;
+          const kShear = cj.shear_stiffness ?? ks;
+          const kdShear = cj.shear_damping ?? kdS;
           const kb = cj.bend_stiffness ?? 1;
           const kdB = cj.bend_damping ?? 0.05;
           const kt = cj.twist_stiffness ?? kb;
           const kdT = cj.twist_damping ?? kdB;
+          const restQ = cj.rest_q;
+          const restRot = cj.rest_rotation
+            ? quatNorm(cj.rest_rotation)
+            : (restQ && restQ.length >= 4 ? quatNorm(restQ.slice(restQ.length - 4)) : xRel.q);
 
           rawJoints.push({
             type: JOINT_CABLE,
@@ -1013,13 +1025,13 @@ export function compileRodTree(cables = [], bodies = [], joints = [], extra = {}
             xp,
             xc,
             axis: [0, 0, 1],
-            keLin: extensible ? [ks, ks, ks] : [0, 0, 0],
-            kdLin: extensible ? [kdS, kdS, kdS] : [0, 0, 0],
+            keLin: extensible ? [kShear, kShear, ks] : [0, 0, 0],
+            kdLin: extensible ? [kdShear, kdShear, kdS] : [0, 0, 0],
             keAng: [kb, kb, kt],
             kdAng: [kdB, kdB, kdT],
-            restRotation: xRel.q,
-            dahlEpsMax: 0,
-            dahlTau: 0,
+            restRotation: restRot,
+            dahlEpsMax: cj.dahl_eps_max ?? 0,
+            dahlTau: cj.dahl_tau ?? 0,
             armature: new Array(dofCount).fill(0),
             segmentLength: cj.rest_length ?? 0.05,
             initQ: extensible ? [...xRel.p, ...xRel.q] : [...xRel.q],

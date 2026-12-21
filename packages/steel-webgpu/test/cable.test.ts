@@ -1135,4 +1135,40 @@ describe('SceneBuilder cable compilation (world anchors, explicit frames, wake o
     expect(() => Sim.prototype.setBodyMassProperties.call(mockSim, seg, { mass: 0 })).toThrow(/positive mass/i);
     expect(rodTree.bodyMass[0]).toBeCloseTo(2, 6);
   });
+
+  it('compileRodTree preserves distinct shear/stretch stiffness, rest_q, and Dahl parameters', () => {
+    const b = new SceneBuilder({ fps: 60, substeps: 4, iterations: 12 });
+    const s0 = b.addBody({ mass: 0.05, inertia: [1e-4, 1e-4, 1e-4], pos: [0, 0, 0.5] });
+    const s1 = b.addBody({ mass: 0.05, inertia: [1e-4, 1e-4, 1e-4], pos: [0, 0, 0.4] });
+    const scene = b.finalize();
+    const restQuat = [0, 0, Math.sin(0.25), Math.cos(0.25)];
+    scene.json.cables = [
+      {
+        parent: s0,
+        child: s1,
+        extensible: true,
+        rest_length: 0.1,
+        shear_stiffness: 2500,
+        shear_damping: 1.5,
+        stretch_stiffness: 18000,
+        stretch_damping: 4.0,
+        bend_stiffness: 0.5,
+        bend_damping: 0.02,
+        twist_stiffness: 1.2,
+        twist_damping: 0.04,
+        rest_q: [0, 0, -0.1, ...restQuat],
+        dahl_eps_max: 0.02,
+        dahl_tau: 0.15,
+      },
+    ];
+    const rt = compileRodTree(scene.json);
+    const cj = rt.joints.find((j) => j.type === JOINT_CABLE);
+    expect(cj).toBeDefined();
+    expect(cj!.keLin).toEqual([2500, 2500, 18000]);
+    expect(cj!.kdLin).toEqual([1.5, 1.5, 4.0]);
+    expect(cj!.restRotation[2]).toBeCloseTo(restQuat[2], 5);
+    expect(cj!.restRotation[3]).toBeCloseTo(restQuat[3], 5);
+    expect(cj!.dahlEpsMax).toBeCloseTo(0.02, 6);
+    expect(cj!.dahlTau).toBeCloseTo(0.15, 6);
+  });
 });

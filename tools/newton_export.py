@@ -497,6 +497,12 @@ def export_model(
     }
     # Export native cable/rod joints (JointType.ROD / JT.CABLE == 7) into scene.cables.
     jt_cable = int(getattr(newton.JointType, "ROD", getattr(newton.JointType, "CABLE", 7)))
+    steel_mod = getattr(model, "steel", None)
+    dahl_eps_arr = getattr(steel_mod, "joint_dahl_eps_max", None) if steel_mod is not None else None
+    dahl_tau_arr = getattr(steel_mod, "joint_dahl_tau", None) if steel_mod is not None else None
+    dahl_eps_np = dahl_eps_arr.numpy() if dahl_eps_arr is not None else None
+    dahl_tau_np = dahl_tau_arr.numpy() if dahl_tau_arr is not None else None
+    jrest_q_np = jrest_q_attr.numpy() if jrest_q_attr is not None else None
     cables = []
     for j in range(model.joint_count):
         if int(jt[j]) != jt_cable:
@@ -504,6 +510,8 @@ def export_model(
         p, c = int(jparent[j]), int(jchild[j])
         qd0 = int(jqd_start[j])
         ndof = int(jqd_start[j + 1] - qd0)
+        q0 = int(jq_start[j])
+        nq = int(jq_start[j + 1] - q0)
         nlin = int(jdof_dim[j][0])
         extensible = nlin > 0
         if p >= 0:
@@ -512,23 +520,37 @@ def export_model(
             rest_len = float(np.linalg.norm(body_q[c, :3] - jxp[j, :3]))
         if rest_len < 1e-6:
             rest_len = float(np.linalg.norm(jxp[j, :3]) + np.linalg.norm(jxc[j, :3]))
+        # For Newton rods, linear DOFs are [shear_x, shear_y, stretch_z]; angular DOFs are [bend_x, bend_y, twist_z].
+        shear_ke = float(jke[qd0]) if extensible else 0.0
+        shear_kd = float(jkd[qd0]) if extensible else 0.0
+        stretch_ke = float(jke[qd0 + min(2, nlin - 1)]) if extensible else 0.0
+        stretch_kd = float(jkd[qd0 + min(2, nlin - 1)]) if extensible else 0.0
         bend_ke = float(jke[qd0 + nlin]) if ndof > nlin else 0.0
         bend_kd = float(jkd[qd0 + nlin]) if ndof > nlin else 0.0
         twist_ke = float(jke[qd0 + nlin + 2]) if ndof >= nlin + 3 else bend_ke
         twist_kd = float(jkd[qd0 + nlin + 2]) if ndof >= nlin + 3 else bend_kd
-        cables.append({
+        entry = {
             "parent": p,
             "child": c,
             "extensible": extensible,
             "rest_length": rest_len,
-            "stretch_stiffness": float(jke[qd0]) if extensible else 0.0,
-            "stretch_damping": float(jkd[qd0]) if extensible else 0.0,
+            "shear_stiffness": shear_ke,
+            "shear_damping": shear_kd,
+            "stretch_stiffness": stretch_ke,
+            "stretch_damping": stretch_kd,
             "bend_stiffness": bend_ke,
             "bend_damping": bend_kd,
             "twist_stiffness": twist_ke,
             "twist_damping": twist_kd,
             "label": jlabel[j],
-        })
+        }
+        if jrest_q_np is not None and nq >= 4:
+            entry["rest_q"] = [float(x) for x in jrest_q_np[q0:q0 + nq]]
+        if dahl_eps_np is not None and j < len(dahl_eps_np):
+            entry["dahl_eps_max"] = float(dahl_eps_np[j])
+        if dahl_tau_np is not None and j < len(dahl_tau_np):
+            entry["dahl_tau"] = float(dahl_tau_np[j])
+        cables.append(entry)
     flags = model.shape_flags.numpy()
     stype = model.shape_type.numpy()
     sbody = model.shape_body.numpy()

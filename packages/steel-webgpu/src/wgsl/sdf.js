@@ -807,8 +807,10 @@ ${
   sdf_reset_bins(lane);
   let nv = sdf_unif_u32(lane, hnv(oh));
   let mmat = qmat(mq);
+  let omat = qmat(oq);
   let cull_r2 = thresh_pos * thresh_pos;
 
+  // Pass 1: hull vertices tested against the mesh SDF.
   for (var first = 0u; first < nv; first += SDF_BLOCK) {
     let end = min(nv, first + SDF_BLOCK);
     for (var vi = first + lane; vi < end; vi += NLANE) {
@@ -826,6 +828,47 @@ ${
     sdf_flush_block(first, lane);
   }
 
+  // Pass 2: mesh owned edge endpoints tested against the hull's face planes
+  // (catches a small SDF mesh resting on a large box/hull whose corners lie outside the SDF bounds).
+  let rmatT = transpose(rmat);
+  let fo = sdf_unif_u32(lane, hfo(oh));
+  let nf = sdf_unif_u32(lane, hnf(oh));
+  let hmin = hc - hh;
+  let hmax = hc + hh;
+  let ec = sdf_unif_u32(lane, min(sdf_edge_count(sdf_id), 0x03ffffffu));
+  let edge_off = sdf_edge_off(sdf_id);
+  let edges_per_block = SDF_BLOCK / 2u;
+  for (var first = 0u; first < ec; first += edges_per_block) {
+    let end = min(ec, first + edges_per_block);
+    for (var ei = first + lane; ei < end; ei += NLANE) {
+      let eo = SF_SDF_EDGES + (edge_off + ei) * 2u;
+      let r0 = statF[eo];
+      let owned = u32(r0.w);
+      if (owned == 0u) { continue; }
+      for (var ep = 0u; ep < 2u; ep++) {
+        if ((owned & (1u << ep)) == 0u) { continue; }
+        let lv = select(statF[eo + 1u].xyz, r0.xyz, ep == 0u);
+        let ph = rmatT * (lv - off);
+        let diff_h = ph - clamp(ph, hmin, hmax);
+        if (dot(diff_h, diff_h) > cull_r2) { continue; }
+        var max_d = -1e30;
+        var best_n = vec3f(0.0, 0.0, 1.0);
+        for (var fi = 0u; fi < nf; fi++) {
+          let pl = fplane(fo + fi);
+          let fd = dot(pl.xyz, ph) - pl.w;
+          if (fd > max_d) { max_d = fd; best_n = pl.xyz; }
+        }
+        if (max_d > thresh) { continue; }
+        let hull_out = omat * best_n;
+        let wp = mp + mmat * lv;
+        let cp = wp - (0.5 * max_d) * hull_out;
+        let nab = select(-hull_out, hull_out, flip);
+        sdf_offer_tiered(cp, nab, max_d, ((ei - first) << 1u) | ep, max_d < inner_cut, mp);
+      }
+    }
+    sdf_flush_block(0x80000000u | (first << 1u), lane);
+  }
+
   if (lane == 0u) {
     var emitted = 0u;
     var emitted_keys: array<u32, 64>;
@@ -835,20 +878,43 @@ ${
       for (var bin = 0u; bin < SDF_NORMAL_BINS && emitted < SDF_MAX_EMIT; bin++) {
         for (var d = d_start; d < d_end && emitted < SDF_MAX_EMIT; d++) {
           let s = bin * 5u + d;
-          let vi = sdf_win_key[s];
-          if (vi == 0xffffffffu) { continue; }
+          let key_id = sdf_win_key[s];
+          if (key_id == 0xffffffffu) { continue; }
           var dup = false;
-          for (var e = 0u; e < emitted; e++) { if (emitted_keys[e] == vi) { dup = true; break; } }
+          for (var e = 0u; e < emitted; e++) { if (emitted_keys[e] == key_id) { dup = true; break; } }
           if (dup) { continue; }
-          let lv = off + rmat * hv(oh, vi);
-          let dist = sdf_sample_clamped_val_m(m, lv);
-          if (dist > thresh) { continue; }
-          let dir = sdf_safe_unit_dir(sdf_grad_m(m, lv), vec3f(0.0, 0.0, 1.0));
-          let outward = mmat * dir;
-          let cp = mp + mmat * lv - (0.5 * dist) * outward;
-          let nab = select(outward, -outward, flip);
-          emit(sa, sb, cp, nab, dist, hash_u32(base_key ^ (vi * 131u + 0x41u)));
-          emitted_keys[emitted] = vi;
+          if ((key_id & 0x80000000u) == 0u) {
+            let vi = key_id;
+            let lv = off + rmat * hv(oh, vi);
+            let dist = sdf_sample_clamped_val_m(m, lv);
+            if (dist > thresh) { continue; }
+            let dir = sdf_safe_unit_dir(sdf_grad_m(m, lv), vec3f(0.0, 0.0, 1.0));
+            let outward = mmat * dir;
+            let cp = mp + mmat * lv - (0.5 * dist) * outward;
+            let nab = select(outward, -outward, flip);
+            emit(sa, sb, cp, nab, dist, hash_u32(base_key ^ (vi * 131u + 0x41u)));
+          } else {
+            let raw_id = key_id & 0x7fffffffu;
+            let ei = raw_id >> 1u;
+            let ep = raw_id & 1u;
+            let eo = SF_SDF_EDGES + (edge_off + ei) * 2u;
+            let lv = select(statF[eo + 1u].xyz, statF[eo].xyz, ep == 0u);
+            let ph = rmatT * (lv - off);
+            var max_d = -1e30;
+            var best_n = vec3f(0.0, 0.0, 1.0);
+            for (var fi = 0u; fi < nf; fi++) {
+              let pl = fplane(fo + fi);
+              let fd = dot(pl.xyz, ph) - pl.w;
+              if (fd > max_d) { max_d = fd; best_n = pl.xyz; }
+            }
+            if (max_d > thresh) { continue; }
+            let hull_out = omat * best_n;
+            let wp = mp + mmat * lv;
+            let cp = wp - (0.5 * max_d) * hull_out;
+            let nab = select(-hull_out, hull_out, flip);
+            emit(sa, sb, cp, nab, max_d, hash_u32(base_key ^ (raw_id * 137u + 0x93u)));
+          }
+          emitted_keys[emitted] = key_id;
           emitted++;
         }
       }

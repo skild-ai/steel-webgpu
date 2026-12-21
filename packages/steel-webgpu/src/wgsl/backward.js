@@ -841,8 +841,9 @@ fn backward_pullback_dofs(@builtin(global_invocation_id) gid: vec3u) {
       let dq1 = adjointF[ADJ_OFF_DQ + d];
       let dqd1 = rhs[i];
       let wi = w[i];
+      let springKe = dof_spring(d).x;
 
-      adjointF[ADJ_OFF_DQ + d] = dq1 - dt * effKp * wi;
+      adjointF[ADJ_OFF_DQ + d] = dq1 - dt * (effKp + springKe) * wi;
       adjointF[ADJ_OFF_DQD + d] = dqd1 - (dt * (damp + effKd) + dt * dt * effKp) * wi;
       adjointF[ADJ_OFF_DTAU + d] += dt * wi;
       adjointF[ADJ_OFF_DTGTQ + d] += dt * effKp * wi;
