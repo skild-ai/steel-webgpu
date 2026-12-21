@@ -50,6 +50,7 @@ const PREPARE_DEFAULTS = {
   ROD_SPLIT_SAME: 1,
   ROD_SLEEP_ON: 0,
   CTRL_KIND: 0,
+  A_BF: 0,
   A_ROD_QD: 0,
   A_ROD_VHAT: 0,
   A_ROD_TWIST: 0,
@@ -1086,6 +1087,17 @@ ${
       if (P.pick_target.w > 0.5) {
         let pb = i32(P.pick_local.w);
         if (pb >= 0 && u32(pb) < NB && body_kind(pb) == 4u && u32(body_art(pb)) == a) { veto = true; }
+      }
+      if (!veto) {
+        for (var j = j_start; j < j_end; j++) {
+          let b = statU[RU_SB + statU[RU_JOINT + j * 8u + 3u]];
+          let bf = A_BF + b * 8u;
+          if (art[bf] != 0.0 || art[bf + 1u] != 0.0 || art[bf + 2u] != 0.0 ||
+              art[bf + 4u] != 0.0 || art[bf + 5u] != 0.0 || art[bf + 6u] != 0.0) {
+            veto = true;
+            break;
+          }
+        }
       }
       if (!veto && art[A_SLP + n * 4u + 1u] < 0.5) {
         if (art[A_ROD_SLP + a * 2u] < 0.5) { moving = true; }

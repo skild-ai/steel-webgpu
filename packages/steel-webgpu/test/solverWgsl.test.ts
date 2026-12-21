@@ -233,6 +233,77 @@ describe('artwgsl sparse tree routines', () => {
     expect(ART).toContain('if (n == 1u)');
     expect(ART).toContain('var is_active: array<bool, MAXLP>;');
   });
+
+  it('zeros rejected pivot rows in inv_spd so gimbal-locked D6 joints remain symmetric and non-cancelling', () => {
+    expect(ART).toContain('if (!(diag > 1e-20)) {');
+    expect(ART).toContain('for (var k = 0u; k < n; k++) { (*D)[c * JM + k] = 0.0; Di[c * JM + k] = 0.0; }');
+
+    // Mirror exact Gauss-Jordan inv_spd logic on singular PSD blocks.
+    const invSpd = (Din: number[], n: number, JM = 6) => {
+      const D = Float32Array.from({ length: JM * JM }, (_, i) => Din[i] ?? 0);
+      const Di = new Float32Array(JM * JM);
+      for (let i = 0; i < n; i++) Di[i * JM + i] = 1;
+      for (let c = 0; c < n; c++) {
+        const diag = D[c * JM + c];
+        if (!(diag > 1e-20)) {
+          for (let k = 0; k < n; k++) {
+            D[c * JM + k] = 0;
+            Di[c * JM + k] = 0;
+          }
+          continue;
+        }
+        const pv = 1 / diag;
+        for (let k = 0; k < n; k++) {
+          D[c * JM + k] *= pv;
+          Di[c * JM + k] *= pv;
+        }
+        for (let r = 0; r < n; r++) {
+          if (r === c) continue;
+          const f = D[r * JM + c];
+          if (f === 0) continue;
+          for (let k = 0; k < n; k++) {
+            D[r * JM + k] -= f * D[c * JM + k];
+            Di[r * JM + k] -= f * Di[c * JM + k];
+          }
+        }
+      }
+      return Di;
+    };
+
+    // Gimbal-locked XYZ D6 at [0, pi/2, 0] with unit inertia & zero armature: axes [ex, ey, ex]
+    const JM = 6;
+    const Dgimbal = new Array<number>(JM * JM).fill(0);
+    const mat3 = [
+      [1, 0, 1],
+      [0, 1, 0],
+      [1, 0, 1],
+    ];
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) Dgimbal[r * JM + c] = mat3[r][c];
+    const Di = invSpd(Dgimbal, 3, JM);
+    expect(Di[0]).toBeCloseTo(1, 6);
+    expect(Di[1 * JM + 1]).toBeCloseTo(1, 6);
+    expect(Di[2 * JM]).toBe(0);
+    expect(Di[2]).toBe(0);
+    expect(Di[2 * JM + 2]).toBe(0);
+
+    // Mid-row singular PSD block [[1, 1, 1], [1, 1, 1], [1, 1, 2]] -> [[2, 0, -1], [0, 0, 0], [-1, 0, 1]]
+    const Dmid = new Array<number>(JM * JM).fill(0);
+    const mid3 = [
+      [1, 1, 1],
+      [1, 1, 1],
+      [1, 1, 2],
+    ];
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) Dmid[r * JM + c] = mid3[r][c];
+    const DiMid = invSpd(Dmid, 3, JM);
+    expect(DiMid[0]).toBeCloseTo(2, 6);
+    expect(DiMid[2]).toBeCloseTo(-1, 6);
+    expect(DiMid[2 * JM]).toBeCloseTo(-1, 6);
+    expect(DiMid[2 * JM + 2]).toBeCloseTo(1, 6);
+    for (let k = 0; k < 3; k++) {
+      expect(DiMid[1 * JM + k]).toBe(0);
+      expect(DiMid[k * JM + 1]).toBe(0);
+    }
+  });
 });
 
 describe('prepareWGSL & solveWGSL generation', () => {

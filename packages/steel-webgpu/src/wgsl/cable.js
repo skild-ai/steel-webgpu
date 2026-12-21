@@ -34,6 +34,7 @@ const DEFAULT_ROD_CONSTS = {
   // Counts
   NB: 0,
   NA: 0,
+  A_BF: 0,
   A_SLP: 0,
   ROD_NA: 0,
   ROD_NJ: 0,
@@ -313,6 +314,18 @@ fn rod_b_mass(b: u32)    -> f32   { return statF[RF_BODY + b * 2u].w; }
 fn rod_b_com(b: u32)     -> vec3f { return statF[RF_BODY + b * 2u + 1u].xyz; }
 fn rod_b_radius(b: u32)  -> f32   { return statF[RF_BODY + b * 2u + 1u].w; }
 fn rod_b_scene(b: u32)   -> u32   { return statU[RU_SB + b]; }
+fn rod_b_gravity(csb: u32) -> vec3f {
+  let no_grav = (u32(statF[SF_BODY + csb * 8u + 7u].w) & 2u) != 0u;
+  return select(P.gravity.xyz, vec3f(0.0), no_grav);
+}
+fn rod_b_force(csb: u32) -> vec3f {
+  let o = A_BF + csb * 8u;
+  return vec3f(art[o], art[o + 1u], art[o + 2u]);
+}
+fn rod_b_torque(csb: u32) -> vec3f {
+  let o = A_BF + csb * 8u + 4u;
+  return vec3f(art[o], art[o + 1u], art[o + 2u]);
+}
 
 fn rod_j_xp(j: u32)      -> RodXForm {
   let o = RF_JOINT + j * 10u;
@@ -417,6 +430,10 @@ fn rod_fwd_fk_art(a: u32) -> bool {
     if (!woke) {
       for (var j = j_start; j < j_end; j = j + 1u) {
         let child = rod_j_cbody(j);
+        let csb = rod_b_scene(child);
+        let f_ext = rod_b_force(csb);
+        let t_ext = rod_b_torque(csb);
+        if (dot(f_ext, f_ext) + dot(t_ext, t_ext) > 0.0) { woke = true; break; }
         let imp_c = A_ROD_IMP + child * 6u;
         var imp_sq = 0.0;
         for (var k = 0u; k < 6u; k = k + 1u) {
@@ -607,7 +624,9 @@ fn rod_fwd_prep_joint(j: u32) {
   let dc = rod_j_dcount(j);
   let cs = rod_j_cstart(j);
   let dt = P.dt;
-  let gravity = P.gravity.xyz;
+  let g_b = rod_b_gravity(csb);
+  let f_ext = rod_b_force(csb);
+  let t_ext = rod_b_torque(csb);
 
   let acc_base = A_ROD_ACC + child * ROD_ABA_ACCUM_FLOATS;
   let x_child_q = poses[P_BODY + csb * 2u + 1u];
@@ -639,8 +658,8 @@ fn rod_fwd_prep_joint(j: u32) {
   }
   let mom = qrot(x_child_q, prin * qinvrot(x_child_q, v_ang));
   let ia_ang = qrot(x_child_q, prin * qinvrot(x_child_q, a_ang));
-  let force_b = m * (a_com - gravity) + (m * max(F_ROD_LDAMP, 0.0)) * v_com;
-  let torque_b = ia_ang + cross(v_ang, mom) + max(F_ROD_ADAMP, 0.0) * mom;
+  let force_b = m * (a_com - g_b) + (m * max(F_ROD_LDAMP, 0.0)) * v_com - f_ext;
+  let torque_b = ia_ang + cross(v_ang, mom) + max(F_ROD_ADAMP, 0.0) * mom - t_ext;
   art[acc_base + 36u] = force_b.x; art[acc_base + 37u] = force_b.y; art[acc_base + 38u] = force_b.z;
   art[acc_base + 39u] = torque_b.x; art[acc_base + 40u] = torque_b.y; art[acc_base + 41u] = torque_b.z;
 
@@ -1035,7 +1054,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let j_start = rod_art_jstart(a);
   let j_end = rod_art_jend(a);
   let dt = P.dt;
-  let gravity = P.gravity.xyz;
 
   // Check for wake events BEFORE skipping a sleeping cable articulation.
   // Always restore the constrained FK pose and zero gravity-integrated velocity while asleep,
@@ -1082,6 +1100,12 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       poses[P_BODY + csb * 2u] = vec4f(com_world, 0.0);
       poses[P_BODY + csb * 2u + 1u] = x_child.q;
 
+      let f_ext = rod_b_force(csb);
+      let t_ext = rod_b_torque(csb);
+      if (dot(f_ext, f_ext) + dot(t_ext, t_ext) > 0.0) {
+        woke = true;
+        wake_max_j = j;
+      }
       let imp_c = A_ROD_IMP + child * 6u;
       var imp_sq = 0.0;
       for (var k = 0u; k < 6u; k = k + 1u) {
@@ -1100,9 +1124,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         let v_post_lin = vel[csb * 2u].xyz;
         let v_post_ang = vel[csb * 2u + 1u].xyz;
         // Only treat non-zero post-solve velocities as potential impacts (rigid-asleep bodies stay 0),
-        // and subtract gravity * dt so free-body gravity integration alone never wakes a sleeping cable.
+        // and subtract per-body gravity * dt so free-body gravity integration alone never wakes a sleeping cable.
         if (dot(v_post_lin, v_post_lin) > 1.0e-12 || dot(v_post_ang, v_post_ang) > 1.0e-12) {
-          let dv_lin = v_post_lin - (v_pre_lin + gravity * dt);
+          let dv_lin = v_post_lin - (v_pre_lin + rod_b_gravity(csb) * dt);
           let dv_ang = v_post_ang - v_pre_ang;
           if (length(dv_lin) > F_ROD_SLEEP_LIN || length(dv_ang) > F_ROD_SLEEP_ANG) {
             let prin_raw = rod_b_inertia(child);
@@ -1188,7 +1212,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       let v_pre_ang = vec3f(art[tw_c + 3u], art[tw_c + 4u], art[tw_c + 5u]);
       let v_post_lin = vel[csb * 2u].xyz;
       let v_post_ang = vel[csb * 2u + 1u].xyz;
-      let dv_lin = v_post_lin - (v_pre_lin + gravity * dt);
+      let dv_lin = v_post_lin - (v_pre_lin + rod_b_gravity(csb) * dt);
       let dv_ang = v_post_ang - v_pre_ang;
       if (dot(dv_lin, dv_lin) > 1.0e-10 || dot(dv_ang, dv_ang) > 1.0e-10) {
         let prin_raw = rod_b_inertia(child);

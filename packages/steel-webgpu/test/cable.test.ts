@@ -26,6 +26,7 @@ import { prepareWGSL } from '../src/wgsl/prepare.js';
 import { solveWGSL } from '../src/wgsl/solve.js';
 
 import { SceneBuilder } from '../src/builder.js';
+import { Sim } from '../src/sim.js';
 
 function makeStraightPoints(nSegments: number, segLen: number, axis: [number, number, number] = [1, 0, 0]) {
   const pts: [number, number, number][] = [];
@@ -490,7 +491,7 @@ describe('WGSL shader generation', () => {
     // Sleeping cables must check wake events (A_ROD_TOUCH, A_ROD_IMP, isolated impact dv) before returning on A_ROD_SLP
     expect(fwd).toContain('var woke = art[A_ROD_TOUCH + a] > 0.5;');
     expect(bwd).toContain('var woke = art[A_ROD_TOUCH + a] > 0.5;');
-    expect(bwd).toContain('let dv_lin = v_post_lin - (v_pre_lin + gravity * dt);');
+    expect(bwd).toContain('let dv_lin = v_post_lin - (v_pre_lin + rod_b_gravity(csb) * dt);');
     expect(bwd).toContain('if (woke) {');
     expect(bwd).toContain('art[A_ROD_SLP + a * 2u + 1u] = 0.0;');
   });
@@ -1021,5 +1022,109 @@ describe('SceneBuilder cable compilation (world anchors, explicit frames, wake o
     expect(slv).toContain('momentum_post_cables');
     expect(slv).toContain('subgroupAdd');
     expect(slv).toContain('clamp(round(v / q), vec3f(-2.0e9), vec3f(2.0e9))');
+
+    // RodTree honors per-body gravity, applied COM wrenches (A_BF), and wakes sleeping cables on A_BF.
+    expect(fwd).toContain('fn rod_b_gravity(csb: u32) -> vec3f');
+    expect(fwd).toContain('fn rod_b_force(csb: u32) -> vec3f');
+    expect(fwd).toContain('fn rod_b_torque(csb: u32) -> vec3f');
+    expect(fwd).toContain('let force_b = m * (a_com - g_b) + (m * max(F_ROD_LDAMP, 0.0)) * v_com - f_ext;');
+    expect(fwd).toContain('let torque_b = ia_ang + cross(v_ang, mom) + max(F_ROD_ADAMP, 0.0) * mom - t_ext;');
+    expect(fwd).toContain('if (dot(f_ext, f_ext) + dot(t_ext, t_ext) > 0.0) { woke = true; break; }');
+    expect(prep).toContain('let bf = A_BF + b * 8u;');
+    const bwdAba = rodTreeBackwardABAWGSL(C);
+    expect(bwdAba).toContain('rod_b_gravity(csb) * dt');
+    expect(bwdAba).toContain('dot(f_ext, f_ext) + dot(t_ext, t_ext) > 0.0');
+  });
+
+  test('stepRodTreeCPU honors per-body bodyNoGravity and externalWrenches', () => {
+    const b = new SceneBuilder({ gravity: [0, 0, -9.81], fps: 100 });
+    const b0 = b.addBody({ xform: [0, 0, 1, 0, 0, 0, 1], mass: 1, inertia: [0.01, 0, 0, 0, 0.01, 0, 0, 0, 0.01] });
+    const b1 = b.addBody({ xform: [0, 0, 1.1, 0, 0, 0, 1], mass: 1, inertia: [0.01, 0, 0, 0, 0.01, 0, 0, 0, 0.01] });
+    b.addJointCable(b0, b1, {
+      parentXform: [0, 0, 0.05, 0, 0, 0, 1],
+      childXform: [0, 0, -0.05, 0, 0, 0, 1],
+      extensible: true,
+      stretchStiffness: 1000,
+      bendStiffness: 1,
+      twistStiffness: 1,
+    });
+    const scene = b.finalize();
+    const tree = compileRodTree(scene.json.cables ?? [], scene.json.bodies, scene.json.joints);
+
+    // Per-body gravity disabled on both segments -> zero Z velocity under gravity.
+    const stNoGrav = createRodTreeState(tree);
+    stepRodTreeCPU(tree, stNoGrav, 0.01, { gravity: [0, 0, -9.81], bodyNoGravity: [true, true] });
+    expect(stNoGrav.bodyTwists[2]).toBeCloseTo(0, 6);
+    expect(stNoGrav.bodyTwists[8]).toBeCloseTo(0, 6);
+
+    // +10 N applied force along X on both 1 kg segments -> vx = 0.1 m/s after 10 ms.
+    const stWrench = createRodTreeState(tree);
+    const w = new Float64Array([10, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0]);
+    stepRodTreeCPU(tree, stWrench, 0.01, { gravity: [0, 0, 0], externalWrenches: w });
+    expect(stWrench.bodyTwists[0]).toBeCloseTo(0.1, 5);
+    expect(stWrench.bodyTwists[6]).toBeCloseTo(0.1, 5);
+  });
+
+  test('Sim.setBodyMassProperties keeps RodTree RF_BODY and host arrays in sync and rejects off-diagonal inertia', () => {
+    const b = new SceneBuilder({ gravity: [0, 0, -9.81], fps: 100 });
+    const seg = b.addBody({ xform: [0, 0, 1, 0, 0, 0, 1], mass: 1, inertia: [0.01, 0, 0, 0, 0.01, 0, 0, 0, 0.01] });
+    b.addJointCable(-1, seg, {
+      parentXform: [0, 0, 1, 0, 0, 0, 1],
+      childXform: [0, 0, 0, 0, 0, 0, 1],
+      extensible: true,
+      stretchStiffness: 10000,
+      stretchDamping: 0,
+    });
+    const scene = b.finalize();
+    const rodTree = compileRodTree(scene.json.cables ?? [], scene.json.bodies, scene.json.joints);
+    const SF_BODY = 0;
+    const RF_BODY = 16;
+    const statF = new Float32Array((RF_BODY + Math.ceil(rodTree.rodStatF.length / 4)) * 4);
+    statF[(SF_BODY + seg * 8) * 4 + 3] = 0;
+    statF.set(rodTree.rodStatF, RF_BODY * 4);
+    const origRadius = statF[RF_BODY * 4 + 7];
+    const writes: Array<{ byteOffset: number; len: number; values: number[] }> = [];
+    const mockSim = {
+      NB: 1,
+      bodyKind: [4],
+      rodBodyOfSceneBody: new Int32Array([0]),
+      rodTree,
+      scene,
+      statF,
+      massEpoch: 0,
+      layout: { SF: { SF_BODY }, RF: { RF_BODY } },
+      buffers: { statF: {} },
+      device: {
+        queue: {
+          writeBuffer(_buf: unknown, byteOffset: number, data: Float32Array) {
+            writes.push({ byteOffset, len: data.length, values: Array.from(data) });
+          },
+        },
+      },
+    };
+
+    Sim.prototype.setBodyMassProperties.call(mockSim, seg, { mass: 2, com: [0, 0, 0.02], inertia: [0.02, 0.03, 0.04] });
+    expect(rodTree.bodyMass[0]).toBeCloseTo(2, 6);
+    expect(Array.from(rodTree.bodyInertia)).toEqual([expect.closeTo(0.02, 6), expect.closeTo(0.03, 6), expect.closeTo(0.04, 6)]);
+    expect(Array.from(rodTree.bodyCom)).toEqual([expect.closeTo(0, 6), expect.closeTo(0, 6), expect.closeTo(0.02, 6)]);
+    const ro = RF_BODY * 4;
+    expect(statF[ro + 0]).toBeCloseTo(0.02, 6);
+    expect(statF[ro + 1]).toBeCloseTo(0.03, 6);
+    expect(statF[ro + 2]).toBeCloseTo(0.04, 6);
+    expect(statF[ro + 3]).toBeCloseTo(2, 6);
+    expect(statF[ro + 6]).toBeCloseTo(0.02, 6);
+    expect(statF[ro + 7]).toBe(origRadius);
+    expect(writes).toHaveLength(2);
+    expect(writes[0]).toMatchObject({ byteOffset: 0, len: 32 });
+    expect(writes[1]).toMatchObject({ byteOffset: ro * 4, len: 8 });
+
+    // Off-diagonal inertia and non-positive mass are rejected without mutating RodTree state.
+    expect(() =>
+      Sim.prototype.setBodyMassProperties.call(mockSim, seg, {
+        inertia: [0.02, 0.005, 0, 0.005, 0.02, 0, 0, 0, 0.02],
+      }),
+    ).toThrow(/diagonal inertia/i);
+    expect(() => Sim.prototype.setBodyMassProperties.call(mockSim, seg, { mass: 0 })).toThrow(/positive mass/i);
+    expect(rodTree.bodyMass[0]).toBeCloseTo(2, 6);
   });
 });

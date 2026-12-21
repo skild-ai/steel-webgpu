@@ -218,7 +218,10 @@ fn inv_spd(D: ptr<function, array<f32, 36>>, n: u32) -> array<f32, 36> {
   for (var i = 0u; i < n; i++) { Di[i * JM + i] = 1.0; }
   for (var c = 0u; c < n; c++) {
     let diag = (*D)[c * JM + c];
-    if (!(diag > 1e-20)) { continue; }
+    if (!(diag > 1e-20)) {
+      for (var k = 0u; k < n; k++) { (*D)[c * JM + k] = 0.0; Di[c * JM + k] = 0.0; }
+      continue;
+    }
     let pv = 1.0 / diag;
     for (var k = 0u; k < n; k++) { (*D)[c * JM + k] *= pv; Di[c * JM + k] *= pv; }
     for (var r = 0u; r < n; r++) {

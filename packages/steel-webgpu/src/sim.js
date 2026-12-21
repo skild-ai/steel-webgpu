@@ -296,6 +296,7 @@ export class Sim {
       ? compileRodTree(S.cables, S.bodies, S.joints, { rodAnchors: S.rod_anchors ?? [], rodClamps: S.rod_clamps ?? [] })
       : null;
     const hasCables = !!rodTree;
+    const rodBodyOfSceneBody = new Int32Array(NB).fill(-1);
     if (rodTree) {
       for (let rb = 0; rb < rodTree.bodyCount; rb++) {
         const sb = rodTree.sceneBody[rb];
@@ -303,10 +304,12 @@ export class Sim {
           bodyKind[sb] = 4;
           bodyArt[sb] = rodTree.bodyArt ? rodTree.bodyArt[rb] : 0;
           bodyLink[sb] = rb;
+          rodBodyOfSceneBody[sb] = rb;
           this.draggable[sb] = S.mouse_drag !== false && !S.bodies.kinematic?.[sb];
         }
       }
     }
+    this.rodBodyOfSceneBody = rodBodyOfSceneBody;
     // Unique hull edges (v0 < v1) with their two faces, for the Gauss-map edge test.
     const hullEdges = hulls.map((h) => {
       const fs = u32(h.face_start), fv = u32(h.face_verts), faces = new Map(), edges = [];
@@ -1431,12 +1434,32 @@ export class Sim {
   setBodyMassProperties(body, { mass, com, inertia } = {}) {
     if (body < 0 || body >= this.NB) throw new Error(`body ${body} out of range [0, ${this.NB})`);
     const B = this.scene.json.bodies;
-    const m = mass ?? B.mass[body];
-    const c = com ?? B.com[body];
-    const I = inertia ?? B.inertia[body];
-    const props = computePrincipalInertia(m, c, I);
+    const isRod = this.bodyKind[body] === 4 && !!this.rodTree;
     const o = (this.layout.SF.SF_BODY + body * 8) * 4;
-    const kinematic = !!B.kinematic?.[body];
+    const rb = isRod ? (this.rodBodyOfSceneBody?.[body] ?? Math.round(this.statF[o + 3])) : -1;
+    const m = mass ?? (isRod && rb >= 0 ? this.rodTree.bodyMass[rb] : B.mass[body]);
+    const c = com ?? (isRod && rb >= 0
+      ? [this.rodTree.bodyCom[rb * 3], this.rodTree.bodyCom[rb * 3 + 1], this.rodTree.bodyCom[rb * 3 + 2]]
+      : B.com[body]);
+    const defaultI = isRod && rb >= 0
+      ? [this.rodTree.bodyInertia[rb * 3], 0, 0, 0, this.rodTree.bodyInertia[rb * 3 + 1], 0, 0, 0, this.rodTree.bodyInertia[rb * 3 + 2]]
+      : B.inertia[body];
+    const I = inertia ?? defaultI;
+    const props = computePrincipalInertia(m, c, I);
+    if (isRod && rb >= 0) {
+      const offDiag = Math.max(Math.abs(props.inertia[1]), Math.abs(props.inertia[2]), Math.abs(props.inertia[5]));
+      const diagScale = Math.max(Math.abs(props.inertia[0]), Math.abs(props.inertia[4]), Math.abs(props.inertia[8]), 1);
+      if (offDiag > 1e-9 * diagScale) {
+        throw new Error(`setBodyMassProperties: RodTree body ${body} only supports diagonal inertia in the body frame`);
+      }
+      if (!(props.mass > 0)) {
+        throw new Error(`setBodyMassProperties: RodTree body ${body} requires positive mass (got ${props.mass})`);
+      }
+      if (props.inertia[0] < 0 || props.inertia[4] < 0 || props.inertia[8] < 0) {
+        throw new Error(`setBodyMassProperties: RodTree body ${body} requires non-negative diagonal inertia`);
+      }
+    }
+    const kinematic = isRod ? false : !!B.kinematic?.[body];
     this.statF[o] = props.mass > 0 && !kinematic ? props.invMass : 0;
     this.statF.set([props.com[0], props.com[1], props.com[2], Math.max(props.mass, 0)], o + 4);
     for (let r = 0; r < 3; r++) {
@@ -1452,6 +1475,32 @@ export class Sim {
     B.inertia[body] = [...props.inertia];
     this.massEpoch++;
     this.device.queue.writeBuffer(this.buffers.statF, o * 4, this.statF.subarray(o, o + 32));
+    if (isRod && rb >= 0) {
+      const rIx = Math.max(props.inertia[0], 1e-8);
+      const rIy = Math.max(props.inertia[4], 1e-8);
+      const rIz = Math.max(props.inertia[8], 1e-8);
+      const rMass = Math.max(props.mass, 1e-6);
+      this.rodTree.bodyMass[rb] = rMass;
+      this.rodTree.bodyInertia[rb * 3 + 0] = rIx;
+      this.rodTree.bodyInertia[rb * 3 + 1] = rIy;
+      this.rodTree.bodyInertia[rb * 3 + 2] = rIz;
+      this.rodTree.bodyCom[rb * 3 + 0] = props.com[0];
+      this.rodTree.bodyCom[rb * 3 + 1] = props.com[1];
+      this.rodTree.bodyCom[rb * 3 + 2] = props.com[2];
+      const ro = (this.layout.RF.RF_BODY + rb * 2) * 4;
+      this.statF[ro + 0] = rIx;
+      this.statF[ro + 1] = rIy;
+      this.statF[ro + 2] = rIz;
+      this.statF[ro + 3] = rMass;
+      this.statF[ro + 4] = props.com[0];
+      this.statF[ro + 5] = props.com[1];
+      this.statF[ro + 6] = props.com[2];
+      if (this.rodTree.rodStatF) {
+        const rfo = (this.rodTree.layout.RF_BODY + rb * 2) * 4;
+        this.rodTree.rodStatF.set(this.statF.subarray(ro, ro + 8), rfo);
+      }
+      this.device.queue.writeBuffer(this.buffers.statF, ro * 4, this.statF.subarray(ro, ro + 8));
+    }
     return props;
   }
 
@@ -1462,6 +1511,9 @@ export class Sim {
     }
     if (this.tapeOverflowed) {
       throw new Error(`Sim.backward(): tape capacity exceeded (maxTapeSteps=${this.tapeLayout.constants.TAPE_MAX_STEPS}); rollout advanced past recorded tape`);
+    }
+    if ((this.C?.NLOOP ?? 0) > 0 || (this.C?.NCLOS ?? 0) > 0) {
+      throw new Error('Sim.backward(): loop closures are not yet supported in GPU backward; refusing to return unconstrained gradients');
     }
     const steps = Math.min(opts.steps ?? this.tapeSteps, this.tapeSteps);
     const tl = this.tapeLayout.constants;
@@ -1548,6 +1600,10 @@ export class Sim {
     const artContactFlag = outF[tl.ADJ_OFF_OVERFLOW + 1];
     if (artContactFlag > 0) {
       throw new Error('Sim.backward(): active contact rows on articulated bodies are not yet supported in GPU backward; refusing to return unconstrained gradients');
+    }
+    const jointLimitFlag = outF[tl.ADJ_OFF_OVERFLOW + 3];
+    if (jointLimitFlag > 0) {
+      throw new Error('Sim.backward(): active joint limits are not yet supported in GPU backward; refusing to return unconstrained gradients');
     }
     const overflowCount = outF[tl.ADJ_OFF_OVERFLOW];
     if (overflowCount > 0) {

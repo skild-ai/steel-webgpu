@@ -2034,6 +2034,7 @@ export function stepRodTreeCPU(tree, state, dt, opts = {}) {
   const sleepAngThresh = opts.sleepAngThresh ?? ROD_SLEEP_ANG_THRESH;
   const sleepStepsReq = opts.sleepSteps ?? ROD_SLEEP_STEPS;
   const externalWrenches = opts.externalWrenches ?? null; // optional Float64Array(bodyCount * 6)
+  const bodyNoGravity = opts.bodyNoGravity ?? null; // optional boolean[] / Uint8Array(bodyCount)
   const wake = Boolean(opts.wake);
 
   if (wake) {
@@ -2177,7 +2178,8 @@ export function stepRodTreeCPU(tree, state, dt, opts = {}) {
       const aLocal = quatInvRot(rotB, aAng);
       const mom = quatRot(rotB, [prin[0] * wLocal[0], prin[1] * wLocal[1], prin[2] * wLocal[2]]);
       const IaAng = quatRot(rotB, [prin[0] * aLocal[0], prin[1] * aLocal[1], prin[2] * aLocal[2]]);
-      let force = v3Add(v3Scale(v3Sub(aCom, gravity), m), v3Scale(vCom, m * linearDamping));
+      const gBody = bodyNoGravity && bodyNoGravity[child] ? [0, 0, 0] : gravity;
+      let force = v3Add(v3Scale(v3Sub(aCom, gBody), m), v3Scale(vCom, m * linearDamping));
       let torque = v3Add(v3Add(IaAng, v3Cross(va, mom)), v3Scale(mom, angularDamping));
 
       if (externalWrenches) {
