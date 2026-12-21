@@ -665,14 +665,14 @@ def compute_duck_fk(
 def build_scene(
     omega: float = 7.6,
     ramp: float = 0.42,
-    phase_offset: float = -0.88 * math.pi,
-    rope_length: float = 1.135,
+    phase_offset: float = 0.10 * math.pi,
+    rope_length: float = 1.255,
     n_rope_segs: int = 30,
-    x_arm_base: float = 1.00,
-    x_tcp: float = 0.54,
-    y_center: float = -0.02,
-    z_center: float = 0.465,
-    orbit_radius: float = 0.27,
+    x_arm_base: float = 1.06,
+    x_tcp: float = 0.60,
+    y_center: float = 0.05,
+    z_center: float = 0.385,
+    orbit_radius: float = 0.24,
     jump_base: list[float] | None = None,
     mlp_weights: dict | None = None,
     out_dir: Path = OUT_DIR,
@@ -1136,8 +1136,8 @@ def build_scene(
             })
             duck_shape_ids.append(sid)
 
-        # 2) Shins, trunk, and head collision boxes (derived directly from their real visual STL bounds!)
-        if db["name"] in ("trunk_assembly", "head_assembly", "knee_and_ankle_assembly_2", "knee_and_ankle_assembly_4"):
+        # 2) Foot shells, shins, trunk, and head collision boxes (derived directly from their real visual STL bounds!)
+        if db["name"] in ("trunk_assembly", "head_assembly", "knee_and_ankle_assembly_2", "knee_and_ankle_assembly_4", "foot_assembly", "foot_assembly_2"):
             all_v = []
             for vis in db["visuals"]:
                 verts = stl_cache[vis["mesh_file"]][1]
@@ -1146,6 +1146,10 @@ def build_scene(
             pts = np.vstack(all_v)
             lo = pts.min(axis=0)
             hi = pts.max(axis=0)
+            # For foot_assembly shells, lift the bottom slightly above the TPU sole so flat floor contact stays on the sole pad.
+            if db["name"] in ("foot_assembly", "foot_assembly_2"):
+                lo = lo.copy()
+                lo[2] = lo[2] + 0.008
             ctr = 0.5 * (lo + hi)
             # Slightly inset (0.90) so bounding box fits the curved shell tightly without phantom air gaps
             half = np.maximum(0.45 * (hi - lo), 0.012)
@@ -1191,14 +1195,19 @@ def build_scene(
     def catenary_pts(sag: float) -> np.ndarray:
         s_grid = np.linspace(0.0, 1.0, n_rope_segs + 1)
         pts = np.zeros((n_rope_segs + 1, 3), dtype=np.float64)
+        # Angle long initial catenary gently backward (+Y) so t=0 never dips below floor
+        z_max_drop = max(min(float(tcp_L_pos[2]), float(tcp_R_pos[2])) - 0.025, 0.05)
+        dz_frac = min(1.0, z_max_drop / max(sag, 1e-6))
+        dy_frac = math.sqrt(max(0.0, 1.0 - dz_frac * dz_frac))
         for i, s in enumerate(s_grid):
             p = (1.0 - s) * tcp_L_pos + s * tcp_R_pos
-            # Smooth hang down in -Z (kept >= 0.02 m above floor)
-            p[2] -= sag * 4.0 * s * (1.0 - s)
+            arch = sag * 4.0 * s * (1.0 - s)
+            p[1] += arch * dy_frac
+            p[2] -= arch * dz_frac
             pts[i] = p
         return pts
 
-    lo_s, hi_s = 0.0, 0.50
+    lo_s, hi_s = 0.0, 0.90
     for _ in range(40):
         mid_s = 0.5 * (lo_s + hi_s)
         pts_m = catenary_pts(mid_s)
@@ -1464,7 +1473,7 @@ def build_scene(
         "target_frames": 0,
         "driven": 0,
         "targets_held": False,
-        "mouse_drag": True,
+        "mouse_drag": "all",
         "integral_count": 0,
         "demo": "franka_duck_jump_rope",
         "control": control,

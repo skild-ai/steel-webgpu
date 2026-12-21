@@ -537,7 +537,7 @@ def main() -> None:
         #   Gens 23..36: 20s (24 jumps), perturb=0.014, push=0.14 -> 60-90% survival!
         # =====================================================================
         p1_mean, sig1 = make_stage1_init()
-        p1_mean[0] = 2.43  # proven sweet spot from S1 17-24!
+        p1_mean[0] = 1.85  # matches th@y=0 ~ 2.50 rad for omega=7.6, L=1.255m, zc=0.385m long rope
         sig1_cur = sig1.copy()
         best_p1 = p1_mean.copy(); best_r1 = -1e18
 
@@ -598,15 +598,15 @@ def main() -> None:
     # STAGE 2: Full 1,278-param Antithetic Rank-ES + Adam + Push & Phase Robustness
     # =========================================================================
     _, sig1_ref = make_stage1_init()
-    sig2 = np.full(p2_mean.size, 0.0020 if resume else 0.0085, dtype=np.float64)
-    sig2[:16] = sig1_ref[:16] * (0.025 if resume else 0.12)
+    sig2 = np.full(p2_mean.size, 0.0028 if resume else 0.0085, dtype=np.float64)
+    sig2[:16] = sig1_ref[:16] * (0.07 if resume else 0.12)
     m2 = np.zeros_like(p2_mean); v2 = np.zeros_like(p2_mean)
     best_p2 = p_s1_full.copy(); best_r2 = -1e18
-    n_s2 = 20 if resume else 20
+    n_s2 = 24 if resume else 24
 
     print(f"\n=== Stage 2: Full 24->32->14 Antithetic CRN Rank-ES + Adam + Push/Phase Robustness ({n_s2} gens) ===")
     for gen in range(1, n_s2 + 1):
-        n_frames = 720 if resume else 1260
+        n_frames = 1200 if resume else 1260
         sigma = sig2 * (1.0 if gen <= (n_s2 * 2 // 3) else 0.55)
         eps = rng.normal(0.0, 1.0, size=(half - 1, p2_mean.size))
         pop2 = np.empty((W, p2_mean.size), dtype=np.float64)
@@ -621,8 +621,8 @@ def main() -> None:
 
         t_g = time.perf_counter()
         rewards, st = trainer.evaluate_batch(
-            pop2, n_frames=n_frames, perturb_std=0.008, push_prob=1.0 if resume else 0.18,
-            rng=rng, clean_prefix=2, phase_jitter_std=0.060, paired_crn=True,
+            pop2, n_frames=n_frames, perturb_std=0.008, push_prob=0.25 if resume else 0.18,
+            rng=rng, clean_prefix=2, phase_jitter_std=0.055, paired_crn=True,
         )
         dt_g = time.perf_counter() - t_g
 
@@ -646,7 +646,7 @@ def main() -> None:
         v2 = 0.99 * v2 + 0.01 * (nat_grad ** 2)
         m_hat = m2 / (1.0 - 0.85 ** gen)
         v_hat = v2 / (1.0 - 0.99 ** gen)
-        p2_mean = p2_mean + (0.0014 if resume else 0.008) * m_hat / (np.sqrt(v_hat) + 1e-8)
+        p2_mean = p2_mean + (0.0018 if resume else 0.008) * m_hat / (np.sqrt(v_hat) + 1e-8)
 
         print(
             f"[S2 {gen:2d}/{n_s2}] ({dt_g:.1f}s) | meanR={st['mean_reward']:7.1f} pertBestR={rewards[idx_pert]:8.1f} "
@@ -763,10 +763,10 @@ def main() -> None:
     print(f"  Overall best clean jumps={st_clean['best_jumps']}, hits={st_clean['best_hits']}, clr={st_clean['best_clear_cm']:+.1f}cm, peak={st_clean['best_peak_cm']:.1f}cm")
 
     best_idx = int(np.argmax([
-        0.20 * r_clean[i] + 0.50 * rob_scores[i]
-        + (6000.0 if (st_clean["alive"][i] and st_clean["hits"][i] == 0) else 0.0)
+        1.0 * r_clean[i] + 0.60 * rob_scores[i]
+        + (10000.0 if (st_clean["alive"][i] and st_clean["hits"][i] == 0) else 0.0)
         + 6000.0 * rob_alive[i]
-        + 8000.0 * push_alive[i]
+        + 6000.0 * push_alive[i]
         + (4000.0 if push_210_ok[i] else 0.0)
         for i in range(nc)
     ]))
