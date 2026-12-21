@@ -1611,8 +1611,17 @@ export class Sim {
       if (Math.hypot(g[0] ?? 0, g[1] ?? 0, g[2] ?? 0) > 0) {
         throw new Error('Sim.backward(): articulated GPU backward under non-zero gravity is not yet supported (missing pose-tangent gravity/inverse-dynamics adjoint terms)');
       }
-      if (steps > 1 && this.links?.some((l) => l.type !== JT.PRISMATIC && l.type !== JT.FIXED)) {
-        throw new Error('Sim.backward(): multi-step articulated GPU backward with rotational joints is not yet supported (missing pose-tangent mass-matrix/Coriolis adjoint terms)');
+      // The mass matrix is constant only for prismatic trees and for a lone revolute on a fixed base.
+      const links = this.links ?? [];
+      const rootOf = (i) => { while (links[i].parent >= 0) i = links[i].parent; return i; };
+      const moving = new Map();
+      links.forEach((l, i) => { if (l.type !== JT.FIXED) moving.set(rootOf(i), (moving.get(rootOf(i)) ?? 0) + 1); });
+      const rotational = links.map((l, i) => ({ l, i })).filter(({ l }) => l.type !== JT.PRISMATIC && l.type !== JT.FIXED);
+      if (rotational.some(({ l, i }) => l.type !== JT.REVOLUTE || moving.get(rootOf(i)) > 1)) {
+        throw new Error('Sim.backward(): articulated GPU backward with a pose-dependent mass matrix is not yet supported: a rotational joint must be the only moving joint on a fixed base (missing pose-tangent mass-matrix/Coriolis adjoint terms)');
+      }
+      if (steps > 1 && rotational.length > 0) {
+        throw new Error('Sim.backward(): multi-step articulated GPU backward with rotational joints is not yet supported');
       }
     }
     const tl = this.tapeLayout.constants;

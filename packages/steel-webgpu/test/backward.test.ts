@@ -1182,6 +1182,77 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     const simOk = makeMockSim(false, 0, 0, 0, 0);
     const res = await Sim.prototype.backward.call(simOk, { dJointQd: [1, 0, 0, 0] });
     expect(res.steps).toBe(4);
+
+    // Articulations whose mass matrix depends on the pose reject even for one step (missing dM/dq adjoint).
+    const PRISMATIC = 0,
+      REVOLUTE = 1,
+      BALL = 2,
+      FIXED = 3,
+      FREE = 4;
+    const run = (links: Array<[type: number, parent: number]>, steps: number) =>
+      Sim.prototype.backward.call(
+        { ...makeMockSim(false, 0), links: links.map(([type, parent]) => ({ type, parent })) },
+        { dJointQd: [1, 0, 0, 0] },
+        { steps },
+      );
+    const poseDependent: Array<Array<[number, number]>> = [
+      [
+        [REVOLUTE, -1],
+        [REVOLUTE, 0],
+      ],
+      [
+        [PRISMATIC, -1],
+        [REVOLUTE, 0],
+      ],
+      [
+        [REVOLUTE, -1],
+        [FIXED, 0],
+        [PRISMATIC, 1],
+      ],
+      [
+        [FREE, -1],
+        [REVOLUTE, 0],
+      ],
+      [[BALL, -1]],
+    ];
+    for (const links of poseDependent) await expect(run(links, 1)).rejects.toThrow(/pose-dependent mass matrix/i);
+
+    // Constant mass matrix: a lone revolute on a fixed base (one step) and prismatic trees (any length).
+    expect(
+      (
+        await run(
+          [
+            [FIXED, -1],
+            [REVOLUTE, 0],
+            [FIXED, 1],
+          ],
+          1,
+        )
+      ).steps,
+    ).toBe(1);
+    expect(
+      (
+        await run(
+          [
+            [REVOLUTE, -1],
+            [REVOLUTE, -1],
+          ],
+          1,
+        )
+      ).steps,
+    ).toBe(1);
+    expect(
+      (
+        await run(
+          [
+            [PRISMATIC, -1],
+            [PRISMATIC, 0],
+          ],
+          4,
+        )
+      ).steps,
+    ).toBe(4);
+    await expect(run([[REVOLUTE, -1]], 4)).rejects.toThrow(/multi-step/i);
   });
 
   it('prismatic body joint force gradient scales inversely with body mass (2 kg => dt / 2)', () => {

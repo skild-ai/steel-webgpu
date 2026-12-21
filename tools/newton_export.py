@@ -498,8 +498,8 @@ def export_model(
     # Export native cable/rod joints (JointType.ROD / JT.CABLE == 7) into scene.cables.
     jt_cable = int(getattr(newton.JointType, "ROD", getattr(newton.JointType, "CABLE", 7)))
     steel_mod = getattr(model, "steel", None)
-    dahl_eps_arr = getattr(steel_mod, "joint_dahl_eps_max", None) if steel_mod is not None else None
-    dahl_tau_arr = getattr(steel_mod, "joint_dahl_tau", None) if steel_mod is not None else None
+    dahl_eps_arr = getattr(steel_mod, "dahl_eps_max", None) if steel_mod is not None else None
+    dahl_tau_arr = getattr(steel_mod, "dahl_tau", None) if steel_mod is not None else None
     dahl_eps_np = dahl_eps_arr.numpy() if dahl_eps_arr is not None else None
     dahl_tau_np = dahl_tau_arr.numpy() if dahl_tau_arr is not None else None
     jrest_q_np = jrest_q_attr.numpy() if jrest_q_attr is not None else None
