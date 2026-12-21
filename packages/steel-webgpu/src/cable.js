@@ -951,7 +951,7 @@ export function compileRodTree(cables = [], bodies = [], joints = [], extra = {}
         });
       }
 
-      // Create 6-DOF world clamp closures for any non-root pinned body or body listed in rodClamps.
+      // Create 6-DOF weld or 3-DOF swivel clamp closures for any non-root pinned body or body listed in rodClamps.
       for (const rb of comp) {
         const sb = rawBodies[rb].sceneBody;
         const clamp = clampBySceneBody.get(sb);
@@ -959,8 +959,23 @@ export function compileRodTree(cables = [], bodies = [], joints = [], extra = {}
         if (!needClamp) continue;
         const xf = getBodyXf(sb);
         const comW = v3Add(xf.p, quatRot(xf.q, rawBodies[rb].com));
-        const targetPos = clamp?.pos ? [clamp.pos[0], clamp.pos[1], clamp.pos[2]] : comW;
-        const targetQuat = clamp?.quat ? quatNorm(clamp.quat) : xf.q;
+        const anchorSceneBody =
+          typeof clamp?.anchor_body === 'number' && clamp.anchor_body >= 0 ? clamp.anchor_body : -1;
+        const lockRotation = clamp?.lock_rotation !== false;
+        let targetPos;
+        let targetQuat;
+        if (anchorSceneBody >= 0) {
+          if (clamp?.offset) {
+            targetPos = [clamp.offset[0], clamp.offset[1], clamp.offset[2]];
+          } else {
+            const axf = getBodyXf(anchorSceneBody);
+            targetPos = quatRot(quatConj(axf.q), v3Sub(comW, axf.p));
+          }
+          targetQuat = clamp?.quat ? quatNorm(clamp.quat) : [0, 0, 0, 1];
+        } else {
+          targetPos = clamp?.pos ? [clamp.pos[0], clamp.pos[1], clamp.pos[2]] : comW;
+          targetQuat = clamp?.quat ? quatNorm(clamp.quat) : xf.q;
+        }
         const compliance = clamp?.compliance ?? 1e-6;
         const twistAxis = clamp?.twist_axis ? v3Norm(clamp.twist_axis) : quatRot(targetQuat, [0, 0, 1]);
         const twistSign = clamp?.twist_sign ?? 0;
@@ -969,6 +984,8 @@ export function compileRodTree(cables = [], bodies = [], joints = [], extra = {}
           artIdx: compArtIdx,
           bodyA: -1,
           bodyB: rb,
+          anchorSceneBody,
+          lockRotation,
           targetPos,
           targetQuat,
           compliance,
@@ -1718,8 +1735,9 @@ export function compileRodTree(cables = [], bodies = [], joints = [], extra = {}
     const o = RU_CLOS + c * 4;
     rodStatU[o + 0] = (cl.artIdx ?? 0) >>> 0;
     rodStatU[o + 1] = (cl.bodyB ?? 0) >>> 0;
-    rodStatU[o + 2] = (cl.type === 'world_clamp' ? 0 : 1) >>> 0;
-    rodStatU[o + 3] = (cl.flags ?? 0) >>> 0;
+    rodStatU[o + 2] = (cl.type === 'world_clamp' ? (cl.lockRotation === false ? 2 : 0) : 1) >>> 0;
+    const anchorSb = typeof cl.anchorSceneBody === 'number' && cl.anchorSceneBody >= 0 ? cl.anchorSceneBody : -1;
+    rodStatU[o + 3] = (anchorSb >= 0 ? anchorSb + 1 : (cl.flags ?? 0)) >>> 0;
   }
   for (let c = 0; c < chunkCount; c++) {
     const ch = chunks[c];

@@ -353,7 +353,10 @@ export class Sim {
     SF.SF_PATH = off; off += Math.ceil(pathFloats / 4);
     SF.SF_LOOP = off; off += Math.max(loops.length, 1) * 5;
     SF.SF_MIMIC = off; off += Math.max(mimics.length, 1) * 2;
-    SF.SF_CTRL = off; off += 1;
+    const ctrlVec4s = S.control?.type === 'jump_rope_policy'
+      ? Math.ceil((264 + 39 * (S.control.mlp_hidden ?? 32)) / 4)
+      : 1;
+    SF.SF_CTRL = off; off += ctrlVec4s;
     // MeshSDF static float sections.
     SF.SF_SDF_HDR = off; off += Math.max(NSDF, 1) * 3;
     SF.SF_SDF_DATA = off; off += Math.max(sdfDataVec4s, 1);
@@ -626,6 +629,56 @@ export class Sim {
       ctrlKind = 3;
       const totalAngle = (ctrl.turns ?? 6.0) * 2 * Math.PI;
       statF.set([totalAngle, ctrl.t_start ?? 0.5, ctrl.t_end ?? 6.5, 0], SF.SF_CTRL * 4);
+    } else if (ctrl?.type === 'jump_rope_policy') {
+      ctrlKind = 4;
+      const H = ctrl.mlp_hidden ?? 32;
+      const base = SF.SF_CTRL * 4;
+      const reqQ = (idx) => {
+        const m = qMap.get(idx);
+        if (m === undefined) throw new Error(`jump_rope_policy: coord ${idx} not mapped`);
+        return m;
+      };
+      const reqD = (idx) => {
+        const m = dofMap.get(idx);
+        if (m === undefined) throw new Error(`jump_rope_policy: dof ${idx} not mapped`);
+        return m;
+      };
+      const hdr = [
+        ctrl.omega ?? 5.5,
+        Math.max(ctrl.ramp ?? 1.2, 1e-6),
+        ctrl.phase_offset ?? 0.0,
+        ctrl.mlp_action_scale ?? 0.45,
+        ctrl.ref_pos?.[0] ?? 0,
+        ctrl.ref_pos?.[1] ?? 0,
+        ctrl.ref_pos?.[2] ?? 0.15,
+        ctrl.ref_yaw ?? 0,
+        reqQ(ctrl.duck_free_q),
+        reqD(ctrl.duck_free_qd),
+        ctrl.arm_dofs.length,
+        ctrl.gripper_dofs.length,
+        ctrl.duck_dofs.length,
+        H,
+        ctrl.jumping_enabled === false ? 0 : 1,
+        0,
+      ];
+      statF.set(hdr, base);
+      let k = base + 16;
+      for (let i = 0; i < 14; i++) statF[k++] = reqD(ctrl.arm_dofs[i]);
+      for (let i = 0; i < 14; i++) {
+        for (let j = 0; j < 9; j++) statF[k++] = ctrl.arm_fourier[i][j];
+      }
+      for (let i = 0; i < 4; i++) statF[k++] = i < ctrl.gripper_dofs.length ? reqD(ctrl.gripper_dofs[i]) : 0;
+      for (let i = 0; i < 4; i++) statF[k++] = i < ctrl.gripper_targets.length ? ctrl.gripper_targets[i] : 0;
+      for (let i = 0; i < 14; i++) statF[k++] = reqQ(ctrl.duck_q_idx[i]);
+      for (let i = 0; i < 14; i++) statF[k++] = reqD(ctrl.duck_dofs[i]);
+      for (let i = 0; i < 14; i++) statF[k++] = ctrl.duck_home[i];
+      for (let i = 0; i < 14; i++) statF[k++] = ctrl.duck_lower[i];
+      for (let i = 0; i < 14; i++) statF[k++] = ctrl.duck_upper[i];
+      for (let i = 0; i < 16; i++) statF[k++] = ctrl.jump_base[i];
+      statF.set(ctrl.mlp_w1, k); k += H * 24;
+      statF.set(ctrl.mlp_b1, k); k += H;
+      statF.set(ctrl.mlp_w2, k); k += 14 * H;
+      statF.set(ctrl.mlp_b2, k);
     }
 
     // Capacities.
@@ -676,7 +729,7 @@ export class Sim {
       hasNonFreeArticulation: arts.some((a) => links[a.linkStart]?.type !== JT.FREE),
       worldDofs: ND,
     });
-    if (pinchStatus.active) {
+    if (SV.pinch_blocks || pinchStatus.active) {
       throw new Error('solver.pinch_blocks is not yet supported on GPU (in-sweep pinch block solve after gravity is not wired)');
     }
     const pinchActive = false;

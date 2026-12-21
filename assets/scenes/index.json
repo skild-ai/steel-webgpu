@@ -329,6 +329,13 @@
   "short": "A Franka FR3 arm picks up a deformable cable, carries it, and places it."
  },
  {
+  "name": "franka_duck_jump_rope",
+  "title": "Franka jump rope & Roboduck",
+  "about": "Two Franka FR3 arms swing a 30-segment extensible Steel cable on dual swivel bearings while an Open Duck Mini v2 robot (apirrone/Open_Duck_Mini, Apache-2.0) runs a closed-loop neural jumping policy to clear every pass with real rope-robot collisions enabled.",
+  "category": "Cables",
+  "short": "Two Franka FR3 arms spin a jump rope while a Roboduck jumps over it."
+ },
+ {
   "name": "loop_strandbeest_blocks",
   "title": "Strandbeest under heavy blocks",
   "about": "Theo Jansen's eight-legged Strandbeest walker (50 bodies, 55 tree DOFs, 24 revolute loop closures) solved with the direct supernodal loop-closure solver alongside 20 blocks (from skild-ai/steel loop_strandbeest_blocks, retuned to 4x6 substeps/iterations for real-time WebGPU).",

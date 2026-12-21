@@ -22,8 +22,8 @@ import {
   rodTreeIntegrateWGSL,
   rodTreeSolveHooksWGSL,
 } from '../src/wgsl/cable.js';
-import { prepareWGSL } from '../src/wgsl/prepare.js';
-import { solveWGSL } from '../src/wgsl/solve.js';
+import { prepareSplitStages, prepareWGSL } from '../src/wgsl/prepare.js';
+import { solveSplitStages, solveWGSL } from '../src/wgsl/solve.js';
 
 import { SceneBuilder } from '../src/builder.js';
 import { Sim } from '../src/sim.js';
@@ -1133,13 +1133,293 @@ describe('SceneBuilder cable compilation (world anchors, explicit frames, wake o
       }),
     ).toThrow(/diagonal inertia/i);
     expect(() => Sim.prototype.setBodyMassProperties.call(mockSim, seg, { mass: 0 })).toThrow(/positive mass/i);
-    expect(rodTree.bodyMass[0]).toBeCloseTo(2, 6);
+    expect(rodTree.bodyMass[0]).toBe(2);
   });
 
-  it('compileRodTree preserves distinct shear/stretch stiffness, rest_q, and Dahl parameters', () => {
-    const b = new SceneBuilder({ fps: 60, substeps: 4, iterations: 12 });
-    const s0 = b.addBody({ mass: 0.05, inertia: [1e-4, 1e-4, 1e-4], pos: [0, 0, 0.5] });
-    const s1 = b.addBody({ mass: 0.05, inertia: [1e-4, 1e-4, 1e-4], pos: [0, 0, 0.4] });
+  test('moving-body swivel rodClamps, articulated vel[] writeback, and CTRL_KIND == 4 emit valid WGSL', () => {
+    const b = new SceneBuilder();
+    const anchorL = b.addBody({ xform: [-0.5, 0, 0.6, 0, 0, 0, 1], mass: 2.0 });
+    const anchorR = b.addBody({ xform: [0.5, 0, 0.6, 0, 0, 0, 1], mass: 2.0 });
+    const seg0 = b.addBody({ xform: [-0.25, 0, 0.55, 0, 0, 0, 1], mass: 0.02 });
+    const seg1 = b.addBody({ xform: [0.25, 0, 0.55, 0, 0, 0, 1], mass: 0.02 });
+    b.addJointCable(seg0, seg1, {
+      parentXform: [0.25, 0, 0, 0, 0, 0, 1],
+      childXform: [-0.25, 0, 0, 0, 0, 0, 1],
+      extensible: true,
+      stretchStiffness: 15000,
+      bendStiffness: 0.01,
+      twistStiffness: 0.1,
+    });
+    const S = b.finalize().json;
+    const tree = compileRodTree(S.cables!, S.bodies, S.joints, {
+      rodAnchors: [{ body: seg0, anchor_body: anchorL, offset: [0.25, 0, -0.05], quat: [0, 0, 0, 1] }],
+      rodClamps: [{ body: seg1, anchor_body: anchorR, offset: [-0.25, 0, -0.05], lock_rotation: false, compliance: 1e-6 }],
+    });
+    expect(tree.closures).toHaveLength(1);
+    expect(tree.closures[0].anchorSceneBody).toBe(anchorR);
+    expect(tree.closures[0].lockRotation).toBe(false);
+    // RU_CLOS packs [artIdx, bodyB, kind (2 = 3-DOF swivel), anchorSceneBody + 1]
+    const cu = tree.layout.RU_CLOS;
+    expect(tree.rodStatU[cu + 2]).toBe(2);
+    expect(tree.rodStatU[cu + 3]).toBe(anchorR + 1);
+    // RU_ANCHOR packs [anchorSceneBody + 1, flags]
+    expect(tree.rodStatU[tree.layout.RU_ANCHOR]).toBe(anchorL + 1);
+
+    const cfg: Record<string, number> = {
+      TGT_HELD: 0,
+      NEST: 0,
+      MO: 20,
+      NB: 4,
+      NBP: 4,
+      NBP2: 8,
+      NCOLW: 1,
+      NCOL: 32,
+      NBATCH: 8,
+      RH: 64,
+      NS: 4,
+      NA: 2,
+      NAP: 2,
+      NL: 2,
+      ND: 2,
+      NDP: 2,
+      NLOOP: 0,
+      NMIMIC: 0,
+      CTRL_KIND: 4,
+      CTRL_A: 32,
+      CTRL_B: 14,
+      NLP: 2,
+      NDA: 2,
+      JDIM: 6,
+      MAXDENSE: 16,
+      DHDR: 25,
+      DPS: 37,
+      MAXP: 32,
+      MAXC: 32,
+      MAXU: 16,
+      UH: 32,
+      WH: 32,
+      ROWS: 20,
+      PO: 19,
+      FMO: 19,
+      FMODE: 0,
+      PATCH: 0,
+      F_ANCHOR_BETA: 0,
+      EXTRA: 0,
+      SHARED: 0,
+      FSHARED: 0,
+      F_CFM: 1e-6,
+      F_OMEGA: 1,
+      F_SPEC: 1,
+      F_GAP_GATE: 1e30,
+      F_FGAP: 1e30,
+      F_FSCALE: 1,
+      F_REST_SPEED: 0.5,
+      REST: 0,
+      PWG: 256,
+      CSB: 512,
+      CTI: 0,
+      SLEEP: 0,
+      F_SLEEP_LIN: 0.05,
+      F_SLEEP_ANG: 0.15,
+      F_SLEEP_TIME: 0.5,
+      SLEEP_MOTION: 0,
+      F_SLEEP_MOTION: 0.005,
+      CONV_EPS_ON: 0,
+      F_CONV_EPS: 0,
+      HERTZ: 0,
+      F_CONTACT_HERTZ: 0,
+      F_CONTACT_DAMPING: 1,
+      SAMPLE_SUBSTEPS: 1,
+      SPARSE_TORS: 0,
+      MAXTORS: 1,
+      HAS_HULL_ADJ: 0,
+      SWEEP_VEL: 0,
+      HAS_SDF: 0,
+      SG: 0,
+      SG32: 0,
+      DETECT_EVERY_SUBSTEP: 1,
+      MAXPATH: 4,
+      JM: 6,
+      ART_PAR: 0,
+      VPASS: 0,
+      VELITERS: 0,
+      VLIM: 0,
+      VLIM_FREE: 0,
+      F_VLIM_FRAC: 0,
+      DRIVE_ROWS: 0,
+      JFL: 0,
+      CLOS_DIRECT: 0,
+      NCLOS: 0,
+      NCLOS_BLOCKS: 0,
+      MAX_BLOCK_ROWS: 1,
+      PINCH_SOLVE: 0,
+      PINCH_MAX_BLOCKS: 1,
+      PINCH_MAX_ROWS: 1,
+      COMP: 0,
+      ANG_ON: 0,
+      ANG_ART: 0,
+      TORS_ON: 0,
+      HAS_FREE: 0,
+      SF_BODY: 0,
+      SF_SHAPE: 32,
+      SF_LINK: 60,
+      SF_DOF: 72,
+      SF_PATH: 82,
+      SF_LOOP: 84,
+      SF_MIMIC: 86,
+      SF_CTRL: 88,
+      SF_CLOS: 90,
+      SF_CLOS_BLK: 90,
+      SU_ART: 0,
+      SU_ACON: 8,
+      SU_CLOS_BLK: 16,
+      P_BODY: 0,
+      P_SHAPE: 8,
+      P_AABB: 16,
+      P_PREV: 24,
+      S_HKEY: 0,
+      S_HCNT: 32,
+      S_SLOT2U: 64,
+      S_CSLOT: 96,
+      S_CLOCAL: 128,
+      S_USIZE_TMP: 160,
+      S_UKEY: 176,
+      S_USIZE: 192,
+      S_USTART: 208,
+      S_CSTART: 225,
+      S_META: 259,
+      S_CORDER: 267,
+      S_RK0: 299,
+      S_RK1: 331,
+      S_RK2: 363,
+      S_KEPT: 395,
+      S_OSTART: 427,
+      S_LEAD: 443,
+      S_SLOT: 475,
+      S_ROWOF: 1307,
+      S_RUNIT: 1339,
+      S_PCOL: 1371,
+      S_PORD: 1403,
+      S_UTC: 1435,
+      S_UTP: 1451,
+      S_UF: 1467,
+      S_UFF: 1474,
+      S_RCON: 1481,
+      S_WWIN: 1513,
+      S_UWOFF: 1545,
+      S_WALK: 1577,
+      S_WSLOT: 1609,
+      S_RHT: 1657,
+      S_SHCNT: 1721,
+      S_SHLIST: 1753,
+      S_SHACC: 1757,
+      S_LINKHIT: 1805,
+      S_UTORS: 1809,
+      S_TMEM: 1810,
+      S_PINCH_OWNED: 1811,
+      A_Q: 0,
+      A_QD: 4,
+      A_QDH: 8,
+      A_INT: 12,
+      A_TGT: 16,
+      A_TGTV: 20,
+      A_LIM: 24,
+      A_DRV: 28,
+      A_JFL: 32,
+      A_JF: 36,
+      A_BF: 40,
+      A_SLP: 72,
+      A_SLP_POSE: 100,
+      A_FRIC: 101,
+      A_HINV: 105,
+      A_LINK: 109,
+      A_SNAP: 300,
+      A_VLG: 340,
+      A_AVL: 370,
+      A_LG: 374,
+      A_RL: 378,
+      A_RLN: 382,
+      A_ULOAD: 386,
+      A_TORS: 387,
+      A_DENSE: 388,
+      A_CLOS_J: 980,
+      A_CLOS_Y: 981,
+      A_CLOS_RHS: 982,
+      A_CLOS_LAM: 983,
+      A_CLOS_VLAM: 984,
+      A_CLOS_G: 985,
+      A_CLOS_BASIS: 986,
+      A_CLOS_WARM: 987,
+      A_CLOS_SKIP: 988,
+      A_CLOS_FACTORED: 989,
+      HAS_CABLES: 1,
+      ROD_NA: 1,
+      ROD_NB: 2,
+      ROD_NJ: 2,
+      ROD_NQ: 7,
+      ROD_NQD: 6,
+      ROD_NANCHOR: 1,
+      ROD_NCLOS: 1,
+      ROD_SLEEP_ON: 0,
+      ROD_ALL_SPATIAL: 1,
+      ROD_CHUNK_ON: 0,
+      ROD_ALL_CHUNKED: 0,
+      ROD_NCHUNK: 0,
+      ROD_PROP_INT: 1,
+      ROD_SPLIT_SAME: 1,
+      RF_BODY: 500,
+      RF_JOINT: 520,
+      RF_ARM: 550,
+      RF_ANCHOR: 560,
+      RF_CLOS: 570,
+      RU_ART: 32,
+      RU_JOINT: 40,
+      RU_BJ: 56,
+      RU_SB: 64,
+      RU_ANCHOR: 72,
+      RU_CLOS: 80,
+      RU_CHUNK_ART: 88,
+      RU_CHUNK: 96,
+      A_ROD_Q: 1000,
+      A_ROD_QD: 1010,
+      A_ROD_VHAT: 1020,
+      A_ROD_TAU: 1030,
+      A_ROD_MMAT: 1040,
+      A_ROD_REC: 1120,
+      A_ROD_ACC: 1420,
+      A_ROD_TWIST: 1520,
+      A_ROD_DAHL: 1540,
+      A_ROD_SLP: 1560,
+      A_ROD_IMP: 1570,
+      A_ROD_EXTRA: 1590,
+      A_ROD_MAXJ: 1620,
+      A_ROD_TOUCH: 1624,
+      A_ROD_CLOS: 1628,
+      A_ROD_RESP: 1650,
+      A_ROD_RESP_EXACT: 1730,
+      A_ROD_ACT: 1810,
+      A_ROD_WGT: 1814,
+      A_ROD_CHUNK: 1818,
+    };
+    const hooks = rodTreeSolveHooksWGSL(cfg);
+    expect(hooks).toContain('rod_s_solve3_from_resp');
+    expect(hooks).toContain('ckind == 2u');
+    const prepFull = prepareWGSL(cfg);
+    expect(prepFull).toContain('ctrl_jump_rope_step');
+    const prepSplit = prepareSplitStages(cfg);
+    expect(prepSplit[0].code).toContain('ctrl_jump_rope_step');
+    // Articulated link velocities (kind == 2u) must be published to vel[] in both solve variants
+    // so moving-body rod anchors read live hand twists instead of stale zeros.
+    const solveFull = solveWGSL(cfg, { rodHooks: hooks });
+    expect(solveFull).toContain('if (kind == 2u)');
+    const solveSplit = solveSplitStages(cfg, { rodHooks: hooks });
+    expect(solveSplit[0].code).toContain('if (kind == 1u || kind == 2u)');
+  });
+
+  test('compileRodTree preserves distinct shear/stretch stiffness, rest_q, and Dahl parameters', () => {
+    const b = new SceneBuilder({ fps: 60 });
+    const s0 = b.addBody({ mass: 0.05, inertia: [1e-4, 0, 0, 0, 1e-4, 0, 0, 0, 1e-4], xform: [0, 0, 0.5, 0, 0, 0, 1] });
+    const s1 = b.addBody({ mass: 0.05, inertia: [1e-4, 0, 0, 0, 1e-4, 0, 0, 0, 1e-4], xform: [0, 0, 0.4, 0, 0, 0, 1] });
     const scene = b.finalize();
     const restQuat = [0, 0, Math.sin(0.25), Math.cos(0.25)];
     scene.json.cables = [
@@ -1161,14 +1441,14 @@ describe('SceneBuilder cable compilation (world anchors, explicit frames, wake o
         dahl_tau: 0.15,
       },
     ];
-    const rt = compileRodTree(scene.json);
-    const cj = rt.joints.find((j) => j.type === JOINT_CABLE);
-    expect(cj).toBeDefined();
-    expect(cj!.keLin).toEqual([2500, 2500, 18000]);
-    expect(cj!.kdLin).toEqual([1.5, 1.5, 4.0]);
-    expect(cj!.restRotation[2]).toBeCloseTo(restQuat[2], 5);
-    expect(cj!.restRotation[3]).toBeCloseTo(restQuat[3], 5);
-    expect(cj!.dahlEpsMax).toBeCloseTo(0.02, 6);
-    expect(cj!.dahlTau).toBeCloseTo(0.15, 6);
+    const rt = compileRodTree(scene.json.cables ?? [], scene.json.bodies, scene.json.joints);
+    const cableIdx = Array.from(rt.jointType).indexOf(JOINT_CABLE);
+    expect(cableIdx).toBeGreaterThanOrEqual(0);
+    expect(Array.from(rt.keLin.subarray(cableIdx * 3, cableIdx * 3 + 3))).toEqual([2500, 2500, 18000]);
+    expect(Array.from(rt.kdLin.subarray(cableIdx * 3, cableIdx * 3 + 3))).toEqual([1.5, 1.5, 4.0]);
+    expect(rt.restRotations[cableIdx * 4 + 2]).toBeCloseTo(restQuat[2], 5);
+    expect(rt.restRotations[cableIdx * 4 + 3]).toBeCloseTo(restQuat[3], 5);
+    expect(rt.dahlParams[cableIdx * 2 + 0]).toBeCloseTo(0.02, 6);
+    expect(rt.dahlParams[cableIdx * 2 + 1]).toBeCloseTo(0.15, 6);
   });
 });

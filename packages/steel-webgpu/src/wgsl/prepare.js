@@ -114,6 +114,169 @@ function prepareFlags(C) {
   };
 }
 
+function prepareJumpRopeCtrlWGSL(f) {
+  if (f.ctrlKind !== 4) return '';
+  return /* wgsl */ `
+fn ctrl_f(i: u32) -> f32 {
+  return statF[SF_CTRL + (i >> 2u)][i & 3u];
+}
+
+fn ctrl_wrap_angle(a: f32) -> f32 {
+  return atan2(sin(a), cos(a));
+}
+
+fn ctrl_jump_rope_step() {
+  let omega = ctrl_f(0u);
+  let ramp = max(ctrl_f(1u), 1.0e-6);
+  let phase_off = ctrl_f(2u);
+  let act_scale = ctrl_f(3u);
+  let ref_pos = vec3f(ctrl_f(4u), ctrl_f(5u), ctrl_f(6u));
+  let ref_yaw = ctrl_f(7u);
+  let duck_fq = u32(ctrl_f(8u));
+  let duck_fqd = u32(ctrl_f(9u));
+  let n_grip = u32(ctrl_f(11u));
+  let H = min(u32(ctrl_f(13u)), 64u);
+  let jump_on = ctrl_f(14u) > 0.5;
+
+  let t = max(P.phase + 0.5 * P.frame_dt, 0.0);
+  let u = clamp(t / ramp, 0.0, 1.0);
+  let s = u * u * (3.0 - 2.0 * u);
+  let integral = select(t - 0.5 * ramp, ramp * (u * u * u - 0.5 * u * u * u * u), t <= ramp);
+  let theta = phase_off + omega * integral;
+  let theta_dot = omega * s;
+
+  let c1 = cos(theta); let s1 = sin(theta);
+  let c2 = cos(2.0 * theta); let s2 = sin(2.0 * theta);
+  let c3 = cos(3.0 * theta); let s3 = sin(3.0 * theta);
+  let c4 = cos(4.0 * theta); let s4 = sin(4.0 * theta);
+
+  // 1. Dual Franka circular swings (14 DOFs, 4-harmonic Fourier with analytic velocity feedforward).
+  for (var k = 0u; k < 14u; k++) {
+    let dof = u32(ctrl_f(16u + k));
+    let b = 30u + k * 9u;
+    let a0 = ctrl_f(b + 0u);
+    let fc1 = ctrl_f(b + 1u); let fs1 = ctrl_f(b + 2u);
+    let fc2 = ctrl_f(b + 3u); let fs2 = ctrl_f(b + 4u);
+    let fc3 = ctrl_f(b + 5u); let fs3 = ctrl_f(b + 6u);
+    let fc4 = ctrl_f(b + 7u); let fs4 = ctrl_f(b + 8u);
+    art[A_TGT + dof] = a0 + fc1 * c1 + fs1 * s1 + fc2 * c2 + fs2 * s2 + fc3 * c3 + fs3 * s3 + fc4 * c4 + fs4 * s4;
+    art[A_TGTV + dof] = theta_dot * (
+      1.0 * (-fc1 * s1 + fs1 * c1) +
+      2.0 * (-fc2 * s2 + fs2 * c2) +
+      3.0 * (-fc3 * s3 + fs3 * c3) +
+      4.0 * (-fc4 * s4 + fs4 * c4)
+    );
+  }
+
+  // 2. Closed Franka grippers.
+  for (var g = 0u; g < n_grip; g++) {
+    let dof = u32(ctrl_f(156u + g));
+    art[A_TGT + dof] = ctrl_f(160u + g);
+    art[A_TGTV + dof] = 0.0;
+  }
+
+  // 3. Roboduck closed-loop jump-rope policy.
+  if (!jump_on) {
+    for (var k = 0u; k < 14u; k++) {
+      let dof = u32(ctrl_f(178u + k));
+      art[A_TGT + dof] = ctrl_f(192u + k);
+      art[A_TGTV + dof] = 0.0;
+    }
+    return;
+  }
+
+  let jb0 = ctrl_f(234u); let jb1 = ctrl_f(235u); let jb2 = max(ctrl_f(236u), 0.05);
+  let jb3 = max(ctrl_f(237u), 0.05); let jb4 = ctrl_f(238u); let jb5 = max(ctrl_f(239u), 0.05);
+  let dc = ctrl_wrap_angle(theta - (jb0 + jb1)) / jb2;
+  let dl = ctrl_wrap_angle(theta - jb0) / jb3;
+  let dt_a = ctrl_wrap_angle(theta - (jb0 + jb4)) / jb5;
+  let g_crouch = s * exp(-0.5 * dc * dc);
+  let g_launch = s * exp(-0.5 * dl * dl);
+  let g_tuck = s * exp(-0.5 * dt_a * dt_a);
+
+  let d_hip = ctrl_f(240u) * g_crouch + ctrl_f(243u) * g_launch + ctrl_f(246u) * g_tuck;
+  let d_knee = ctrl_f(241u) * g_crouch + ctrl_f(244u) * g_launch + ctrl_f(247u) * g_tuck;
+  let d_ankle = ctrl_f(242u) * g_crouch + ctrl_f(245u) * g_launch + ctrl_f(248u) * g_tuck;
+  let head_track = ctrl_f(249u) * s * s1;
+
+  let p = vec3f(art[A_Q + duck_fq], art[A_Q + duck_fq + 1u], art[A_Q + duck_fq + 2u]);
+  let q_raw = vec4f(art[A_Q + duck_fq + 3u], art[A_Q + duck_fq + 4u], art[A_Q + duck_fq + 5u], art[A_Q + duck_fq + 6u]);
+  let quat = q_raw / max(length(q_raw), 1.0e-8);
+  let q_inv = qconj(quat);
+  let hy = 0.5 * ref_yaw;
+  let ref_q_inv = vec4f(0.0, 0.0, -sin(hy), cos(hy));
+
+  let pos_rel = qrot(ref_q_inv, p - ref_pos);
+  let g_body = qrot(q_inv, vec3f(0.0, 0.0, -1.0));
+  let fwd_rel = qrot(qmul(ref_q_inv, quat), vec3f(1.0, 0.0, 0.0));
+  let v_w = vec3f(art[A_QD + duck_fqd], art[A_QD + duck_fqd + 1u], art[A_QD + duck_fqd + 2u]);
+  let w_w = vec3f(art[A_QD + duck_fqd + 3u], art[A_QD + duck_fqd + 4u], art[A_QD + duck_fqd + 5u]);
+  let v_body = qrot(q_inv, v_w);
+  let w_body = qrot(q_inv, w_w);
+
+  let lhr = art[A_Q + u32(ctrl_f(164u + 1u))] - ctrl_f(192u + 1u);
+  let lhp = art[A_Q + u32(ctrl_f(164u + 2u))] - ctrl_f(192u + 2u);
+  let lk  = art[A_Q + u32(ctrl_f(164u + 3u))] - ctrl_f(192u + 3u);
+  let la  = art[A_Q + u32(ctrl_f(164u + 4u))] - ctrl_f(192u + 4u);
+  let rhr = art[A_Q + u32(ctrl_f(164u + 10u))] - ctrl_f(192u + 10u);
+  let rhp = art[A_Q + u32(ctrl_f(164u + 11u))] - ctrl_f(192u + 11u);
+  let rk  = art[A_Q + u32(ctrl_f(164u + 12u))] - ctrl_f(192u + 12u);
+  let ra  = art[A_Q + u32(ctrl_f(164u + 13u))] - ctrl_f(192u + 13u);
+
+  var obs: array<f32, 24>;
+  obs[0] = pos_rel.x * 2.0;  obs[1] = pos_rel.y * 2.0;  obs[2] = pos_rel.z * 3.0;
+  obs[3] = g_body.x;         obs[4] = g_body.y;         obs[5] = g_body.z + 1.0;
+  obs[6] = fwd_rel.y;
+  obs[7] = v_body.x * 0.5;   obs[8] = v_body.y * 0.5;   obs[9] = v_body.z * 0.5;
+  obs[10] = w_body.x * 0.25; obs[11] = w_body.y * 0.25; obs[12] = w_body.z * 0.25;
+  obs[13] = s1; obs[14] = c1; obs[15] = s2; obs[16] = c2; obs[17] = s;
+  obs[18] = 0.5 * (lhp - rhp);
+  obs[19] = 0.5 * (lk + rk);
+  obs[20] = 0.5 * (la + ra);
+  obs[21] = 0.5 * (lhr - rhr);
+  obs[22] = 0.5 * (lhp + rhp);
+  obs[23] = 0.5 * (lk - rk);
+
+  let w1_off = 250u;
+  let b1_off = w1_off + H * 24u;
+  let w2_off = b1_off + H;
+  let b2_off = w2_off + 14u * H;
+
+  var hid: array<f32, 64>;
+  for (var j = 0u; j < H; j++) {
+    var acc = ctrl_f(b1_off + j);
+    let row = w1_off + j * 24u;
+    for (var i = 0u; i < 24u; i++) {
+      acc += ctrl_f(row + i) * obs[i];
+    }
+    hid[j] = tanh(acc);
+  }
+
+  for (var k = 0u; k < 14u; k++) {
+    var acc = ctrl_f(b2_off + k);
+    let row = w2_off + k * H;
+    for (var j = 0u; j < H; j++) {
+      acc += ctrl_f(row + j) * hid[j];
+    }
+    let delta = act_scale * tanh(acc);
+    var base_off = 0.0;
+    if (k == 2u) { base_off = d_hip; }
+    else if (k == 3u) { base_off = d_knee; }
+    else if (k == 4u) { base_off = d_ankle; }
+    else if (k == 5u) { base_off = head_track; }
+    else if (k == 6u) { base_off = -0.7 * head_track; }
+    else if (k == 11u) { base_off = -d_hip; }
+    else if (k == 12u) { base_off = d_knee; }
+    else if (k == 13u) { base_off = d_ankle; }
+    let dof = u32(ctrl_f(178u + k));
+    let raw = ctrl_f(192u + k) + base_off + delta;
+    art[A_TGT + dof] = clamp(raw, ctrl_f(206u + k), ctrl_f(220u + k));
+    art[A_TGTV + dof] = 0.0;
+  }
+}
+`;
+}
+
 function prepareRodSplitWGSL(C, useSchedHit = false) {
   if (!C.HAS_CABLES) return '';
   const hitAt = (idx) => (useSchedHit ? `sched[S_LINKHIT + ${idx}]` : `wlinkhit[${idx}]`);
@@ -2060,7 +2223,7 @@ fn uniform_atomic_load(tid: u32, p: ptr<workgroup, atomic<u32>>) -> u32 {
 }
 `
     : ''
-}${prepareSleepWGSL(f)}
+}${prepareSleepWGSL(f)}${prepareJumpRopeCtrlWGSL(f)}
 @compute @workgroup_size(PWG)
 fn main(@builtin(local_invocation_index) tid: u32) {
   for (var i = tid; i < UH; i += WG) { atomicStore(&sched[S_HKEY + i], 0u); atomicStore(&sched[S_HCNT + i], 0u); }
@@ -2114,6 +2277,13 @@ ${
     let q_cur = art[A_Q + CTRL_A];
     art[A_TGT + CTRL_B] = clamp(q_ref, q_cur - c.z, q_cur + c.z);
     art[A_TGTV + CTRL_B] = v;
+  }
+`
+        : ''
+    }${
+      ctrlKind === 4
+        ? `  if (CTRL_KIND == 4u && tid == 0u && P.substep == 0u) {
+    ctrl_jump_rope_step();
   }
 `
         : ''
@@ -3235,7 +3405,7 @@ ${
 }
 `
         : ''
-    }${preparePatchHelpersWGSL(f)}${prepareHertzWGSL(f)}
+    }${preparePatchHelpersWGSL(f)}${prepareHertzWGSL(f)}${prepareJumpRopeCtrlWGSL(f)}
 @compute @workgroup_size(PWG)
 fn main(@builtin(local_invocation_index) tid: u32) {
   // Phase 0: clear unit hash and the warm table being written this substep; drive commands.
@@ -3300,6 +3470,13 @@ ${
     let q_cur = art[A_Q + CTRL_A];
     art[A_TGT + CTRL_B] = clamp(q_ref, q_cur - c.z, q_cur + c.z);
     art[A_TGTV + CTRL_B] = v;
+  }
+`
+        : ''
+    }${
+      ctrlKind === 4
+        ? `  if (CTRL_KIND == 4u && tid == 0u && P.substep == 0u) {
+    ctrl_jump_rope_step();
   }
 `
         : ''

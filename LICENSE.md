@@ -194,6 +194,7 @@ and the following models under their own licenses:
 | Wuji Hand | [wuji-hand-description](https://github.com/wuji-technology/wuji-hand-description) | MIT, Wuji Technology |
 | Robotiq 2F-85 | [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie) | BSD-2-Clause, ROS-Industrial |
 | Factory M20 nut and bolt | [IsaacGymEnvs](https://github.com/isaac-sim/IsaacGymEnvs) | BSD-3-Clause, NVIDIA Corporation |
+| Open Duck Mini v2 | [Open_Duck_Mini](https://github.com/apirrone/Open_Duck_Mini) | Apache-2.0, Antoine Pirrone and Open Duck Mini contributors |
 
 ### Universal Robots UR10e and UR5e
 
@@ -364,4 +365,16 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+### Open Duck Mini v2
+
+```
+Apache License, Version 2.0
+Copyright (c) Antoine Pirrone and Open Duck Mini contributors
+https://github.com/apirrone/Open_Duck_Mini
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
 ```

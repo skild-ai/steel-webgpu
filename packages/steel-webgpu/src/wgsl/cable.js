@@ -3861,50 +3861,102 @@ fn rod_s_solve6_from_resp(c_idx: u32, resp_base: u32, reg: f32, rhs: array<f32, 
   return x;
 }
 
+fn rod_s_solve3_from_resp(c_idx: u32, resp_base: u32, reg: f32, rhs: vec3f) -> vec3f {
+  // Cached 6-float 3x3 Cholesky solve of SPD (R_lin + reg * I) * x = rhs (for 3-DOF swivel clamps).
+  let lb = c_idx * 21u;
+  if (wCabClampL[lb] == 0.0) {
+    let l00 = sqrt(max(art[resp_base + 0u] + reg, 1.0e-18));
+    let l10 = art[resp_base + 6u] / l00;
+    let l11 = sqrt(max(art[resp_base + 7u] + reg - l10 * l10, 1.0e-18));
+    let l20 = art[resp_base + 12u] / l00;
+    let l21 = (art[resp_base + 13u] - l20 * l10) / l11;
+    let l22 = sqrt(max(art[resp_base + 14u] + reg - l20 * l20 - l21 * l21, 1.0e-18));
+    wCabClampL[lb + 0u] = l00;
+    wCabClampL[lb + 1u] = l10;
+    wCabClampL[lb + 2u] = l11;
+    wCabClampL[lb + 3u] = l20;
+    wCabClampL[lb + 4u] = l21;
+    wCabClampL[lb + 5u] = l22;
+  }
+  let l00 = wCabClampL[lb + 0u];
+  let l10 = wCabClampL[lb + 1u];
+  let l11 = wCabClampL[lb + 2u];
+  let l20 = wCabClampL[lb + 3u];
+  let l21 = wCabClampL[lb + 4u];
+  let l22 = wCabClampL[lb + 5u];
+  let y0 = rhs.x / l00;
+  let y1 = (rhs.y - l10 * y0) / l11;
+  let y2 = (rhs.z - l20 * y0 - l21 * y1) / l22;
+  let x2 = y2 / l22;
+  let x1 = (y1 - l21 * x2) / l11;
+  let x0 = (y0 - l10 * x1 - l20 * x2) / l00;
+  return vec3f(x0, x1, x2);
+}
+
 fn rod_s_apply_world_clamps(a: u32, tw_state: vec2f) -> bool {
   var hit = false;
   for (var c = 0u; c < ROD_NCLOS; c = c + 1u) {
     let cu = RU_CLOS + c * 4u;
-    if (statU[cu] != a || statU[cu + 2u] != 0u) { continue; }
+    let ckind = statU[cu + 2u];
+    if (statU[cu] != a || (ckind != 0u && ckind != 2u)) { continue; }
     let b = statU[cu + 1u];
     let csb = statU[RU_SB + b];
     let cf = RF_CLOS + c * 3u;
     let tp4 = statF[cf];
-    let tp = tp4.xyz;
+    var tp = tp4.xyz;
     let comp = tp4.w;
     var tq = statF[cf + 1u];
     let ax4 = statF[cf + 2u];
     let t_ax = ax4.xyz;
     let t_sgn = ax4.w;
+    let anchor_p1 = statU[cu + 3u];
+    var v_tgt = vec3f(0.0);
     var w_tgt = vec3f(0.0);
-    if (abs(t_sgn) > 0.0 && CTRL_KIND == 3u) {
+    if (anchor_p1 > 0u) {
+      let asb = anchor_p1 - 1u;
+      let a_com_w = poses[P_BODY + asb * 2u].xyz;
+      let a_q = poses[P_BODY + asb * 2u + 1u];
+      let a_com = statF[SF_BODY + asb * 8u + 1u].xyz;
+      let a_origin = a_com_w - qrot(a_q, a_com);
+      tp = a_origin + qrot(a_q, tp4.xyz);
+      tq = normalize(qmul(a_q, tq));
+      let a_v = tw[asb * 2u].xyz;
+      let a_w = tw[asb * 2u + 1u].xyz;
+      v_tgt = a_v + cross(a_w, tp - a_com_w);
+      w_tgt = a_w;
+    } else if (abs(t_sgn) > 0.0 && CTRL_KIND == 3u) {
       tq = normalize(qmul(qaxis(t_ax, t_sgn * tw_state.x), tq));
       w_tgt = t_ax * (t_sgn * tw_state.y);
     }
     let cur_p = poses[P_BODY + csb * 2u].xyz;
     let cur_q = poses[P_BODY + csb * 2u + 1u];
     let ep = tp - cur_p;
-    var dq = qmul(tq, qconj(cur_q));
-    if (dq.w < 0.0) { dq = -dq; }
-    let er = 2.0 * dq.xyz;
     let inv_dt = 1.0 / max(P.dt, 1.0e-6);
     var ep_rate = ep * inv_dt;
     let ep_len = length(ep_rate);
-    if (ep_len > 20.0) { ep_rate *= 20.0 / ep_len; }
-    var er_rate = er * inv_dt;
-    let er_len = length(er_rate);
-    if (er_len > 40.0) { er_rate *= 40.0 / er_len; }
-    let dv = P.beta * ep_rate - tw[csb * 2u].xyz;
-    let dw = (w_tgt + P.beta * er_rate) - tw[csb * 2u + 1u].xyz;
+    if (ep_len > 40.0) { ep_rate *= 40.0 / ep_len; }
+    let dv = (v_tgt + P.beta * ep_rate) - tw[csb * 2u].xyz;
     let reg = comp / (P.dt * P.dt) + 1.0e-6;
-    let d_imp = rod_s_solve6_from_resp(
-      c,
-      A_ROD_RESP + b * 36u,
-      reg,
-      array<f32, 6>(dv.x, dv.y, dv.z, dw.x, dw.y, dw.z)
-    );
-    imp[csb * 2u] += vec4f(d_imp[0], d_imp[1], d_imp[2], 0.0);
-    imp[csb * 2u + 1u] += vec4f(d_imp[3], d_imp[4], d_imp[5], 0.0);
+    if (ckind == 2u) {
+      let d_imp3 = rod_s_solve3_from_resp(c, A_ROD_RESP + b * 36u, reg, dv);
+      imp[csb * 2u] += vec4f(d_imp3, 0.0);
+    } else {
+      var dq = qmul(tq, qconj(cur_q));
+      if (dq.w < 0.0) { dq = -dq; }
+      let er = 2.0 * dq.xyz;
+      var er_rate = er * inv_dt;
+      let er_len = length(er_rate);
+      if (er_len > 40.0) { er_rate *= 40.0 / er_len; }
+      let dw = (w_tgt + P.beta * er_rate) - tw[csb * 2u + 1u].xyz;
+      let d_imp = rod_s_solve6_from_resp(
+        c,
+        A_ROD_RESP + b * 36u,
+        reg,
+        array<f32, 6>(dv.x, dv.y, dv.z, dw.x, dw.y, dw.z)
+      );
+      imp[csb * 2u] += vec4f(d_imp[0], d_imp[1], d_imp[2], 0.0);
+      imp[csb * 2u + 1u] += vec4f(d_imp[3], d_imp[4], d_imp[5], 0.0);
+    }
     hit = true;
   }
   return hit;

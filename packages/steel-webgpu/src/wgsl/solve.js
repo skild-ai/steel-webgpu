@@ -2670,9 +2670,11 @@ ${hasCables && hasNest ? '      if (is_pos && sw == 0u) { momentum_init_cables(t
 ${hasVpass ? '  vpass = false;\n' : pinchBlocks ? '  solve_pinch_blocks(tid, P.iterations);\n  workgroupBarrier();\n' : ''}`
     }${
       splitPost
-        ? `  // Hand off solved velocities & generalized qd to parallel-compiled solvePost stage.
+        ? `  // Hand off solved velocities & generalized qd to parallel-compiled solvePost stage
+  // (also publish articulated link twists to vel[] for rod anchors, velocity-swept AABBs, and tape).
   for (var b = tid; b < NB; b += WG) {
-    if (body_kind(i32(b)) == 1u) {
+    let kind = body_kind(i32(b));
+    if (kind == 1u || kind == 2u) {
       vel[b * 2u] = tw[b * 2u];
       vel[b * 2u + 1u] = tw[b * 2u + 1u];
     }
@@ -2745,7 +2747,13 @@ ${
 `
               : ''
           }  for (var b = tid; b < NB; b += WG) {
-    if (body_kind(i32(b)) != 1u) { continue; }
+    let kind = body_kind(i32(b));
+    if (kind == 2u) {
+      vel[b * 2u] = tw[b * 2u];
+      vel[b * 2u + 1u] = tw[b * 2u + 1u];
+      continue;
+    }
+    if (kind != 1u) { continue; }
     var v = tw[b * 2u].xyz; var w = tw[b * 2u + 1u].xyz;
     let damp = select(1.0 - body_limits(i32(b)).x * P.dt, 1.0, (body_flags(i32(b)) & 1u) != 0u);
     vel[b * 2u] = vec4f(v, 0.0); vel[b * 2u + 1u] = vec4f(w * damp, 0.0);

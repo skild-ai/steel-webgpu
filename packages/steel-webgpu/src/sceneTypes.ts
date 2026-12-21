@@ -108,17 +108,23 @@ export interface ShapeJson {
 export interface CableJointJson {
   parent: number;
   child: number;
-  X_p: Transform;
-  X_c: Transform;
+  X_p?: Transform;
+  X_c?: Transform;
   extensible: boolean;
   rest_length: number;
+  shear_stiffness?: number;
+  shear_damping?: number;
   stretch_stiffness: number;
   stretch_damping: number;
   bend_stiffness: number;
   bend_damping: number;
   twist_stiffness: number;
   twist_damping: number;
-  label: string;
+  rest_q?: number[];
+  rest_rotation?: [number, number, number, number];
+  dahl_eps_max?: number;
+  dahl_tau?: number;
+  label?: string;
 }
 
 export interface ActuatorJson {
