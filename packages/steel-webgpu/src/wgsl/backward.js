@@ -133,8 +133,8 @@ export function tapeCaptureWGSL(C0 = {}) {
     TAPE_HELPERS +
     /* wgsl */ `
 // Capture body poses (pos + quat), COM twists (lin + ang), and post-solve DOF flags
-// (bit 0: row-drive saturation; bit 1: active joint limit; bit 2: active joint velocity limit;
-// bit 3: active joint friction) at end of substep.
+// (bit 0: row-drive saturation; bit 1: active/locked joint limit; bit 2: active/zero velocity limit;
+// bit 3: unsupported joint friction row) at end of substep.
 @compute @workgroup_size(64)
 fn tape_capture_bodies(@builtin(global_invocation_id) gid: vec3u) {
   let idx = gid.x;
@@ -153,7 +153,8 @@ fn tape_capture_bodies(@builtin(global_invocation_id) gid: vec3u) {
         flags |= 1u;
       }
     }
-    if (art[A_LIM + 2u * idx] > 0.0 || art[A_LIM + 2u * idx + 1u] > 0.0) {
+    let lim = statF[SF_DOF + idx * 5u + 1u];
+    if (art[A_LIM + 2u * idx] > 0.0 || art[A_LIM + 2u * idx + 1u] > 0.0 || (lim.z > 0.5 && lim.y <= lim.x)) {
       flags |= 2u;
     }
     if (VLIM_ON == 1u) {
@@ -162,7 +163,10 @@ fn tape_capture_bodies(@builtin(global_invocation_id) gid: vec3u) {
         flags |= 4u;
       }
     }
-    if (abs(art[A_FRIC + idx]) > 0.0) {
+    // Reject any active joint friction row even at zero impulse (static friction deadzone at rest).
+    let pv = statF[SF_DOF + idx * 5u + 2u];
+    let loadCoef = statF[SF_DOF + idx * 5u + 3u].w;
+    if (pv.y > 0.0 || (JFL == 1u && loadCoef > 0.0) || abs(art[A_FRIC + idx]) > 0.0) {
       flags |= 8u;
     }
     tapeF[tape_dof_offset(tapeCtrl.step_index, idx) + 7u] = f32(flags);
@@ -552,13 +556,13 @@ fn backward_solve_adjoint(@builtin(local_invocation_id) lid: vec3u) {
   let maxCapRows = min(tapeCtrl.row_count, TAPE_MAX_CONTACTS) * 3u;
   let nRows = min(rawRows, maxCapRows);
 
-  // Compact active row indices on thread 0 and record:
+  // Compact active row indices on thread 0 (single writer for all ADJ_OFF_OVERFLOW flags):
   //   ADJ_OFF_OVERFLOW + 0u: active rows > ADJ_MAX_ACTIVE
   //   ADJ_OFF_OVERFLOW + 1u: unsupported active contact on articulated link (body_kind == 2u)
   //   ADJ_OFF_OVERFLOW + 2u: pre-clamp contact tape overflow (rawRows > maxCapRows)
-  //   ADJ_OFF_OVERFLOW + 3u: unsupported active joint limit on articulated DOF (set in backward_pullback_dofs)
+  //   ADJ_OFF_OVERFLOW + 3u: unsupported active/locked joint limit on articulated DOF
   //   ADJ_OFF_OVERFLOW + 4u: unsupported active velocity limit (joint or free-body)
-  //   ADJ_OFF_OVERFLOW + 5u: unsupported active joint friction (set in backward_pullback_dofs)
+  //   ADJ_OFF_OVERFLOW + 5u: unsupported joint friction row on articulated DOF
   if (tid == 0u) {
     if (rawRows > maxCapRows) {
       adjointF[ADJ_OFF_OVERFLOW + 2u] = max(adjointF[ADJ_OFF_OVERFLOW + 2u], f32(rawRows / 3u));
@@ -569,6 +573,19 @@ fn backward_solve_adjoint(@builtin(local_invocation_id) lid: vec3u) {
         if (tapeF[tape_body_offset(step, b) + 13u] < -0.5) {
           adjointF[ADJ_OFF_OVERFLOW + 4u] = 1.0;
         }
+      }
+    }
+    let nDofs = min(tapeU[ub + 3u], min(ND, TAPE_MAX_DOFS));
+    for (var d = 0u; d < nDofs; d = d + 1u) {
+      let dofFlags = u32(round(tapeF[tape_dof_offset(step, d) + 7u]));
+      if ((dofFlags & 2u) != 0u) {
+        adjointF[ADJ_OFF_OVERFLOW + 3u] = 1.0;
+      }
+      if ((dofFlags & 4u) != 0u) {
+        adjointF[ADJ_OFF_OVERFLOW + 4u] = 1.0;
+      }
+      if ((dofFlags & 8u) != 0u) {
+        adjointF[ADJ_OFF_OVERFLOW + 5u] = 1.0;
       }
     }
     var cnt = 0u;
@@ -758,15 +775,6 @@ fn backward_pullback_dofs(@builtin(global_invocation_id) gid: vec3u) {
       let d = d0 + r;
       let off = tape_dof_offset(step, d);
       let dofFlags = u32(round(tapeF[off + 7u]));
-      if ((dofFlags & 2u) != 0u) {
-        adjointF[ADJ_OFF_OVERFLOW + 3u] = 1.0;
-      }
-      if ((dofFlags & 4u) != 0u) {
-        adjointF[ADJ_OFF_OVERFLOW + 4u] = 1.0;
-      }
-      if ((dofFlags & 8u) != 0u) {
-        adjointF[ADJ_OFF_OVERFLOW + 5u] = 1.0;
-      }
       art[A_Q + qs + r] = tapeF[off + 0u];
       art[A_QD + d] = tapeF[off + 1u];
       art[A_TGT + d] = tapeF[off + 2u];

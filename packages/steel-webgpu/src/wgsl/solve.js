@@ -1997,7 +1997,8 @@ ${hasVpass ? '        if (vpass) { pd = P.dt * art[A_SNAP + NB * 8u + d]; }\n' :
       }
     } else if (do_vlim) {
       let over = aqd[d] - clamp(aqd[d], -pv.z, pv.z);
-      if (over != 0.0) { dl = -over / hinv; art[A_VLG + d] = 2.0; }
+      if (over != 0.0) { dl = -over / hinv; }
+      if (over != 0.0 || pv.z == 0.0) { art[A_VLG + d] = 2.0; }
     }
     if (dl != 0.0) { art_dof_impulse(a, l, r, dl); }
   }

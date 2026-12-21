@@ -1628,7 +1628,7 @@ export class Sim {
     }
     const jointFrictionFlag = outF[tl.ADJ_OFF_OVERFLOW + 5];
     if (jointFrictionFlag > 0) {
-      throw new Error('Sim.backward(): active joint friction is not yet supported in GPU backward; refusing to return unconstrained gradients');
+      throw new Error('Sim.backward(): joint friction is not yet supported in GPU backward; refusing to return unconstrained gradients');
     }
     const overflowCount = outF[tl.ADJ_OFF_OVERFLOW];
     if (overflowCount > 0) {

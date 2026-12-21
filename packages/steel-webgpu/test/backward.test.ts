@@ -1067,12 +1067,15 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     // Pre-clamp contact overflow, articulated-contact, joint-limit, velocity-limit, and joint-friction rejection
     expect(capture).toContain('art[A_LIM + 2u * idx] > 0.0 || art[A_LIM + 2u * idx + 1u] > 0.0');
     expect(capture).toContain('let vlg = art[A_VLG + idx];');
-    expect(capture).toContain('abs(art[A_FRIC + idx]) > 0.0');
+    expect(capture).toContain('pv.y > 0.0 || (JFL == 1u && loadCoef > 0.0) || abs(art[A_FRIC + idx]) > 0.0');
     expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 2u]');
     expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 1u] = 1.0;');
     expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 3u] = 1.0;');
     expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 4u] = 1.0;');
     expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 5u] = 1.0;');
+    // All ADJ_OFF_OVERFLOW writes are single-writer (tid == 0u in backward_solve_adjoint), never in backward_pullback_dofs.
+    const pullbackSection = adjoint.slice(adjoint.indexOf('fn backward_pullback_dofs('));
+    expect(pullbackSection).not.toContain('ADJ_OFF_OVERFLOW');
   });
 
   it('rejects incomplete backward passes on tape step, contact, active-row, articulated-contact, loop-closure, mimic, joint-limit, velocity-limit, and friction overflows', async () => {
@@ -1171,7 +1174,7 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     const simVelLim = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0 }, 1, 0);
     await expect(Sim.prototype.backward.call(simVelLim, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/active velocity limits/i);
     const simFric = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0 }, 0, 1);
-    await expect(Sim.prototype.backward.call(simFric, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/active joint friction/i);
+    await expect(Sim.prototype.backward.call(simFric, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/joint friction/i);
     const simMimic = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 1 });
     await expect(Sim.prototype.backward.call(simMimic, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/mimic joints/i);
 
