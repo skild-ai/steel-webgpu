@@ -1449,6 +1449,7 @@ export function narrowSdfWGSL(C) {
     return '@compute @workgroup_size(1)\nfn main() {}\n';
   }
   return (
+    (C.SG32 ? 'enable subgroups;\n' : '') +
     HEADER(C, ['statF', 'statU', 'poses', 'counters', 'sched', 'scratch']) +
     sdfCoreWGSL(C) +
     'const SDF_WG: u32 = 128u;\n' +
@@ -1457,7 +1458,7 @@ export function narrowSdfWGSL(C) {
 var<workgroup> w_pair: vec2u;
 var<workgroup> w_q_edge: array<u32, 256>;
 var<workgroup> w_q_mid: array<f32, 256>;
-var<workgroup> w_mask4: array<atomic<u32>, 4>;
+${C.SG32 ? 'var<workgroup> w_mask4: array<u32, 4>;' : 'var<workgroup> w_mask4: array<atomic<u32>, 4>;'}
 var<workgroup> w_has_tie: atomic<u32>;
 var<workgroup> sdf_win_p: array<vec4f, 100>;
 var<workgroup> sdf_win_n: array<vec4f, 100>;
@@ -1495,8 +1496,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lane
   let n_pairs = workgroupUniformLoad(&wsdf_unif);
   if (n_pairs == 0u) { return; }
 
-  if (lane < 4u) { atomicStore(&w_mask4[lane], 0u); }
-  workgroupBarrier();
+  ${C.SG32 ? '' : 'if (lane < 4u) { atomicStore(&w_mask4[lane], 0u); }\n  workgroupBarrier();'}
 
   var tile_phase = 0u;
 
@@ -1545,6 +1545,10 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lane
       let src_edge_off = sdf_edge_off(src_sdf);
       let inner_cut = prec + min(dst_m.half_diag, max(thresh - prec, 0.0));
 
+      let dp_p = dp_p0;
+      let dmat = qmat(dq_q0);
+      let pa_ref = poses[P_SHAPE + sa * 2u].xyz;
+
       var tile_idx = wg_slot;
       var q_cnt = 0u;
 
@@ -1572,7 +1576,33 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lane
               }
             }
           }
+${
+  C.SG32
+    ? `          let ball = subgroupBallot(keep).x;
+          if ((lane & 31u) == 0u) { w_mask4[lane >> 5u] = ball; }
+          workgroupBarrier();
+          let m0 = w_mask4[0];
+          let m1 = w_mask4[1];
+          let m2 = w_mask4[2];
+          let m3 = w_mask4[3];
+          let c0 = countOneBits(m0);
+          let c1 = countOneBits(m1);
+          let c2 = countOneBits(m2);
+          let c3 = countOneBits(m3);
+          let added = c0 + c1 + c2 + c3;
           if (keep) {
+            let w = lane >> 5u;
+            let b = lane & 31u;
+            let mw = select(select(select(m3, m2, w == 2u), m1, w == 1u), m0, w == 0u);
+            let mask_lo = (1u << b) - 1u;
+            let base_w = select(0u, c0, w > 0u) + select(0u, c1, w > 1u) + select(0u, c2, w > 2u);
+            let prefix = base_w + countOneBits(mw & mask_lo);
+            w_q_edge[q_cnt + prefix] = ei;
+            w_q_mid[q_cnt + prefix] = mid_val;
+          }
+          if (lane == 0u) { wsdf_unif = added; }
+          q_cnt += workgroupUniformLoad(&wsdf_unif);`
+    : `          if (keep) {
             atomicOr(&w_mask4[lane >> 5u], 1u << (lane & 31u));
           }
           workgroupBarrier();
@@ -1601,7 +1631,8 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lane
             if (lane < 4u) { atomicStore(&w_mask4[lane], 0u); }
             workgroupBarrier();
             q_cnt += u_added;
-          }
+          }`
+}
           tile_idx += SDF_CHUNKS;
         }
 
@@ -1626,10 +1657,6 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lane
           var id0 = 0u;
           var cp0 = vec3f(0.0);
           var nab0 = vec3f(0.0);
-
-          let dp_p = poses[P_SHAPE + dst_shape * 2u].xyz;
-          let dmat = qmat(poses[P_SHAPE + dst_shape * 2u + 1u]);
-          let pa_ref = poses[P_SHAPE + sa * 2u].xyz;
 
           if (lane < take) {
             ei = w_q_edge[drain_off + lane];
