@@ -11,23 +11,24 @@ Stage 2 (26 gens, 64 parallel GPU worlds, 15s horizon + random pushes):
   Fine-tunes ALL 1,278 parameters (16 jump_base + full 24->32->14 MLP) via antithetic
   rank-weighted ES + Adam for rock-solid 25+ consecutive jump mastery & push recovery.
 
-Saves final policy directly into `assets/scenes/franka_duck_jump_rope/scene.json`.
+Needs the `steel_metal` Python package (put steel-metal's `python/` folder on `PYTHONPATH`).
+Saves the final policy into the scene's `scene.json` (`--scene`, by default the bundled scene).
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
-import sys
 import time
 from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, "/Users/laki/Documents/GitHub/steel/steel-metal/python")
-import steel_metal  # noqa: E402
+import steel_metal
 
-SCENE_DIR = Path("/Users/laki/Documents/GitHub/steel-webgpu/assets/scenes/franka_duck_jump_rope")
+ROOT = Path(__file__).resolve().parent.parent
+SCENE_DIR = ROOT / "assets/scenes/franka_duck_jump_rope"
 
 
 def q_conj_batch(q: np.ndarray) -> np.ndarray:
@@ -162,9 +163,9 @@ def make_stage1_init() -> tuple[np.ndarray, np.ndarray]:
 
 
 class JumpRopeTrainer:
-    def __init__(self, worlds: int = 64) -> None:
+    def __init__(self, worlds: int = 64, scene_dir: Path = SCENE_DIR) -> None:
         self.W = worlds
-        self.sc = json.loads((SCENE_DIR / "scene.json").read_text())
+        self.sc = json.loads((scene_dir / "scene.json").read_text())
         self.ctrl = self.sc["control"]
         self.H = int(self.ctrl["mlp_hidden"])
         self.act_scale = float(self.ctrl["mlp_action_scale"])
@@ -181,7 +182,7 @@ class JumpRopeTrainer:
         self.duck_lower = np.array(self.ctrl["duck_lower"], dtype=np.float64)
         self.duck_upper = np.array(self.ctrl["duck_upper"], dtype=np.float64)
 
-        self.model = steel_metal.load(str(SCENE_DIR), lenient=True)
+        self.model = steel_metal.load(str(scene_dir), lenient=True)
         self.sim = steel_metal.Sim(
             self.model, worlds=worlds, dt=1.0 / 240.0, substeps=4, iterations=16,
             preset="scene", contact_response="propagation", on_failure="isolate",
@@ -510,10 +511,14 @@ class JumpRopeTrainer:
 
 
 def main() -> None:
-    resume = "--resume" in sys.argv
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--scene", type=Path, default=SCENE_DIR, help="scene folder to train and update")
+    parser.add_argument("--resume", action="store_true", help="fine-tune the policy already in the scene")
+    args = parser.parse_args()
+    resume, scene_dir = args.resume, args.scene
     W = 64
     half = W // 2
-    trainer = JumpRopeTrainer(worlds=W)
+    trainer = JumpRopeTrainer(worlds=W, scene_dir=scene_dir)
     rng = np.random.default_rng(17 if resume else 7)
     t0 = time.perf_counter()
 
@@ -774,14 +779,14 @@ def main() -> None:
     print(f"  >>> Winner: {names[best_idx]}!")
 
     jb_w, w1_w, b1_w, w2_w, b2_w = unpack_full(winner[None, :], trainer.H)
-    sc = json.loads((SCENE_DIR / "scene.json").read_text())
+    sc = json.loads((scene_dir / "scene.json").read_text())
     sc["control"]["jump_base"] = [round(float(v), 6) for v in jb_w[0]]
     sc["control"]["mlp_w1"] = [round(float(v), 6) for v in w1_w[0].ravel()]
     sc["control"]["mlp_b1"] = [round(float(v), 6) for v in b1_w[0].ravel()]
     sc["control"]["mlp_w2"] = [round(float(v), 6) for v in w2_w[0].ravel()]
     sc["control"]["mlp_b2"] = [round(float(v), 6) for v in b2_w[0].ravel()]
-    (SCENE_DIR / "scene.json").write_text(json.dumps(sc, separators=(",", ":")))
-    print(f"[Saved] Trained policy written to {SCENE_DIR / 'scene.json'} (total time {(time.perf_counter()-t0):.1f}s)")
+    (scene_dir / "scene.json").write_text(json.dumps(sc, separators=(",", ":")))
+    print(f"[Saved] Trained policy written to {scene_dir / 'scene.json'} (total time {(time.perf_counter()-t0):.1f}s)")
 
 
 if __name__ == "__main__":

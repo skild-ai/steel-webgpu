@@ -1,4 +1,8 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["numpy", "fast-simplification==0.1.13"]
+# ///
 # SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 # SPDX-License-Identifier: Apache-2.0
 """Export the Dual-Franka FR3 + Open Duck Mini v2 Jump-Rope scene (`franka_duck_jump_rope`).
@@ -6,27 +10,33 @@
 Sources:
 - Franka FR3 arms: cloned from `assets/scenes/franka_cable_pick_place/scene.json` + `scene.bin`
   (referencing the shared high-resolution visual meshes in `assets/scenes/shared/meshes/`).
-- Roboduck: real Open Duck Mini v2 (`apirrone/Open_Duck_Playground`, Apache-2.0) parsed from
-  XML + binary STL visual meshes.
+- Roboduck: Open Duck Mini v2 from `apirrone/Open_Duck_Mini` (Apache-2.0) at commit `b23317a`:
+  `mini_bdx/robots/open_duck_mini_v2/robot.xml` and its STL meshes. Changes made here: only the shell
+  meshes are kept, each is decimated, and the antenna holders are welded to the head.
 - Jump rope: real 30-segment extensible native Steel cable attached to Left & Right Franka TCPs
   with physical swivel bearings at both ends and full floor + Roboduck collisions enabled.
+
+Usage: git clone https://github.com/apirrone/Open_Duck_Mini && uv run tools/export_franka_duck_jump_rope.py Open_Duck_Mini
+The trained policy and the arm swing it was trained with are kept from the bundled scene;
+`--reset-policy` solves the arm swing again and writes the untrained baseline.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
-import os
 import struct
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import fast_simplification
 import numpy as np
 
-WEBGPU_ROOT = Path("/Users/laki/Documents/GitHub/steel-webgpu")
-FRANKA_SRC_DIR = WEBGPU_ROOT / "assets/scenes/franka_cable_pick_place"
-DUCK_XML_DIR = Path("/tmp/open_duck_playground/playground/open_duck_mini_v2/xmls")
-OUT_DIR = WEBGPU_ROOT / "assets/scenes/franka_duck_jump_rope"
+ROOT = Path(__file__).resolve().parent.parent
+FRANKA_SRC_DIR = ROOT / "assets/scenes/franka_cable_pick_place"
+DUCK_SUBDIR = "mini_bdx/robots/open_duck_mini_v2"
+OUT_DIR = ROOT / "assets/scenes/franka_duck_jump_rope"
 
 
 # ---------------------------------------------------------------------------
@@ -340,7 +350,7 @@ class BinBuilder:
         }
 
     def add_stl_mesh(self, stl_path: Path) -> tuple[dict, np.ndarray]:
-        """Parse binary STL, weld duplicate vertices, return (BinMeshRef, unique_verts)."""
+        """Parse and decimate a binary STL; return (BinMeshRef, full-resolution unique vertices)."""
         data = stl_path.read_bytes()
         nt = struct.unpack("<I", data[80:84])[0]
         dt = np.dtype([
@@ -352,12 +362,15 @@ class BinBuilder:
         ])
         tris = np.frombuffer(data, dtype=dt, count=nt, offset=84)
         raw = np.stack([tris["v0"], tris["v1"], tris["v2"]], axis=1).reshape(-1, 3)
-        # Quantize to 1e-5 m to weld shared vertices cleanly (keeps file tiny + smooth shading)
+        # Quantize to 1e-5 m to weld shared vertices cleanly
         qkeys = np.round(raw * 1e5).astype(np.int64)
         _, uniq_idx, inv_idx = np.unique(qkeys, axis=0, return_index=True, return_inverse=True)
         verts = raw[uniq_idx].astype(np.float32)
-        indices = inv_idx.astype(np.uint32)
-        return {"v": self.add_f32(verts), "i": self.add_u32(indices), "crease": True}, verts.astype(np.float64)
+        faces = inv_idx.reshape(-1, 3).astype(np.int32)
+        faces = faces[(faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2]) & (faces[:, 2] != faces[:, 0])]
+        # The least aggressive setting stops before it tears the thin CAD shells.
+        low_v, low_f = fast_simplification.simplify(verts, faces, target_reduction=0.95, agg=1)
+        return {"v": self.add_f32(low_v), "i": self.add_u32(low_f), "crease": True}, verts.astype(np.float64)
 
     def bytes(self) -> bytes:
         return bytes(self._buf)
@@ -525,79 +538,86 @@ def eval_fourier_q(coeffs: np.ndarray, theta: float) -> np.ndarray:
 # Open Duck Mini v2 XML + STL Parser
 # ---------------------------------------------------------------------------
 
-def parse_open_duck_xml() -> dict:
-    """Parse real Open Duck Mini v2 XML kinematics, inertials, materials, visuals, and home pose."""
-    tree = ET.parse(DUCK_XML_DIR / "open_duck_mini_v2.xml")
-    root = tree.getroot()
+# Shell meshes drawn per body. Open_Duck_Mini's MJCF also models the servos, bearings and electronics.
+DUCK_SHELL = {
+    "trunk_assembly": ["body_front", "body_back", "body_middle_bottom", "body_middle_top", "trunk_bottom", "trunk_top"],
+    "hip_roll_assembly": ["roll_motor_bottom", "roll_motor_top"],
+    "left_roll_to_pitch_assembly": ["left_roll_to_pitch"],
+    "right_roll_to_pitch_assembly": ["right_roll_to_pitch"],
+    "knee_and_ankle_assembly": ["left_cache", "leg_spacer", "left_knee_to_ankle_right_sheet", "left_knee_to_ankle_left_sheet"],
+    "knee_and_ankle_assembly_3": ["right_cache", "leg_spacer", "left_knee_to_ankle_right_sheet", "left_knee_to_ankle_left_sheet"],
+    "knee_and_ankle_assembly_2": ["leg_spacer", "left_knee_to_ankle_right_sheet", "left_knee_to_ankle_left_sheet"],
+    "foot_assembly": ["foot_side", "foot_bottom_tpu", "foot_bottom_pla", "foot_top"],
+    "neck_pitch_assembly": ["neck_left_sheet", "neck_right_sheet"],
+    "head_pitch_to_yaw": ["head_pitch_to_yaw"],
+    "neck_yaw_assembly": ["head_yaw_to_roll"],
+    "head_assembly": ["head_bot_sheet", "head", "left_antenna_holder", "right_antenna_holder", "antenna"],
+}
+DUCK_SHELL["hip_roll_assembly_2"] = DUCK_SHELL["hip_roll_assembly"]
+DUCK_SHELL["knee_and_ankle_assembly_4"] = DUCK_SHELL["knee_and_ankle_assembly_2"]
+DUCK_SHELL["foot_assembly_2"] = DUCK_SHELL["foot_assembly"]
 
-    # Materials: name -> rgb[3]
-    materials: dict[str, list[float]] = {}
-    meshes: dict[str, str] = {}
-    for asset in root.findall("asset"):
-        for m in asset.findall("material"):
-            rgba = [float(v) for v in m.attrib["rgba"].split()]
-            materials[m.attrib["name"]] = rgba[:3]
-        for ms in asset.findall("mesh"):
-            fn = ms.attrib["file"]
-            name = ms.attrib.get("name", Path(fn).stem)
-            meshes[name] = fn
+# Standing leg pose from Open_Duck_Mini's experiments/v2/mujoco_placo_walk.py; neck and head at zero.
+DUCK_HOME = {
+    "left_hip_yaw": 0.002, "left_hip_roll": 0.053, "left_hip_pitch": -0.63, "left_knee": 1.368, "left_ankle": -0.784,
+    "right_hip_yaw": -0.003, "right_hip_roll": -0.065, "right_hip_pitch": 0.635, "right_knee": 1.379, "right_ankle": -0.796,
+}
 
-    # Home keyframe from scene_flat_terrain.xml
-    scene_tree = ET.parse(DUCK_XML_DIR / "scene_flat_terrain.xml")
-    key_el = scene_tree.find(".//keyframe/key[@name='home']")
-    assert key_el is not None
-    home_qpos = [float(v) for v in key_el.attrib["qpos"].split()]
-    home_joints = home_qpos[7:]  # 14 revolute joints
 
-    # Recursive body tree walk starting from `trunk_assembly` (merging identity `base` wrapper)
-    worldbody = root.find("worldbody")
-    assert worldbody is not None
-    base_el = worldbody.find("body[@name='base']")
-    assert base_el is not None
-    trunk_el = base_el.find("body[@name='trunk_assembly']")
+def parse_open_duck_xml(duck_dir: Path) -> dict:
+    """Parse the Open Duck Mini v2 `robot.xml`: kinematics, inertials, shell visuals and foot soles.
+
+    The antenna holders are welded to the head at their zero angle, and massless frame bodies are dropped.
+    """
+    root = ET.parse(duck_dir / "robot.xml").getroot()
+    meshes = {m.attrib["name"]: m.attrib["file"] for m in root.iter("mesh")}
+    trunk_el = root.find("worldbody/body[@name='base']/body[@name='trunk_assembly']")
     assert trunk_el is not None
+
+    def floats(el: ET.Element, key: str, default: str) -> np.ndarray:
+        return np.array([float(v) for v in el.attrib.get(key, default).split()], dtype=np.float64)
+
+    def frame(el: ET.Element) -> tuple[np.ndarray, np.ndarray]:
+        return floats(el, "pos", "0 0 0"), mj_quat_to_xyzw(el.attrib.get("quat", "1 0 0 0"))
+
+    def inertial(el: ET.Element, xf: tuple[np.ndarray, np.ndarray]) -> tuple[float, np.ndarray, np.ndarray]:
+        """Mass, COM and rotational inertia about the COM, in the frame `xf` maps to."""
+        iner = el.find("inertial")
+        assert iner is not None, f"missing inertial on {el.attrib['name']}"
+        com, q = xf_mul(xf, frame(iner))
+        R = q_to_mat(q)
+        return float(iner.attrib["mass"]), com, R @ np.diag(floats(iner, "diaginertia", "0 0 0")) @ R.T
 
     duck_bodies: list[dict] = []
     duck_joints: list[dict] = []
+    identity = (np.zeros(3), np.array([0.0, 0.0, 0.0, 1.0]))
 
     def walk(body_el: ET.Element, parent_local_idx: int) -> None:
         b_idx = len(duck_bodies)
         name = body_el.attrib["name"]
-        pos = np.array([float(v) for v in body_el.attrib.get("pos", "0 0 0").split()], dtype=np.float64)
-        quat = mj_quat_to_xyzw(body_el.attrib.get("quat", "1 0 0 0"))
+        pos, quat = frame(body_el)
+        welded = [c for c in body_el.findall("body") if c.attrib["name"].endswith("_antenna_holder")]
 
-        iner = body_el.find("inertial")
-        assert iner is not None, f"missing inertial on {name}"
-        mass = float(iner.attrib["mass"])
-        com = np.array([float(v) for v in iner.attrib["pos"].split()], dtype=np.float64)
-        fi = [float(v) for v in iner.attrib["fullinertia"].split()]
-        # MuJoCo fullinertia = (Ixx, Iyy, Izz, Ixy, Ixz, Iyz)
-        ixx, iyy, izz, ixy, ixz, iyz = fi
-        inertia_mat = [ixx, ixy, ixz, ixy, iyy, iyz, ixz, iyz, izz]
+        parts = [inertial(body_el, identity)] + [inertial(c, frame(c)) for c in welded]
+        mass = sum(m for m, _, _ in parts)
+        com = sum(m * c for m, c, _ in parts) / mass
+        inertia = np.zeros((3, 3))
+        for m, c, local in parts:
+            d = c - com
+            inertia += local + m * (np.dot(d, d) * np.eye(3) - np.outer(d, d))
 
         visuals = []
         col_meshes = []
-        for g in body_el.findall("geom"):
-            g_cls = g.attrib.get("class", "")
-            g_pos = np.array([float(v) for v in g.attrib.get("pos", "0 0 0").split()], dtype=np.float64)
-            g_quat = mj_quat_to_xyzw(g.attrib.get("quat", "1 0 0 0"))
-            mesh_name = g.attrib.get("mesh")
-            mat_name = g.attrib.get("material", "")
-            color = materials.get(mat_name, [0.85, 0.85, 0.85])
-            if g_cls == "visual" and mesh_name:
-                visuals.append({
-                    "mesh_file": meshes[mesh_name],
-                    "pos": g_pos,
-                    "quat": g_quat,
-                    "color": color,
-                })
-            elif g_cls == "collision" and mesh_name:
-                col_meshes.append({
-                    "name": g.attrib.get("name", mesh_name),
-                    "mesh_file": meshes[mesh_name],
-                    "pos": g_pos,
-                    "quat": g_quat,
-                })
+        for el, xf in [(body_el, identity)] + [(c, frame(c)) for c in welded]:
+            for g in el.findall("geom"):
+                mesh = g.attrib["mesh"]
+                if mesh not in DUCK_SHELL[name]:
+                    continue
+                g_pos, g_quat = xf_mul(xf, frame(g))
+                geom = {"mesh_file": meshes[mesh], "pos": g_pos, "quat": g_quat}
+                visuals.append({**geom, "color": floats(g, "rgba", "0.85 0.85 0.85 1")[:3].tolist()})
+                if mesh == "foot_bottom_tpu":
+                    col_meshes.append({**geom, "name": f"{name}_sole"})
 
         duck_bodies.append({
             "name": name,
@@ -606,36 +626,35 @@ def parse_open_duck_xml() -> dict:
             "rel_quat": quat,
             "mass": mass,
             "com": com,
-            "inertia": inertia_mat,
+            "inertia": inertia.ravel().tolist(),
             "visuals": visuals,
             "col_meshes": col_meshes,
         })
 
         j_el = body_el.find("joint")
         if j_el is not None:
-            j_name = j_el.attrib["name"]
-            lo, hi = [float(v) for v in j_el.attrib["range"].split()]
-            axis = np.array([float(v) for v in j_el.attrib.get("axis", "0 0 1").split()], dtype=np.float64)
+            lo, hi = floats(j_el, "range", "0 0")
             duck_joints.append({
-                "name": j_name,
+                "name": j_el.attrib["name"],
                 "parent_local": parent_local_idx,
                 "child_local": b_idx,
                 "rel_pos": pos,
                 "rel_quat": quat,
-                "axis": axis,
-                "lower": lo,
-                "upper": hi,
+                "axis": floats(j_el, "axis", "0 0 1"),
+                "lower": float(lo),
+                "upper": float(hi),
             })
 
         for child_el in body_el.findall("body"):
-            walk(child_el, b_idx)
+            if child_el.find("joint") is not None and child_el not in welded:
+                walk(child_el, b_idx)
 
     walk(trunk_el, -1)
     assert len(duck_bodies) == 15 and len(duck_joints) == 14
     return {
         "bodies": duck_bodies,
         "joints": duck_joints,
-        "home_joints": home_joints,
+        "home_joints": [DUCK_HOME.get(j["name"], 0.0) for j in duck_joints],
     }
 
 
@@ -663,6 +682,7 @@ def compute_duck_fk(
 # ---------------------------------------------------------------------------
 
 def build_scene(
+    duck_dir: Path,
     omega: float = 7.6,
     ramp: float = 0.42,
     phase_offset: float = 0.10 * math.pi,
@@ -675,6 +695,7 @@ def build_scene(
     orbit_radius: float = 0.24,
     jump_base: list[float] | None = None,
     mlp_weights: dict | None = None,
+    arm_fourier: list[list[float]] | None = None,
     out_dir: Path = OUT_DIR,
 ) -> dict:
     src_scene = json.loads((FRANKA_SRC_DIR / "scene.json").read_text())
@@ -690,11 +711,14 @@ def build_scene(
     kin_R = FrankaKinematics(src_scene, *base_R)
 
     # Hands point horizontally inward toward center (+X for Left, -X for Right)
-    fourier_L, _, err_L = fit_periodic_circle_fourier(
-        kin_L, -x_tcp, y_center, z_center, orbit_radius, np.array([+1.0, 0.0, 0.0]))
-    fourier_R, _, err_R = fit_periodic_circle_fourier(
-        kin_R, +x_tcp, y_center, z_center, orbit_radius, np.array([-1.0, 0.0, 0.0]))
-    print(f"[IK] Left FR3 max circle error = {err_L*1000:.2f} mm, Right FR3 max circle error = {err_R*1000:.2f} mm")
+    if arm_fourier is not None:
+        fourier_L, fourier_R = np.array(arm_fourier[:7]), np.array(arm_fourier[7:])
+    else:
+        fourier_L, _, err_L = fit_periodic_circle_fourier(
+            kin_L, -x_tcp, y_center, z_center, orbit_radius, np.array([+1.0, 0.0, 0.0]))
+        fourier_R, _, err_R = fit_periodic_circle_fourier(
+            kin_R, +x_tcp, y_center, z_center, orbit_radius, np.array([-1.0, 0.0, 0.0]))
+        print(f"[IK] Left FR3 max circle error = {err_L*1000:.2f} mm, Right FR3 max circle error = {err_R*1000:.2f} mm")
 
     q_init_L = eval_fourier_q(fourier_L, phase_offset)
     q_init_R = eval_fourier_q(fourier_R, phase_offset)
@@ -960,18 +984,18 @@ def build_scene(
         })
 
     # 3. Parse & add Real Open Duck Mini v2 (articulation 2)
-    duck = parse_open_duck_xml()
+    duck = parse_open_duck_xml(duck_dir)
     # Preload all unique STL meshes once into scene.bin
     stl_cache: dict[str, tuple[dict, np.ndarray]] = {}
     for db in duck["bodies"]:
         for v in db["visuals"]:
             fn = v["mesh_file"]
             if fn not in stl_cache:
-                stl_cache[fn] = bb.add_stl_mesh(DUCK_XML_DIR / "assets" / fn)
+                stl_cache[fn] = bb.add_stl_mesh(duck_dir / fn)
         for cm in db["col_meshes"]:
             fn = cm["mesh_file"]
             if fn not in stl_cache:
-                stl_cache[fn] = bb.add_stl_mesh(DUCK_XML_DIR / "assets" / fn)
+                stl_cache[fn] = bb.add_stl_mesh(duck_dir / fn)
 
     # Rotate duck by -90 deg about Z so its local +X (face/beak!) faces -Y straight toward the camera!
     duck_yaw0 = -0.5 * math.pi
@@ -1060,7 +1084,7 @@ def build_scene(
         )
     j_art_start.append(len(j_type))
 
-    # Add duck visuals (all 28 real Open Duck Mini v2 STLs + cute glossy eyes!)
+    # Add duck visuals (Open Duck Mini v2 shell meshes + cute glossy eyes!)
     for bi, db in enumerate(duck["bodies"]):
         bid = duck_body_ids[bi]
         for vis in db["visuals"]:
@@ -1487,7 +1511,7 @@ def build_scene(
             "enable_sleeping": False,
         },
         "info": {
-            "source": "tools/export_franka_duck_jump_rope.py (Franka FR3 + Open Duck Mini v2, Apache-2.0)",
+            "source": "tools/export_franka_duck_jump_rope.py (Franka FR3 + Open Duck Mini v2 from apirrone/Open_Duck_Mini@b23317a, Apache-2.0)",
             "about": (
                 "Two real Franka FR3 arms swing a 30-segment extensible Steel cable on dual swivel bearings "
                 "while a real Open Duck Mini v2 robot (apirrone/Open_Duck_Mini, Apache-2.0) runs a closed-loop "
@@ -1522,5 +1546,19 @@ def build_scene(
     return scene
 
 
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("duck", type=Path, help="checkout of https://github.com/apirrone/Open_Duck_Mini")
+    parser.add_argument("--out", type=Path, default=OUT_DIR, help="scene folder to write")
+    parser.add_argument("--policy", type=Path, default=OUT_DIR / "scene.json", help="scene.json whose trained policy and arm swing are kept")
+    parser.add_argument("--reset-policy", action="store_true", help="solve the arm swing again and write the untrained baseline policy")
+    args = parser.parse_args()
+    policy: dict = {}
+    if not args.reset_policy:
+        control = json.loads(args.policy.read_text())["control"]
+        policy = {"arm_fourier": control["arm_fourier"], "jump_base": control["jump_base"], "mlp_weights": {k: v for k, v in control.items() if k.startswith("mlp_")}}
+    build_scene(args.duck / DUCK_SUBDIR, out_dir=args.out, **policy)
+
+
 if __name__ == "__main__":
-    build_scene()
+    main()
