@@ -31,7 +31,7 @@ from the Sim, frame pacing, picking and the pull spring. The example only adds t
 | `paused` | Start paused |
 | `without` | Start with the scene's compare option switched off |
 | `ss=`, `it=`, `sleep=0\|1`, `nest=0\|1` | Substeps, iterations, sleeping and momentum |
-| `reg=`, `warm=` | Solver regularization and warm start |
+| `hertz=`, `warm=` | Solver contact frequency (Hz) and warm start |
 | `gallery` | Open the scene gallery |
 | `collision` | Draw the convex hulls the solver collides instead of the scene's visuals |
 

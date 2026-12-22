@@ -83,12 +83,10 @@ export class Sim {
   constructor(device, scene, opts = {}) {
     this.device = device;
     this.scene = scene;
-    // contact_regularization: Steel's dimensionless g, w = 1 / (1 + g) on loaded normal rows.
     // Warm start is off by default, as in Steel.
-    // contact_regularization from the scene's solver block (Steel's name) overrides the port default.
     // An option passed as undefined keeps the scene's value.
     const given = Object.fromEntries(Object.entries(opts).filter(([, v]) => v !== undefined));
-    this.opts = { substeps: scene.json.substeps, iterations: scene.json.iterations, regularization: scene.json.solver?.contact_regularization ?? 0.0, ...given };
+    this.opts = { substeps: scene.json.substeps, iterations: scene.json.iterations, ...given };
     if (this.opts.substeps > MAX_SUBSTEPS) throw new Error(`at most ${MAX_SUBSTEPS} substeps`);
     this.build();
   }
@@ -699,6 +697,11 @@ export class Sim {
     const FMODES = ['fixed_normal', 'bisection', 'bisection_desaxce', 'coulomb_newton'];
     const fmode = FMODES.indexOf(SV.friction_mode ?? 'fixed_normal');
     if (fmode < 0) throw new Error(`friction_mode ${SV.friction_mode} is not supported`);
+    const driveMode = SV.drive_mode ?? 'augmented';
+    if (!['augmented', 'scaled', 'rows'].includes(driveMode)) throw new Error(`drive_mode ${SV.drive_mode} is not supported`);
+    if (driveMode === 'scaled' && (SV.update_mass_matrix_interval ?? 1) !== 1) {
+      throw new Error('drive_mode="scaled" requires update_mass_matrix_interval=1');
+    }
     if (!['contact', 'longest_first'].includes(SV.propagation_color_order ?? 'contact')) throw new Error(`propagation_color_order ${SV.propagation_color_order} is not supported`);
     // Steel options the port does not take, at anything but their defaults.
     for (const [k, def] of [['enable_bilateral_preelimination', false],
@@ -760,7 +763,8 @@ export class Sim {
     this.massEpoch = 0;
     this._lastMassSnapEpoch = -1;
     this._lastMassSnap = null;
-    const contactHertz = SV.contact_hertz ?? 0;
+    const contactHertz = this.opts.contactHertz ?? SV.contact_hertz ?? 0;
+    const contactDampingRatio = this.opts.contactDampingRatio ?? SV.contact_damping_ratio ?? 1.0;
     const sleepMotion = SV.sleep_motion_threshold ?? 0;
     const sweepVel = !!SV.sweep_velocity_aabb;
     const PO = angOn ? 34 : 19;
@@ -871,7 +875,7 @@ export class Sim {
       F_SLEEP_TIME: SV.sleep_quiet_time ?? 0.5,
       SLEEP_MOTION: sleepMotion > 0 ? 1 : 0, F_SLEEP_MOTION: sleepMotion > 0 ? sleepMotion : 0.005,
       CONV_EPS_ON: convEps > 0 ? 1 : 0, F_CONV_EPS: convEps,
-      HERTZ: contactHertz > 0 ? 1 : 0, F_CONTACT_HERTZ: contactHertz, F_CONTACT_DAMPING: SV.contact_damping_ratio ?? 1.0,
+      HERTZ: !compliance && contactHertz > 0 ? 1 : 0, F_CONTACT_HERTZ: contactHertz, F_CONTACT_DAMPING: contactDampingRatio,
       SAMPLE_SUBSTEPS: contactHertz > 0 ? this.opts.substeps : 1,
       SPARSE_TORS: sparseTors ? 1 : 0, MAXTORS,
       HAS_HULL_ADJ: shapes.some((s) => s.hull && !s.plane && !(s.mesh && s.sdf) && !(s.prim?.kind > 0) && s.hull.nv > 32) ? 1 : 0,
@@ -903,7 +907,8 @@ export class Sim {
         ROD_WARM_ON: this.opts.warmStart > 0 ? 1 : 0, ROD_CLOS_ON: rodTree.closures.length > 0 ? 1 : 0,
         F_ROD_LDAMP: SV.linear_damping ?? 0, F_ROD_ADAMP: SV.angular_damping ?? 0.05, F_ROD_MASS_LOAD: 0,
       } : {}),
-      DRIVE_ROWS: SV.drive_mode === 'rows' ? 1 : 0, VEL_DRIVE_ACTIVE: SV.velocity_drive_mode === 'active' ? 1 : 0,
+      DRIVE_ROWS: driveMode === 'rows' ? 1 : 0, DRIVE_SCALED: driveMode === 'scaled' ? 1 : 0,
+      SURFACE_NORMAL_VEL: SV.contact_surface_normal_velocity ? 1 : 0, VEL_DRIVE_ACTIVE: SV.velocity_drive_mode === 'active' ? 1 : 0,
       FUSE_VLIM: SV.fuse_joint_velocity_limits === false ? 0 : 1, VLIM_ON: SO.enable_joint_velocity_limits ? 1 : 0, FSTART: fpi < 0 ? 0 : iters - Math.min(fpi, iters), VELITERS: SV.velocity_iterations, AH: 4096, ANG: angOn ? 1 : 0, ANG_ART: angArt ? 1 : 0, F_FR_MUT: frMut, F_FR_MUR: frMur, JFL: dofs.some((d) => d.loadCoef > 0) ? 1 : 0, TORS: torsOn ? 1 : 0, TO, EO, PYRAMID: SV.torsional_rolling_friction_cone === 'pyramidal' ? 1 : 0, CO, COMPL: compliance ? 1 : 0, F_CREEP: SV.torsional_rolling_friction_creep_speed ?? 0, F_BP_CELL: SV.body_pair_cell_size, LONGEST_FIRST: SV.propagation_color_order === 'longest_first' ? 1 : 0, SG: sgOn, SG32: sg32On, F_VLIM_FRAC: SV.velocity_limit_activation_fraction, F_JL_GAP: Math.min(SV.joint_limit_activation_gap ?? 0.05, 1e30), F_JL_SPEED: SV.joint_limit_activation_gap == null ? 2 : 0, VLIM_FREE: S.bodies.max_linear_velocity || S.bodies.max_angular_velocity ? 1 : 0, JT_REVOLUTE: JT.REVOLUTE, JT_PRISMATIC: JT.PRISMATIC, JT_BALL: JT.BALL, JT_FREE: JT.FREE, JT_D6: JT.D6, JT_CABLE: JT.CABLE,
       FRICTION_COMBINE: COMBINE.indexOf(SO.friction_combine ?? 'average'), RESTITUTION_COMBINE: COMBINE.indexOf(SO.restitution_combine ?? 'average'),
       JM: links.some((l) => l.ndof > 3) ? 6 : 3,  // widest joint; sizes per-thread path buffers
@@ -1276,7 +1281,7 @@ export class Sim {
     f.set([...S.gravity, 0], 8);
     f[13] = this.opts.warmStart * this.solver.contact_warmstart_decay; u[14] = S.target_frames; u[15] = this.userTargets ? 0 : S.driven;
     u[16] = S.integral_count;
-    f[17] = this.solver.contact_compliance ? 0 : this.opts.regularization;
+    f[17] = 0;
     const pk = this.pick;
     if (pk) f.set([pk.local[0], pk.local[1], pk.local[2], pk.body, pk.target[0], pk.target[1], pk.target[2], 1], 20);
     this.device.queue.writeBuffer(this.params[slot].buf, 0, ab);

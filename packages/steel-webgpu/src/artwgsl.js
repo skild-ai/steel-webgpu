@@ -377,30 +377,42 @@ fn art_factor(a: u32) {
       let dr = dof_drive(d);
       D[r * JM + r] += dr.x;
       // Passive damping is implicit and never saturates.
-      let damp = dof_passive(d).x;
+      let damp = max(dof_passive(d).x, 0.0);
       D[r * JM + r] += P.dt * damp;
       var tau = -damp * art[A_QD + d] + art[A_JF + d];  // Control.joint_f
       // Passive spring is explicit, as in Steel.
       let sp = dof_spring(d);
       if (sp.x != 0.0) { tau += sp.x * (sp.y - art[A_Q + link_qs(l) + r]); }
-      if (DRIVE_ROWS == 0u && (dr.y > 0.0 || dr.z > 0.0)) {
+      let driveK = P.dt * P.dt * dr.y + P.dt * dr.z;
+      if (DRIVE_ROWS == 0u && (dr.y > 0.0 || dr.z > 0.0) && driveK > 0.0) {
         let q = art[A_Q + link_qs(l) + r]; let qd = art[A_QD + d];
         let err = art[A_TGT + d] - q;
         let tv = art[A_TGTV + d];
-        // Saturate on the torque the implicit step applies (this dof's effective inertia m), not the explicit PD
-        // torque: a stiff gain on a light joint overstates it, and the drive chatters between +-effort.
-        let m = max(D[r * JM + r], 1e-9);
-        let qdn = (m * qd + P.dt * (dr.y * err + dr.z * tv)) / (m + P.dt * dr.z + P.dt * P.dt * dr.y);
-        let ti = dr.y * (err - P.dt * qdn) + dr.z * (tv - qdn);
-        if (abs(ti) <= dr.w || dr.w <= 0.0) {
-          D[r * JM + r] += P.dt * P.dt * dr.y + P.dt * dr.z;
-          tau += dr.y * err - P.dt * dr.y * qd + dr.z * (tv - qd);
+        if (DRIVE_SCALED == 1u) {
+          var u0 = dr.y * (err - P.dt * qd) + dr.z * (tv - qd);
+          var scaledK = driveK;
+          if (dr.w > 0.0 && abs(u0) > dr.w) {
+            scaledK *= dr.w / abs(u0);
+            u0 = clamp(u0, -dr.w, dr.w);
+          }
+          D[r * JM + r] += scaledK;
+          tau += u0;
         } else {
-          tau += clamp(ti, -dr.w, dr.w);
+          // Saturate on the torque the implicit step applies (this dof's effective inertia m), not the explicit PD
+          // torque: a stiff gain on a light joint overstates it, and the drive chatters between +-effort.
+          let m = max(D[r * JM + r], 1e-9);
+          let qdn = (m * qd + P.dt * (dr.y * err + dr.z * tv)) / (m + driveK);
+          let ti = dr.y * (err - P.dt * qdn) + dr.z * (tv - qdn);
+          if (abs(ti) <= dr.w || dr.w <= 0.0) {
+            D[r * JM + r] += driveK;
+            tau += dr.y * err - P.dt * dr.y * qd + dr.z * (tv - qd);
+          } else {
+            tau += clamp(ti, -dr.w, dr.w);
+          }
         }
-      } else if (DRIVE_ROWS == 2u && (dr.y > 0.0 || dr.z > 0.0)) {
+      } else if (DRIVE_ROWS == 2u && (dr.y > 0.0 || dr.z > 0.0) && driveK > 0.0) {
         if (art[A_DRV + d] < 0.5) {
-          D[r * JM + r] += P.dt * P.dt * dr.y + P.dt * dr.z;
+          D[r * JM + r] += driveK;
         }
       }
       u[r] = tau - sdot(ldS(l, r), pA);

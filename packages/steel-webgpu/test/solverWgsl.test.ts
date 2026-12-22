@@ -415,6 +415,22 @@ describe('prepareWGSL & solveWGSL generation', () => {
     expect(solCustom).toContain('_ = tid + it;');
   });
 
+  it('supports DRIVE_SCALED, SURFACE_NORMAL_VEL, and nonpositive drive stiffness guard', () => {
+    const C = legacyC({
+      DRIVE_SCALED: 1,
+      SURFACE_NORMAL_VEL: 1,
+      HERTZ: 1,
+      F_CONTACT_HERTZ: 60,
+      F_CONTACT_DAMPING: 1.0,
+    });
+    const prep = prepareWGSL(C);
+    assertCleanWGSL(prep);
+    expect(prep).toContain('if (DRIVE_SCALED == 1u)');
+    expect(prep).toContain('scaledK *= dr.w / abs(u0);');
+    expect(prep).toContain('&& driveK > 0.0)');
+    expect(prep).toContain('const SURFACE_NORMAL_VEL: u32 = 1u;');
+  });
+
   it('generates clean WGSL with all new and existing flags enabled together', () => {
     const C = legacyC({
       CONV_EPS_ON: 1,

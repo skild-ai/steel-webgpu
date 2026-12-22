@@ -15,8 +15,10 @@ export declare function loadScene(base: string): Promise<LoadedScene>;
 export interface SimOptions {
   substeps?: number;
   iterations?: number;
-  /** Steel's dimensionless contact regularization g. */
-  regularization?: number;
+  /** Frequency-based normal contact impedance [Hz] (Newton `contact_hertz`). */
+  contactHertz?: number;
+  /** Damping ratio for `contactHertz` (Newton `contact_damping_ratio`, default `1.0`). */
+  contactDampingRatio?: number;
   warmStart?: number;
   /** Solver block overrides, e.g. `{ enable_sleeping: true }`. */
   solver?: Record<string, unknown>;
@@ -64,7 +66,7 @@ export declare class Sim {
   static create(device: GPUDevice, scene: LoadedScene, opts?: SimOptions): Promise<Sim>;
   readonly device: GPUDevice;
   readonly scene: LoadedScene;
-  readonly opts: Required<Pick<SimOptions, 'substeps' | 'iterations' | 'regularization'>> & SimOptions;
+  readonly opts: Required<Pick<SimOptions, 'substeps' | 'iterations'>> & SimOptions;
   readonly solver: Record<string, unknown> & { enable_sleeping?: boolean };
   /** Simulated seconds since the last reset. */
   readonly time: number;
