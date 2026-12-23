@@ -992,7 +992,15 @@ fn snap_tw(b: i32) -> array<vec3f, 2> {
 `
     : 'const vpass: bool = false;\n'
 }
-fn load_tw(b: i32) -> array<vec3f, 2> {
+${
+  hasPrepAmort
+    ? `fn restitution_fires(e: f32, phi: f32, vn: f32) -> bool {
+  if (e <= 0.0 || vn >= -F_REST_SPEED) { return false; }
+  return phi <= 1e-6 || phi + P.dt * vn <= 1e-6;
+}
+`
+    : ''
+}fn load_tw(b: i32) -> array<vec3f, 2> {
   if (b < 0) { return array<vec3f, 2>(vec3f(0.0), vec3f(0.0)); }
   return array<vec3f, 2>(tw[u32(b) * 2u].xyz, tw[u32(b) * 2u + 1u].xyz);
 }
@@ -1247,7 +1255,7 @@ ${
         let load = unit_load(us);
         lim = r2.w * load;
 ${hasAng || hasAngArt ? '        pooled = load;\n' : ''}        let e = rows[o + PO + 2u].xyz;
-        bias = select(F_ANCHOR_BETA * vec2f(dot(t1, e), dot(t2, e)) / P.dt, vec2f(0.0), vpass);
+        bias = select(F_ANCHOR_BETA * vec2f(dot(t1, e)${hasPrepAmort ? ' + rows[o + 11u].w' : ''}, dot(t2, e)${hasPrepAmort ? ' + rows[o + 12u].w' : ''}) / P.dt, vec2f(0.0), vpass);
         rows[o + PO + 2u].w = lim;
       }
 `
@@ -1956,7 +1964,16 @@ fn art_propagate(a: u32, vlim: bool, rows: bool) {
     for (var r = 0u; r < link_ndof(l); r++) { art_dof_rows(a, l, r, link_dof(l) + r, true, false); }
   }
 }
-fn art_dof_rows(a: u32, l: u32, r: u32, d: u32, vlim: bool, rows: bool) {
+${
+  hasPrepAmort
+    ? `// How far dof d has moved since prepare: A_Q only advances at the end of the block.
+fn dof_moved(d: u32) -> f32 {
+  if ((P.amort.x & 16u) == 0u) { return 0.0; }
+  return art[A_VMEAN + NB * 8u + d] * P.dt * f32(P.amort.y);
+}
+`
+    : ''
+}fn art_dof_rows(a: u32, l: u32, r: u32, d: u32, vlim: bool, rows: bool) {
   let hinv = max(art[A_HINV + d], 1e-12);
   let pv = dof_passive(d);
   let dr = dof_drive(d);
@@ -1971,7 +1988,7 @@ fn art_dof_rows(a: u32, l: u32, r: u32, d: u32, vlim: bool, rows: bool) {
     var dl = 0.0;
     if (st == 0u) {
       if (driven) {
-        let q = art[A_Q + link_qs(l) + r];
+        let q = art[A_Q + link_qs(l) + r]${hasPrepAmort ? ' + dof_moved(d)' : ''};
         var pd = 0.0;
 ${hasVpass ? '        if (vpass) { pd = P.dt * art[A_SNAP + NB * 8u + d]; }\n' : ''}        let ca = P.dt * (P.dt * dr.y + dr.z);
         let x = 1.0 / (1.0 + ca * hinv);
@@ -1990,7 +2007,7 @@ ${hasVpass ? '        if (vpass) { pd = P.dt * art[A_SNAP + NB * 8u + d]; }\n' :
     } else if (st == 2u || st == 3u) {
       if (do_lim) {
         let side = st - 2u;
-        let q = art[A_Q + link_qs(l) + r];
+        let q = art[A_Q + link_qs(l) + r]${hasPrepAmort ? ' + dof_moved(d)' : ''};
         let sg = select(-1.0, 1.0, side == 0u);
         let gap = select(lim.y - q, q - lim.x, side == 0u);
         let lam = art[A_LIM + 2u * d + side];
@@ -2517,7 +2534,7 @@ ${
 `
     : ''
 }    storageBarrier(); workgroupBarrier();
-    // Linear gap advance inside the frozen-prepare micro-step (gap += dt * (J * v)) before applying next micro-step load.
+    // Advance every gap by the motion the positions will integrate (the position-pass velocity), before the next load.
     let nc_adv = min(atomicLoad(&sched[S_USTART + wn.x]), MAXC);
     for (var idx = tid; idx < nc_adv; idx += WG) {
       let o = idx * ROWS;
@@ -2526,14 +2543,59 @@ ${
       let ra = rows[o + 3u].xyz; let rb = rows[o + 4u].xyz;
       let ukey = atomicLoad(&sched[S_UKEY + atomicLoad(&sched[S_RUNIT + idx])]);
       let a = i32(ukey & 0xffffu) - 1; let b = i32(ukey >> 16u) - 1;
-      let ta = load_tw(a); let tb = load_tw(b);
-      let vrel_n = dot(n, (tb[0] + cross(tb[1], rb)) - (ta[0] + cross(ta[1], ra)));
-      let phi = rows[o + 6u].w + P.dt * vrel_n;
-      rows[o + 6u].w = phi;
-      let bias = select(max(P.beta * phi / P.dt, -min(P.max_depen, depen_cap(a, b))), F_SPEC * phi / P.dt, phi > 0.0);
-      rows[o + 1u].w = bias;
+      let ma = ${hasVpass ? 'snap_tw(a)' : 'load_tw(a)'}; let mb = ${hasVpass ? 'snap_tw(b)' : 'load_tw(b)'};
+      // A row that bounced (1e30) leaves the surface from a closed gap.
+      let from_phi = select(rows[o + 6u].w, 0.0, rows[o + 6u].w >= 1e29);
+      var phi = from_phi + P.dt * dot(n, (mb[0] + cross(mb[1], rb)) - (ma[0] + cross(ma[1], ra)));
+      var bias = select(max(rows[o + 9u].w * phi / P.dt, -depen_cap(a, b)), F_SPEC * phi / P.dt, phi > 0.0);
+      var w = select(rows[o + 8u].w, 1.0, phi > 0.0);
+      let e = rows[o + 7u].w;
+      if (e > 0.0) {
+        let ta = load_tw(a); let tb = load_tw(b);
+        let vn = dot(n, (tb[0] + cross(tb[1], rb)) - (ta[0] + cross(ta[1], ra)));
+        if (restitution_fires(e, phi, vn)) { bias = e * vn; w = 1.0; phi = 1e30; }
+      }
+      rows[o + 6u].w = phi; rows[o + 1u].w = bias; rows[o + 5u].w = w;
+${
+  hasPatch
+    ? `      if (rows[o + PO].w == 2.0) {
+        let fra = rows[o + PO].xyz; let frb = rows[o + PO + 1u].xyz;
+        let moved = P.dt * ((mb[0] + cross(mb[1], frb)) - (ma[0] + cross(ma[1], fra)));
+        rows[o + 11u].w += dot(rows[o + 1u].xyz, moved); rows[o + 12u].w += dot(rows[o + 2u].xyz, moved);
+      }
+`
+    : ''
+}    }
+${
+  hasDense
+    ? `    let nd_adv = min(atomicLoad(&sched[S_META + 3u]), MAXDENSE);
+    for (var i = tid; i < nd_adv; i += WG) {
+      let o = A_DENSE + i * DPS;
+      let ai = art_info(u32(art[o]));
+      let nb = u32(art[o + 21u]);
+      if (nb > 0u) {
+        // Bilateral rows: the error moves by dt * J v, so its bias moves by beta * J v.
+        for (var r = 0u; r < nb; r++) {
+          var jv = 0.0;
+          for (var k = 0u; k < ai.w; k++) { jv += art[o + DHDR + r * NDA + k] * ${hasVpass ? 'art[A_SNAP + NB * 8u + ai.z + k]' : 'aqd[ai.z + k]'}; }
+          art[select(o + 21u + r, o + 4u, r == 0u)] += P.beta * jv;
+        }
+        continue;
+      }
+      var jm = 0.0; var vn = 0.0;
+      for (var k = 0u; k < ai.w; k++) {
+        jm += art[o + DHDR + k] * ${hasVpass ? 'art[A_SNAP + NB * 8u + ai.z + k]' : 'aqd[ai.z + k]'};
+        vn += art[o + DHDR + k] * aqd[ai.z + k];
+      }
+      var phi = select(art[o + 22u], 0.0, art[o + 22u] >= 1e29) + P.dt * jm;
+      var bias = select(max(art[o + 27u] * phi / P.dt, -art[o + 28u]), F_SPEC * phi / P.dt, phi > 0.0);
+      var w = select(art[o + 26u], 1.0, phi > 0.0);
+      if (restitution_fires(art[o + 25u], phi, vn)) { bias = art[o + 25u] * vn; w = 1.0; phi = 1e30; }
+      art[o + 22u] = phi; art[o + 4u] = bias; art[o + 24u] = w;
     }
-    storageBarrier(); workgroupBarrier();
+`
+    : ''
+}    storageBarrier(); workgroupBarrier();
   }
 `
         : ''

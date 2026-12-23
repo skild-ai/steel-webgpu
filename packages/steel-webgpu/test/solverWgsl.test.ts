@@ -188,7 +188,22 @@ function legacyC(overrides: Record<string, number> = {}): Record<string, number>
   };
 }
 
+// https://www.w3.org/TR/WGSL/#reserved-words
+const WGSL_RESERVED = new Set(
+  `NULL Self abstract active alignas alignof as asm asm_fragment async attribute auto await become cast catch class co_await co_return co_yield
+  coherent column_major common compile compile_fragment concept const_cast consteval constexpr constinit crate debugger decltype delete demote
+  demote_to_helper do dynamic_cast enum explicit export extends extern external fallthrough filter final finally friend from fxgroup get goto
+  groupshared highp impl implements import inline instanceof interface layout lowp macro macro_rules match mediump meta mod module move mut
+  mutable namespace new nil noexcept noinline nointerpolation non_coherent noncoherent noperspective null nullptr of operator package packoffset
+  partial pass patch pixelfragment precise precision premerge priv protected pub public readonly ref regardless register reinterpret_cast require
+  resource restrict self set shared sizeof smooth snorm static static_assert static_cast std subroutine super target template this thread_local
+  throw trait try type typedef typeid typename typeof union unless unorm unsafe unsized use using varying virtual volatile wgsl where with
+  writeonly yield`.split(/\s+/),
+);
+
 function assertCleanWGSL(wgsl: string) {
+  const declared = [...wgsl.matchAll(/\b(?:let|var(?:<[^>]*>)?|const|fn|struct)\s+([A-Za-z_]\w*)/g)].map((m) => m[1]);
+  expect(declared.filter((name) => WGSL_RESERVED.has(name))).toEqual([]);
   expect(wgsl).not.toMatch(/\bundefined\b/);
   expect(wgsl).not.toMatch(/\bNaN\b/);
   expect(wgsl).not.toContain('[object Object]');
@@ -518,47 +533,44 @@ describe('prepareWGSL & solveWGSL generation', () => {
     expect(ART_SOLVE).toContain('fn art_fk(');
   });
 
-  it('resolves unified 3-level amortization cadence (N_col, N_mass, N_prep) with guardrails', () => {
-    const basic = resolveAmortizationSchedule({ substeps: 8, collisionInterval: 'frame', massMatrixInterval: 4, prepareInterval: 2 });
-    expect(basic).toEqual({ collisionInterval: 8, massMatrixInterval: 4, prepareInterval: 2, fallbacks: [] });
+  it('resolves the refresh intervals', () => {
+    const resolve = resolveAmortizationSchedule;
+    expect(resolve({ substeps: 8 })).toEqual({ collisionInterval: 1, massMatrixInterval: 1, prepareInterval: 1 });
+    expect(resolve({ substeps: 8, collisionInterval: 'frame', massMatrixInterval: 4, prepareInterval: 2 })).toEqual({
+      collisionInterval: 8,
+      massMatrixInterval: 4,
+      prepareInterval: 2,
+    });
+    expect(resolve({ substeps: 8, prepareInterval: 4 }).collisionInterval).toBe(4);
+    expect(resolve({ substeps: 8 }, { collision_interval: 4, prepare_interval: 2, update_mass_matrix_interval: 3 })).toEqual({
+      collisionInterval: 4,
+      massMatrixInterval: 3,
+      prepareInterval: 2,
+    });
+  });
 
-    const autoLift = resolveAmortizationSchedule({ substeps: 8, prepareInterval: 4 });
-    expect(autoLift.collisionInterval).toBe(4);
-    expect(autoLift.prepareInterval).toBe(4);
-
-    const clampPrep = resolveAmortizationSchedule({ substeps: 8, collisionInterval: 2, prepareInterval: 4 });
-    expect(clampPrep.collisionInterval).toBe(2);
-    expect(clampPrep.prepareInterval).toBe(2);
-
-    const diffGuard = resolveAmortizationSchedule(
-      { substeps: 8, collisionInterval: 4, massMatrixInterval: 4, prepareInterval: 2 },
-      {},
-      { differentiable: true },
-    );
-    expect(diffGuard.collisionInterval).toBe(1);
-    expect(diffGuard.massMatrixInterval).toBe(1);
-    expect(diffGuard.prepareInterval).toBe(1);
-    expect(diffGuard.fallbacks).toContain('differentiable');
-
-    const complGuard = resolveAmortizationSchedule(
-      { substeps: 8, collisionInterval: 4, massMatrixInterval: 2, prepareInterval: 2 },
-      {},
-      { hasCompliance: true },
-    );
-    expect(complGuard.collisionInterval).toBe(1);
-    expect(complGuard.prepareInterval).toBe(1);
-    expect(complGuard.massMatrixInterval).toBe(2);
-    expect(complGuard.fallbacks).toContain('contact_compliance');
-
-    const scaledGuard = resolveAmortizationSchedule({ substeps: 8, collisionInterval: 4, massMatrixInterval: 4 }, {}, { driveModeScaled: true });
-    expect(scaledGuard.collisionInterval).toBe(4);
-    expect(scaledGuard.massMatrixInterval).toBe(1);
-    expect(scaledGuard.fallbacks).toContain('drive_mode_scaled');
-
-    const cableGuard = resolveAmortizationSchedule({ substeps: 8, collisionInterval: 4, massMatrixInterval: 2, prepareInterval: 2 }, {}, { hasCables: true });
-    expect(cableGuard.collisionInterval).toBe(4);
-    expect(cableGuard.massMatrixInterval).toBe(2);
-    expect(cableGuard.prepareInterval).toBe(1);
+  it('throws on a refresh interval the scene cannot run', () => {
+    const all = { substeps: 8, collisionInterval: 4, massMatrixInterval: 4, prepareInterval: 2 };
+    const caps = {
+      differentiable: 'differentiable',
+      hasCompliance: 'contact_compliance',
+      hasTorsion: 'torsional',
+      finiteGapGate: 'contact_gap_gate',
+      finiteFrictionGapMax: 'contact_friction_gap_max',
+      driveModeScaled: 'scaled',
+      hasCables: 'cable',
+      hasPinch: 'pinch_blocks',
+      hasDirectClosure: 'loop joint',
+      hasLoops: 'loop joint',
+      hasLongestFirst: 'longest_first',
+    };
+    for (const [cap, message] of Object.entries(caps)) {
+      expect(() => resolveAmortizationSchedule(all, {}, { [cap]: true }), cap).toThrow(message);
+      expect(() => resolveAmortizationSchedule({ substeps: 8 }, {}, { [cap]: true }), cap).not.toThrow();
+    }
+    expect(() => resolveAmortizationSchedule({ substeps: 8, collisionInterval: 2, prepareInterval: 4 })).toThrow('must not exceed collisionInterval');
+    expect(() => resolveAmortizationSchedule({ substeps: 4, collisionInterval: 8 })).toThrow('4 substeps');
+    for (const bad of [0, -1, 1.5, NaN]) expect(() => resolveAmortizationSchedule({ substeps: 8, prepareInterval: bad })).toThrow('whole number');
   });
 
   it('emits clean WGSL for contactStore/contactUpdate, mass-factor reuse, and PREP_AMORT micro-stepping', () => {
@@ -575,7 +587,6 @@ describe('prepareWGSL & solveWGSL generation', () => {
     const sStages = solveSplitStages(C);
     for (const st of sStages) assertCleanWGSL(st.code);
     expect(sStages[0].code).toContain('let prep_frozen = (P.amort.x & 16u) != 0u;');
-    expect(sStages[0].code).toContain('let phi = rows[o + 6u].w + P.dt * vrel_n;');
     expect(sStages[0].code).toContain('A_VMEAN');
     expect(sStages[1].code).toContain('let dt_int = P.dt * f32(max(P.amort.y, 1u));');
     expect(sStages[1].code).toContain('if (use_vmean)');
@@ -584,12 +595,6 @@ describe('prepareWGSL & solveWGSL generation', () => {
   it('keeps the prepareSched early return uniform when sleeping is on', () => {
     const sched = prepareSplitStages(legacyC({ S_LINKHIT: 27000, HAS_FREE_BODIES: 1, SLEEP: 1 })).find((st) => st.name === 'prepareSched')!.code;
     expect(sched).toContain('let sleep_changed = workgroupUniformLoad(&wsleep_changed) != 0u;');
-  });
-
-  it('does not declare WGSL reserved words in the contact refresh kernels', () => {
-    const C = legacyC();
-    for (const code of [contactStoreWGSL(C), contactUpdateWGSL(C)])
-      expect(code).not.toMatch(/\b(?:let|var|const)\s+(?:meta|ref|target|common|filter|final|from|static|this|use|with)\b/);
   });
 
   it('keeps contacts until the last substep before a detection', () => {

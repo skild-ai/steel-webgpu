@@ -32,50 +32,39 @@ const PIPELINES = new WeakMap();  // device -> compiled kernels by source
 // Kernels of one substep, in dispatch order.
 export const KERNELS = ['shapes', 'broad', 'args', 'narrow', 'csort', 'prepare', 'solve'];
 
-// Unified 3-level refresh-cadence resolver (N_col, N_mass, N_prep) with automatic safety guardrails.
+// How often a frame detects contacts, factors the mass matrix and runs prepare. A schedule the scene cannot run throws.
 export function resolveAmortizationSchedule(opts = {}, solver = {}, caps = {}) {
   const substeps = Math.max(1, Math.floor(opts.substeps ?? 1));
-  const rawCol = opts.collisionInterval ?? solver.collision_interval ?? 1;
-  const rawMass = opts.massMatrixInterval ?? solver.update_mass_matrix_interval ?? 1;
-  const rawPrep = opts.prepareInterval ?? solver.prepare_interval ?? 1;
-  let col = rawCol === 'frame' ? substeps : Math.max(1, Math.min(substeps, Math.floor(Number(rawCol) || 1)));
-  let mass = Math.max(1, Math.floor(Number(rawMass) || 1));
-  let prep = Math.max(1, Math.min(substeps, Math.floor(Number(rawPrep) || 1)));
-  // If prepareInterval > 1 and collisionInterval wasn't explicitly pinned, lift collisionInterval to at least prepareInterval.
-  if (prep > 1 && opts.collisionInterval === undefined && solver.collision_interval === undefined) {
-    col = Math.max(col, prep);
+  const interval = (name, value) => {
+    if (!Number.isInteger(value) || value < 1) throw new Error(`${name} must be a whole number of substeps, at least 1 (got ${value})`);
+    return value;
+  };
+  const askedCol = opts.collisionInterval ?? solver.collision_interval;
+  const mass = interval('massMatrixInterval', opts.massMatrixInterval ?? solver.update_mass_matrix_interval ?? 1);
+  const prep = interval('prepareInterval', opts.prepareInterval ?? solver.prepare_interval ?? 1);
+  // Prepare always runs after a detection, so an unset collisionInterval follows prepareInterval.
+  const col = askedCol === 'frame' ? substeps : interval('collisionInterval', askedCol ?? prep);
+  if (prep > col) throw new Error(`prepareInterval (${prep}) must not exceed collisionInterval (${col})`);
+  if (col > substeps) throw new Error(`collisionInterval and prepareInterval must not exceed the frame's ${substeps} substeps (got ${col})`);
+  const reject = (what, names) => {
+    throw new Error(`${what} needs ${names.map((n) => `${n} = 1`).join(' and ')}`);
+  };
+  if (caps.differentiable && (col > 1 || mass > 1)) reject('differentiable', ['collisionInterval', 'massMatrixInterval', 'prepareInterval']);
+  if (col > 1) {
+    const names = ['collisionInterval', 'prepareInterval'];
+    if (caps.hasCompliance) reject('contact_compliance', names);
+    if (caps.hasTorsion) reject('enable_torsional_rolling_friction', names);
+    if (caps.finiteGapGate) reject('contact_gap_gate', names);
+    if (caps.finiteFrictionGapMax) reject('contact_friction_gap_max', names);
   }
-  const fallbacks = [];
-  if (caps.differentiable) {
-    if (col > 1 || mass > 1 || prep > 1) fallbacks.push('differentiable');
-    col = 1; mass = 1; prep = 1;
+  if (mass > 1 && caps.driveModeScaled) reject('drive_mode "scaled"', ['massMatrixInterval']);
+  if (prep > 1) {
+    if (caps.hasCables) reject('a cable', ['prepareInterval']);
+    if (caps.hasPinch) reject('pinch_blocks', ['prepareInterval']);
+    if (caps.hasDirectClosure || caps.hasLoops) reject('a loop joint', ['prepareInterval']);
+    if (caps.hasLongestFirst) reject('propagation_color_order "longest_first"', ['prepareInterval']);
   }
-  if (caps.hasCompliance) {
-    if (col > 1 || prep > 1) fallbacks.push('contact_compliance');
-    col = 1; prep = 1;
-  }
-  if (caps.hasTorsion) {
-    if (col > 1 || prep > 1) fallbacks.push('contact_torsion');
-    col = 1; prep = 1;
-  }
-  if (caps.finiteGapGate) {
-    if (col > 1 || prep > 1) fallbacks.push('contact_gap_gate');
-    col = 1; prep = 1;
-  }
-  if (caps.finiteFrictionGapMax) {
-    if (col > 1 || prep > 1) fallbacks.push('contact_friction_gap_max');
-    col = 1; prep = 1;
-  }
-  if (caps.driveModeScaled && mass > 1) {
-    fallbacks.push('drive_mode_scaled');
-    mass = 1;
-  }
-  if (prep > 1 && (caps.hasCables || caps.hasPinch || caps.hasDirectClosure || caps.hasLoops || caps.hasLongestFirst)) {
-    fallbacks.push('prepare_unsupported_feature');
-    prep = 1;
-  }
-  if (prep > col) prep = col;
-  return { collisionInterval: col, massMatrixInterval: mass, prepareInterval: prep, fallbacks };
+  return { collisionInterval: col, massMatrixInterval: mass, prepareInterval: prep };
 }
 
 function quatRotate(q, v) {
@@ -852,7 +841,8 @@ export class Sim {
     let ao = 0;
     const NQ = q0.length;
     const NDA = Math.max(1, ...arts.map((a) => a.dofCount));
-    const DHDR = 25, DPS = DHDR + 6 * NDA;
+    // Dense rows carry four more values when frozen micro-steps rebuild their bias (prepare.js).
+    const DHDR = amort.prepareInterval > 1 ? 29 : 25, DPS = DHDR + 6 * NDA;
     const wl = closPlan?.sizes.workLayout;
     const aEntries = [
       ['A_Q', NQ], ['A_QD', ND], ['A_QDH', ND], ['A_INT', ND], ['A_TGT', ND], ['A_TGTV', ND],

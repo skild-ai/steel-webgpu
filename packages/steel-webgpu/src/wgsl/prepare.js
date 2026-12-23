@@ -87,6 +87,7 @@ function prepareFlags(C) {
   const hasCables = (C.HAS_CABLES ?? 0) === 1;
   const hasRest = (C.REST ?? 1) === 1;
   const hertzOn = (C.HERTZ ?? 0) === 1;
+  const hasPrepAmort = (C.PREP_AMORT ?? 0) === 1;
   const ctrlKind = C.CTRL_KIND ?? 0;
   return {
     hasArt,
@@ -110,6 +111,7 @@ function prepareFlags(C) {
     hasCables,
     hasRest,
     hertzOn,
+    hasPrepAmort,
     ctrlKind,
   };
 }
@@ -2199,6 +2201,7 @@ export function prepareSplitStages(C) {
     hasCables,
     hasRest,
     hertzOn,
+    hasPrepAmort,
     ctrlKind,
   } = f;
   const defs = defaultsWGSL(C, PREPARE_DEFAULTS);
@@ -2344,7 +2347,7 @@ ${
       if (lim.z > 0.5) {
         let l = u32(lim.w);
         let q = art[A_Q + link_qs(l) + d - link_dof(l)];
-        let g = F_JL_GAP + F_JL_SPEED * P.dt * abs(art[A_QD + d]);
+        let g = F_JL_GAP + F_JL_SPEED * P.dt${hasPrepAmort ? ' * f32(max(P.amort.y, 1u))' : ''} * abs(art[A_QD + d]);
         on = q <= lim.x + g || q >= lim.y - g;
       }
       art[A_LG + d] = select(0.0, 1.0, on);
@@ -3012,7 +3015,7 @@ ${
     rows[o + 2u] = vec4f(t2, mu);
     rows[o + 3u] = vec4f(ra, f32(key & 0xffffu));
     rows[o + 4u] = vec4f(rb, f32(key >> 16u));
-    var wrow = select(1.0, hertz_w.y, phi <= 0.0);
+    var wrow = ${hasPrepAmort ? 'hertz_w.y' : 'select(1.0, hertz_w.y, phi <= 0.0)'};
     if (wrow < 1.0 && (${hasArt || hasCables ? `(a >= 0 && (${hasArt && hasCables ? 'body_kind(a) == 2u || body_kind(a) == 4u' : hasArt ? 'body_kind(a) == 2u' : 'body_kind(a) == 4u'})) || (b >= 0 && (${hasArt && hasCables ? 'body_kind(b) == 2u || body_kind(b) == 4u' : hasArt ? 'body_kind(b) == 2u' : 'body_kind(b) == 4u'})) || ` : ''}ma_s > 1.0 || mb_s > 1.0)) {
       var ua: array<vec3f, 2>; var ub: array<vec3f, 2>;
 ${
@@ -3028,7 +3031,14 @@ ${
       let du = dot(-n, ua[0]) + dot(-cross(ra, n), ua[1]) + dot(n, ub[0]) + dot(cross(rb, n), ub[1]);
       if (du > 0.0 && K[0] != du) { wrow = wrow * K[0] / (wrow * K[0] + (1.0 - wrow) * du); }
     }
-    rows[o + 5u] = vec4f(k11 / det, -k01 / det, k00 / det, select(wrow, 1.0, bounce));
+${
+  hasPrepAmort
+    ? `    // Frozen micro-steps move the gap and pick bias and weight again (solve.js).
+    rows[o + 7u].w = ${hasRest ? 'contacts[c * 5u + 3u].x' : '0.0'}; rows[o + 8u].w = wrow; rows[o + 9u].w = hertz_w.x;
+    wrow = select(1.0, wrow, phi <= 0.0);
+`
+    : ''
+}    rows[o + 5u] = vec4f(k11 / det, -k01 / det, k00 / det, select(wrow, 1.0, bounce));
     rows[o + 6u] = vec4f(ln, lt, select(phi, 1e30, bounce));
 ${
   hasAng
@@ -3203,7 +3213,12 @@ ${
     art[o + 23u] = gam;
     art[o + 24u] = select(select(1.0, hertz_w.y, phi <= 0.0), 1.0, bounce);
     art[o + 22u] = select(phi, 1e30, bounce);
-  }
+${
+  hasPrepAmort
+    ? `    art[o + 25u] = ${hasRest ? 'contacts[c * 5u + 3u].x' : '0.0'}; art[o + 26u] = hertz_w.y; art[o + 27u] = hertz_w.x; art[o + 28u] = depen_cap(a, b);
+`
+    : ''
+}  }
 ${
   hasLoops
     ? `  for (var i = tid; i < NLOOP; i += WG) {
