@@ -50,6 +50,22 @@ try {
 }
 ```
 
+### Reusing work between substeps
+
+Three `Sim.create` options trade accuracy for speed. All default to 1, which does everything every substep.
+
+| Option | What it reuses |
+| --- | --- |
+| `collisionInterval` | Detects contacts every this many substeps, or once per `'frame'`; contacts follow the bodies in between |
+| `prepareInterval` | Rebuilds the constraint rows every this many substeps, at most `collisionInterval` |
+| `massMatrixInterval` | Factors articulation mass matrices every this many substeps, or at the next `prepareInterval` rebuild after that |
+
+Between rebuilds the constraint rows keep their directions and lever arms, so tall or thin stacks need a small
+`prepareInterval`: the `card_house` scene stands at 2 and falls at 3.
+
+`Sim.create` throws when the scene uses a feature the requested interval does not support. steel-metal detects contacts
+once per frame by default, so pass `collisionInterval: 'frame'` to match it.
+
 `@skild-ai/steel-webgpu/device` holds the viewer helpers (`metric`, `binCount` and the query-flag readers).
 
 ### Importing robots

@@ -9,6 +9,14 @@ export { JOINT_CABLE, validateCableDescriptor, compileRodTree, createRodTreeStat
 
 export declare const KERNELS: readonly ['shapes', 'broad', 'args', 'narrow', 'csort', 'prepare', 'solve'];
 
+export interface AmortizationSchedule {
+  collisionInterval: number;
+  massMatrixInterval: number;
+  prepareInterval: number;
+}
+
+export declare function resolveAmortizationSchedule(opts?: SimOptions, solver?: Record<string, unknown>, caps?: Record<string, boolean>): AmortizationSchedule;
+
 export declare function loadScene(base: string): Promise<LoadedScene>;
 
 /** Newton's SolverSteel options; unset fields keep the scene's own values. */
@@ -26,6 +34,22 @@ export interface SimOptions {
   differentiable?: boolean;
   /** Maximum substeps stored in the GPU tape when `differentiable` is true (default 64). */
   maxTapeSteps?: number;
+  /**
+   * Detect contacts every this many substeps, at most `substeps`; `'frame'` is once per frame. Between detections,
+   * contacts follow the bodies. Default: `prepareInterval`, so 1. (steel-metal detects once per frame by default.)
+   * Creating a Sim throws when the scene uses something an interval above 1 does not support.
+   */
+  collisionInterval?: number | 'frame';
+  /**
+   * Factor articulation mass matrices every this many substeps (default 1), or at the next `prepareInterval` rebuild
+   * after that. `setBodyMassProperties` always takes effect at the next rebuild.
+   */
+  massMatrixInterval?: number;
+  /**
+   * Rebuild the constraint rows every this many substeps, at most `collisionInterval` (default 1). Substeps in between
+   * reuse the rows with updated gaps, and poses advance once per block.
+   */
+  prepareInterval?: number;
 }
 
 /** A body being pulled toward a world point by the mouse spring. */
@@ -67,6 +91,7 @@ export declare class Sim {
   readonly device: GPUDevice;
   readonly scene: LoadedScene;
   readonly opts: Required<Pick<SimOptions, 'substeps' | 'iterations'>> & SimOptions;
+  readonly amortization: AmortizationSchedule;
   readonly solver: Record<string, unknown> & { enable_sleeping?: boolean };
   /** Simulated seconds since the last reset. */
   readonly time: number;

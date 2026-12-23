@@ -42,6 +42,7 @@ struct Params {
   integral_count: u32, pad1: u32, pad2: u32, pad3: u32,
   pick_local: vec4f,   // grab point in the body's COM frame, w = body index
   pick_target: vec4f,  // world target, w = 1 while dragging
+  amort: vec4u,        // x = prep_flags (bit0 reschedule, bit1 refresh_mass, bit2 prep_first, bit4 prep_frozen, bit5 last substep before a detection), y = prep_block_len, z = col_interval, w = 0
 };
 @group(1) @binding(0) var<uniform> P: Params;
 `;
