@@ -550,20 +550,12 @@ describe('prepareWGSL & solveWGSL generation', () => {
     expect(complGuard.massMatrixInterval).toBe(2);
     expect(complGuard.fallbacks).toContain('contact_compliance');
 
-    const scaledGuard = resolveAmortizationSchedule(
-      { substeps: 8, collisionInterval: 4, massMatrixInterval: 4 },
-      {},
-      { driveModeScaled: true },
-    );
+    const scaledGuard = resolveAmortizationSchedule({ substeps: 8, collisionInterval: 4, massMatrixInterval: 4 }, {}, { driveModeScaled: true });
     expect(scaledGuard.collisionInterval).toBe(4);
     expect(scaledGuard.massMatrixInterval).toBe(1);
     expect(scaledGuard.fallbacks).toContain('drive_mode_scaled');
 
-    const cableGuard = resolveAmortizationSchedule(
-      { substeps: 8, collisionInterval: 4, massMatrixInterval: 2, prepareInterval: 2 },
-      {},
-      { hasCables: true },
-    );
+    const cableGuard = resolveAmortizationSchedule({ substeps: 8, collisionInterval: 4, massMatrixInterval: 2, prepareInterval: 2 }, {}, { hasCables: true });
     expect(cableGuard.collisionInterval).toBe(4);
     expect(cableGuard.massMatrixInterval).toBe(2);
     expect(cableGuard.prepareInterval).toBe(1);

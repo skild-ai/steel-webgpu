@@ -2234,10 +2234,8 @@ fn main(@builtin(local_invocation_index) tid: u32) {
   let wbase = (1u - P.parity) * WH;
   for (var i = tid; i < WH; i += WG) { atomicStore(&warm[wbase + i], 0u); atomicStore(&sched[S_WWIN + i], 0u); }
 ${hasPatch ? '  for (var i = tid; i < AH; i += WG) { atomicStore(&warm[AK + (1u - P.parity) * AH + i], 0u); }\n' : ''}${
-  hasSleep
-    ? '  let prev_asleep = atomicLoad(&sched[S_META + 5u]);\n'
-    : ''
-}  if (tid == 0u) {
+      hasSleep ? '  let prev_asleep = atomicLoad(&sched[S_META + 5u]);\n' : ''
+    }  if (tid == 0u) {
     if (reschedule) { atomicStore(&sched[S_META + 3u], 0u); }
     atomicStore(&sched[S_META + 5u], 0u);
     atomicStore(&sched[S_META + 6u], 0u);

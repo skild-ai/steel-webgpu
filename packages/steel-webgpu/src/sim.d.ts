@@ -16,11 +16,7 @@ export interface AmortizationSchedule {
   fallbacks: string[];
 }
 
-export declare function resolveAmortizationSchedule(
-  opts?: SimOptions,
-  solver?: Record<string, unknown>,
-  caps?: Record<string, boolean>,
-): AmortizationSchedule;
+export declare function resolveAmortizationSchedule(opts?: SimOptions, solver?: Record<string, unknown>, caps?: Record<string, boolean>): AmortizationSchedule;
 
 export declare function loadScene(base: string): Promise<LoadedScene>;
 

@@ -2487,19 +2487,19 @@ ${hasDense ? '    wnd = min(atomicLoad(&sched[S_META + 3u]), MAXDENSE);\n' : ''}
 ${
   hasArt
     ? `${hasPrepAmort ? '  let prep_frozen_a = (P.amort.x & 16u) != 0u;\n  for (var i = tid; i < ND; i += WG) { aqd[i] = select(art[A_QDH + i], art[A_QD + i], prep_frozen_a); }\n' : '  for (var i = tid; i < ND; i += WG) { aqd[i] = art[A_QDH + i]; }\n'}${
-  hasSleep
-    ? `  for (var a = tid; a < NA; a += WG) {
+        hasSleep
+          ? `  for (var a = tid; a < NA; a += WG) {
     if (!node_asleep(i32(NB + a))) { continue; }
     let ai = art_info(a);
     for (var d = ai.z; d < ai.z + ai.w; d++) { aqd[d] = 0.0; }
   }
 `
-    : ''
-}`
+          : ''
+      }`
     : ''
 }${
-  hasPrepAmort
-    ? `  let prep_frozen = (P.amort.x & 16u) != 0u;
+      hasPrepAmort
+        ? `  let prep_frozen = (P.amort.x & 16u) != 0u;
   if (prep_frozen) {
     for (var b = tid; b < NB; b += WG) {
       if (body_kind(i32(b)) == 1u) {
@@ -2536,8 +2536,8 @@ ${
     storageBarrier(); workgroupBarrier();
   }
 `
-    : ''
-}  for (var b = tid; b < NB; b += WG) {
+        : ''
+    }  for (var b = tid; b < NB; b += WG) {
     let kind = body_kind(i32(b));
 ${hasImp ? '    imp[b * 2u] = vec4f(0.0); imp[b * 2u + 1u] = vec4f(0.0);\n' : ''}${
       hasFree
@@ -2723,8 +2723,8 @@ ${hasVpass ? '  vpass = false;\n' : pinchBlocks ? '  solve_pinch_blocks(tid, P.i
     }
 ${hasPatch && !hasVpass ? '    st3(A_SNAP + b * 8u, tw[b * 2u].xyz); st3(A_SNAP + b * 8u + 4u, tw[b * 2u + 1u].xyz);\n' : ''}  }
 ${hasArt ? '  for (var i = tid; i < ND; i += WG) { art[A_QD + i] = aqd[i]; }\n' : ''}${
-  hasPrepAmort
-    ? `  let prep_first_acc = (P.amort.x == 0u) || ((P.amort.x & 4u) != 0u);
+            hasPrepAmort
+              ? `  let prep_first_acc = (P.amort.x == 0u) || ((P.amort.x & 4u) != 0u);
   let block_len_acc = max(P.amort.y, 1u);
   if (block_len_acc > 1u) {
     let inv_k = 1.0 / f32(block_len_acc);
@@ -2748,8 +2748,8 @@ ${
     : ''
 }  }
 `
-    : ''
-}${convOn ? '  if (tid == 0u) { atomicStore(&stats[9], pos_sweeps); }\n' : ''}}
+              : ''
+          }${convOn ? '  if (tid == 0u) { atomicStore(&stats[9], pos_sweeps); }\n' : ''}}
 `
         : `  // Store impulses for the next substep's warm start. Rows sharing a key keep the largest normal impulse
   // (a value, not a row position), so the table repeats run to run.
