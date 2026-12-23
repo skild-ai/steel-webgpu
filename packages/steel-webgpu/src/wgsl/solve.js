@@ -39,6 +39,10 @@ const SOLVE_DEFAULTS = {
   A_ROD_ACT: 0,
   PREP_AMORT: 0,
   A_VMEAN: 0,
+  S_WH_EXT: 0,
+  S_WH_LIST: 0,
+  S_AH_EXT: 0,
+  S_AH_LIST: 0,
 };
 
 function solveFlags(C) {
@@ -1417,6 +1421,7 @@ fn set_link_twist(l: u32, v: SV) {
 // Link spatial velocities and COM twists from aqd.
 fn art_twists(a: u32) {
   let ai = art_info(a);
+  if (ai.y > 0u && body_inactive(link_body(ai.x))) { return; }
   for (var k = 0u; k < ai.y; k++) {
     let l = ai.x + k;
     let par = link_parent(l);
@@ -1431,6 +1436,7 @@ fn art_twists(a: u32) {
 // Spatial impulses in L_P and generalized impulses in L_TAU -> aqd and link twists (both cleared).
 fn art_apply(a: u32) {
   let ai = art_info(a);
+  if (ai.y > 0u && body_inactive(link_body(ai.x))) { return; }
   for (var kk = 0u; kk < ai.y; kk++) {
     let l = ai.x + ai.y - 1u - kk; let L = lo(l);
     let n = link_ndof(l);
@@ -1705,6 +1711,12 @@ ${
 // Level-parallel joint integration, forward kinematics, and body pose writeback.
 fn art_integrate_fk_wg(tid: u32) {
   for (var l = tid; l < NL; l += WG) {
+    if (art_inactive(u32(body_art(link_body(l))))) {
+      let d = wLpDof[l];
+      let nd = wLpNdof[l];
+      for (var r = 0u; r < nd; r++) { art[A_QD + d + r] = 0.0; }
+      continue;
+    }
     let qs = link_qs(l); let d = wLpDof[l];
     let t = link_type(l);
     if (t == JT_REVOLUTE || t == JT_PRISMATIC || t == JT_D6) {
@@ -1729,7 +1741,7 @@ fn art_integrate_fk_wg(tid: u32) {
   let max_d = workgroupUniformLoad(&wLpMaxD);
   for (var dep = 0u; dep <= max_d; dep++) {
     for (var l = tid; l < NL; l += WG) {
-      if (wLpDepth[l] != dep) { continue; }
+      if (wLpDepth[l] != dep || art_inactive(u32(body_art(link_body(l))))) { continue; }
       let o = SF_LINK + l * 6u;
       var pp = vec3f(0.0); var pq = vec4f(0.0, 0.0, 0.0, 1.0);
       let par = wLpPar[l];
@@ -1840,6 +1852,7 @@ ${
 // Without subgroups lane 0 runs the articulation's rows alone (k0 0, stride 1); other lanes return.
 fn lane_sum(x: f32) -> f32 { return ${C.SG ? 'subgroupAdd(x)' : 'x'}; }
 fn art_dense(a: u32, mode: u32, lane: u32, it: u32, ph: u32) -> bool {
+  if (art_inactive(a)) { return false; }
   if (SG == 0u && lane != 0u) { return false; }
   let k0 = select(0u, lane, SG == 1u); let ks = select(1u, 32u, SG == 1u);
   let nd = min(atomicLoad(&sched[S_META + 3u]), MAXDENSE);
@@ -1949,6 +1962,7 @@ fn art_dof_impulse(a: u32, l: u32, r: u32, dl: f32) {
 // rows: drive, joint friction and limit rows, over the dofs listed in prepare; vlim: velocity limits
 // (Steel solves them last).
 fn art_propagate(a: u32, vlim: bool, rows: bool) {
+  if (art_inactive(a)) { return; }
 ${C.A_SLP_TGT !== undefined ? '  if (node_asleep(i32(NB + a))) { return; }\n' : ''}  let ai = art_info(a);
   if (rows) {
     let n = u32(art[A_RLN + a]);
@@ -2415,7 +2429,7 @@ ${convOn ? '              record_dv(tb[0] - start_b[0]); record_dv(tb[1] - start
     : ''
 }    }
   }
-${hasCables ? `  if (ph != 2u) {\n    let prop_cab = (mode == 0u) || (ROD_PROP_INT <= 1u) || (((it + 1u) % ROD_PROP_INT) == 0u) || (it + 1u >= P.iterations);\n${hasNest ? '    if (mode == 1u && prop_cab && (it + 1u < P.iterations)) { momentum_post_cables(tid, ncol, it); }\n' : ''}    if (prop_cab) { solve_cables(tid, it); workgroupBarrier(); }\n  }\n` : ''}${
+${hasCables ? `  if (ph != 2u) {\n    let prop_cab = (mode == 0u) || (ROD_PROP_INT <= 1u) || (((it + 1u) % ROD_PROP_INT) == 0u) || (it + 1u >= P.iterations);\n${hasNest ? '    if (mode == 1u && prop_cab && (it + 1u < P.iterations)) { momentum_post_cables(tid, ncol, it); }\n' : ''}    if (prop_cab) { solve_cables(tid, it); workgroupBarrier(); ${C.ROD_REACTION ? 'storageBarrier(); if (tid == 0u) { rod_s_react(); } workgroupBarrier(); storageBarrier();' : ''} }\n  }\n` : ''}${
       hasArt
         ? artPar
           ? `  if (workgroupUniformLoad(&wLpOk) != 0u) { art_contact_impulses_wg(tid); if (tid < NA && ph != 1u) { art_propagate(tid, true, false); } } else if (tid < NA) { art_contact_impulses(tid); if (ph != 1u) { art_propagate(tid, true, false); } }\n  workgroupBarrier();\n`
@@ -2613,6 +2627,11 @@ ${hasImp ? '    imp[b * 2u] = vec4f(0.0); imp[b * 2u + 1u] = vec4f(0.0);\n' : ''
         ? `    if (kind == 1u) {
       // Kinematic bodies keep their prescribed twist; gravity skips them and disable_gravity bodies.
       let fl = body_flags(i32(b));
+      if ((fl & 8u) != 0u) {
+        tw[b * 2u] = vec4f(0.0);
+        tw[b * 2u + 1u] = vec4f(0.0);
+        continue;
+      }
       var v = vel[b * 2u].xyz + select(P.gravity.xyz * P.dt, vec3f(0.0), node_asleep(i32(b)) || fl != 0u);
       var w = vel[b * 2u + 1u].xyz;
       // Applied wrench (State.body_f): force and torque at the COM, world frame.
@@ -2824,7 +2843,9 @@ ${
   // (a value, not a row position), so the table repeats run to run.
   let nc = atomicLoad(&sched[S_USTART + ws.x]);
   let ndense = ${hasDense ? 'min(atomicLoad(&sched[S_META + 3u]), MAXDENSE)' : '0u'};
-  let wbase = (1u - P.parity) * WH;
+  let write_gen = 1u - P.parity;
+  let wbase = write_gen * WH;
+  let wh_cap = MAXC + MAXDENSE;
   // S_WWIN was cleared with this table in prepare.
   for (var i = tid; i < nc + ndense; i += WG) {
     let key = warm_row_key(i, nc);
@@ -2833,6 +2854,10 @@ ${
     var h = key % WH;
     for (var probe = 0u; probe < 32u; probe++) {
       let r = atomicCompareExchangeWeak(&warm[wbase + h], 0u, key);
+      if (r.exchanged) {
+        let widx = atomicAdd(&sched[S_WH_EXT + write_gen], 1u);
+        if (widx < wh_cap) { atomicStore(&sched[S_WH_LIST + write_gen * wh_cap + widx], h); }
+      }
       if (r.exchanged || r.old_value == key) { atomicMax(&sched[S_WWIN + h], warm_row_rank(i, nc)); atomicStore(&sched[S_WSLOT + i], h); break; }
       if (r.old_value == 0u) { continue; }
       h = (h + 1u) % WH;
@@ -2893,6 +2918,7 @@ ${
       continue;
     }
     if (kind != 1u) { continue; }
+    if (body_inactive(i32(b))) { vel[b * 2u] = vec4f(0.0); vel[b * 2u + 1u] = vec4f(0.0); continue; }
     var v = tw[b * 2u].xyz; var w = tw[b * 2u + 1u].xyz;
     let damp = select(1.0 - body_limits(i32(b)).x * P.dt, 1.0, (body_flags(i32(b)) & 1u) != 0u);
     vel[b * 2u] = vec4f(v, 0.0); vel[b * 2u + 1u] = vec4f(w * damp, 0.0);
@@ -2924,33 +2950,37 @@ ${
     : `  if (tid < NA) {`
 }
     let ai = art_info(tid);
-    for (var k = 0u; k < ai.y; k++) {
-      let l = ai.x + k;
-      let qs = link_qs(l); let d = link_dof(l);
-      let t = link_type(l);
-      if (t == JT_REVOLUTE || t == JT_PRISMATIC || t == JT_D6) {
-        for (var r = 0u; r < link_ndof(l); r++) { art[A_Q + qs + r] += aqd[d + r] * P.dt; }
+    if (ai.y > 0u && body_inactive(link_body(ai.x))) {
+      for (var k = 0u; k < ai.w; k++) { art[A_QD + ai.z + k] = 0.0; }
+    } else {
+      for (var k = 0u; k < ai.y; k++) {
+        let l = ai.x + k;
+        let qs = link_qs(l); let d = link_dof(l);
+        let t = link_type(l);
+        if (t == JT_REVOLUTE || t == JT_PRISMATIC || t == JT_D6) {
+          for (var r = 0u; r < link_ndof(l); r++) { art[A_Q + qs + r] += aqd[d + r] * P.dt; }
+        }
+        if (t == JT_BALL) {
+          let w = vec3f(aqd[d], aqd[d + 1u], aqd[d + 2u]);
+          var q = vec4f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u], art[A_Q + qs + 3u]);
+          q = normalize(q + 0.5 * P.dt * qmul(vec4f(w, 0.0), q));
+          art[A_Q + qs] = q.x; art[A_Q + qs + 1u] = q.y; art[A_Q + qs + 2u] = q.z; art[A_Q + qs + 3u] = q.w;
+        }
+        if (t == JT_FREE) {
+          for (var c = 0u; c < 3u; c++) { art[A_Q + qs + c] += aqd[d + c] * P.dt; }
+          let w = vec3f(aqd[d + 3u], aqd[d + 4u], aqd[d + 5u]);
+          var q = vec4f(art[A_Q + qs + 3u], art[A_Q + qs + 4u], art[A_Q + qs + 5u], art[A_Q + qs + 6u]);
+          q = normalize(q + 0.5 * P.dt * qmul(vec4f(w, 0.0), q));
+          art[A_Q + qs + 3u] = q.x; art[A_Q + qs + 4u] = q.y; art[A_Q + qs + 5u] = q.z; art[A_Q + qs + 6u] = q.w;
+        }
       }
-      if (t == JT_BALL) {
-        let w = vec3f(aqd[d], aqd[d + 1u], aqd[d + 2u]);
-        var q = vec4f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u], art[A_Q + qs + 3u]);
-        q = normalize(q + 0.5 * P.dt * qmul(vec4f(w, 0.0), q));
-        art[A_Q + qs] = q.x; art[A_Q + qs + 1u] = q.y; art[A_Q + qs + 2u] = q.z; art[A_Q + qs + 3u] = q.w;
+      art_fk(tid);
+      for (var k = 0u; k < ai.y; k++) {
+        let l = ai.x + k;
+        let b = u32(link_body(l));
+        poses[P_BODY + b * 2u] = vec4f(ld3(lo(l) + L_COM), 0.0);
+        poses[P_BODY + b * 2u + 1u] = link_rot(l);
       }
-      if (t == JT_FREE) {
-        for (var c = 0u; c < 3u; c++) { art[A_Q + qs + c] += aqd[d + c] * P.dt; }
-        let w = vec3f(aqd[d + 3u], aqd[d + 4u], aqd[d + 5u]);
-        var q = vec4f(art[A_Q + qs + 3u], art[A_Q + qs + 4u], art[A_Q + qs + 5u], art[A_Q + qs + 6u]);
-        q = normalize(q + 0.5 * P.dt * qmul(vec4f(w, 0.0), q));
-        art[A_Q + qs + 3u] = q.x; art[A_Q + qs + 4u] = q.y; art[A_Q + qs + 5u] = q.z; art[A_Q + qs + 6u] = q.w;
-      }
-    }
-    art_fk(tid);
-    for (var k = 0u; k < ai.y; k++) {
-      let l = ai.x + k;
-      let b = u32(link_body(l));
-      poses[P_BODY + b * 2u] = vec4f(ld3(lo(l) + L_COM), 0.0);
-      poses[P_BODY + b * 2u + 1u] = link_rot(l);
     }
   }
 `
@@ -2991,6 +3021,8 @@ ${hasVpass ? '    ta = snap_tw(a); tb = snap_tw(b);\n' : ''}    let vrel = (tb[0
     for (var probe = 0u; probe < 32u; probe++) {
       let res = atomicCompareExchangeWeak(&warm[ab + h], 0u, hk);
       if (res.exchanged) {
+        let aidx = atomicAdd(&sched[S_AH_EXT + (1u - P.parity)], 1u);
+        if (aidx < MAXU * 2u) { atomicStore(&sched[S_AH_LIST + (1u - P.parity) * (MAXU * 2u) + aidx], h); }
         let vo = AV + ((1u - P.parity) * AH + h) * AVN;
         let il = qinvrot(qa, lt); let nl_ = qinvrot(qa, n);
         atomicStore(&warm[vo + 11u], bitcast<u32>(nl_.x)); atomicStore(&warm[vo + 12u], bitcast<u32>(nl_.y)); atomicStore(&warm[vo + 13u], bitcast<u32>(nl_.z));
@@ -3101,7 +3133,9 @@ fn main(@builtin(local_invocation_index) tid: u32) {
   let ncol = min(atomicLoad(&sched[S_META + 1u]), NCOL);
   let nc = atomicLoad(&sched[S_USTART + nu]);
   let ndense = ${hasDense ? 'min(atomicLoad(&sched[S_META + 3u]), MAXDENSE)' : '0u'};
-  let wbase = (1u - P.parity) * WH;
+  let write_gen = 1u - P.parity;
+  let wbase = write_gen * WH;
+  let wh_cap = MAXC + MAXDENSE;
   for (var i = tid; i < nc + ndense; i += WG) {
     let key = warm_row_key(i, nc);
     atomicStore(&sched[S_WSLOT + i], 0xffffffffu);
@@ -3109,6 +3143,10 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     var h = key % WH;
     for (var probe = 0u; probe < 32u; probe++) {
       let r = atomicCompareExchangeWeak(&warm[wbase + h], 0u, key);
+      if (r.exchanged) {
+        let widx = atomicAdd(&sched[S_WH_EXT + write_gen], 1u);
+        if (widx < wh_cap) { atomicStore(&sched[S_WH_LIST + write_gen * wh_cap + widx], h); }
+      }
       if (r.exchanged || r.old_value == key) { atomicMax(&sched[S_WWIN + h], warm_row_rank(i, nc)); atomicStore(&sched[S_WSLOT + i], h); break; }
       if (r.old_value == 0u) { continue; }
       h = (h + 1u) % WH;
@@ -3163,6 +3201,7 @@ ${
   let use_vmean = ${hasPrepAmort ? 'max(P.amort.y, 1u) > 1u' : 'false'};
   for (var b = tid; b < NB; b += WG) {
     if (body_kind(i32(b)) != 1u) { continue; }
+    if (body_inactive(i32(b))) { vel[b * 2u] = vec4f(0.0); vel[b * 2u + 1u] = vec4f(0.0); continue; }
     var v = vel[b * 2u].xyz; var w = vel[b * 2u + 1u].xyz;
     let damp = select(1.0 - body_limits(i32(b)).x * dt_int, 1.0, (body_flags(i32(b)) & 1u) != 0u);
     vel[b * 2u] = vec4f(v, 0.0); vel[b * 2u + 1u] = vec4f(w * damp, 0.0);
@@ -3178,33 +3217,37 @@ ${
     ? `  if (tid < NA) {
     let ai = art_info(tid);
     let qd_base = ${hasPrepAmort ? `select(${hasVpass ? 'A_SNAP + NB * 8u' : 'A_QD'}, A_VMEAN + NB * 8u, use_vmean)` : hasVpass ? 'A_SNAP + NB * 8u' : 'A_QD'};
-    for (var k = 0u; k < ai.y; k++) {
-      let l = ai.x + k;
-      let qs = link_qs(l); let d = link_dof(l);
-      let t = link_type(l);
-      if (t == JT_REVOLUTE || t == JT_PRISMATIC || t == JT_D6) {
-        for (var r = 0u; r < link_ndof(l); r++) { art[A_Q + qs + r] += art[qd_base + d + r] * dt_int; }
+    if (ai.y > 0u && body_inactive(link_body(ai.x))) {
+      for (var k = 0u; k < ai.w; k++) { art[A_QD + ai.z + k] = 0.0; }
+    } else {
+      for (var k = 0u; k < ai.y; k++) {
+        let l = ai.x + k;
+        let qs = link_qs(l); let d = link_dof(l);
+        let t = link_type(l);
+        if (t == JT_REVOLUTE || t == JT_PRISMATIC || t == JT_D6) {
+          for (var r = 0u; r < link_ndof(l); r++) { art[A_Q + qs + r] += art[qd_base + d + r] * dt_int; }
+        }
+        if (t == JT_BALL) {
+          let w = vec3f(art[qd_base + d], art[qd_base + d + 1u], art[qd_base + d + 2u]);
+          var q = vec4f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u], art[A_Q + qs + 3u]);
+          q = normalize(q + 0.5 * dt_int * qmul(vec4f(w, 0.0), q));
+          art[A_Q + qs] = q.x; art[A_Q + qs + 1u] = q.y; art[A_Q + qs + 2u] = q.z; art[A_Q + qs + 3u] = q.w;
+        }
+        if (t == JT_FREE) {
+          for (var c = 0u; c < 3u; c++) { art[A_Q + qs + c] += art[qd_base + d + c] * dt_int; }
+          let w = vec3f(art[qd_base + d + 3u], art[qd_base + d + 4u], art[qd_base + d + 5u]);
+          var q = vec4f(art[A_Q + qs + 3u], art[A_Q + qs + 4u], art[A_Q + qs + 5u], art[A_Q + qs + 6u]);
+          q = normalize(q + 0.5 * dt_int * qmul(vec4f(w, 0.0), q));
+          art[A_Q + qs + 3u] = q.x; art[A_Q + qs + 4u] = q.y; art[A_Q + qs + 5u] = q.z; art[A_Q + qs + 6u] = q.w;
+        }
       }
-      if (t == JT_BALL) {
-        let w = vec3f(art[qd_base + d], art[qd_base + d + 1u], art[qd_base + d + 2u]);
-        var q = vec4f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u], art[A_Q + qs + 3u]);
-        q = normalize(q + 0.5 * dt_int * qmul(vec4f(w, 0.0), q));
-        art[A_Q + qs] = q.x; art[A_Q + qs + 1u] = q.y; art[A_Q + qs + 2u] = q.z; art[A_Q + qs + 3u] = q.w;
+      art_fk(tid);
+      for (var k = 0u; k < ai.y; k++) {
+        let l = ai.x + k;
+        let b = u32(link_body(l));
+        poses[P_BODY + b * 2u] = vec4f(ld3(lo(l) + L_COM), 0.0);
+        poses[P_BODY + b * 2u + 1u] = link_rot(l);
       }
-      if (t == JT_FREE) {
-        for (var c = 0u; c < 3u; c++) { art[A_Q + qs + c] += art[qd_base + d + c] * dt_int; }
-        let w = vec3f(art[qd_base + d + 3u], art[qd_base + d + 4u], art[qd_base + d + 5u]);
-        var q = vec4f(art[A_Q + qs + 3u], art[A_Q + qs + 4u], art[A_Q + qs + 5u], art[A_Q + qs + 6u]);
-        q = normalize(q + 0.5 * dt_int * qmul(vec4f(w, 0.0), q));
-        art[A_Q + qs + 3u] = q.x; art[A_Q + qs + 4u] = q.y; art[A_Q + qs + 5u] = q.z; art[A_Q + qs + 6u] = q.w;
-      }
-    }
-    art_fk(tid);
-    for (var k = 0u; k < ai.y; k++) {
-      let l = ai.x + k;
-      let b = u32(link_body(l));
-      poses[P_BODY + b * 2u] = vec4f(ld3(lo(l) + L_COM), 0.0);
-      poses[P_BODY + b * 2u + 1u] = link_rot(l);
     }
   }
   storageBarrier(); workgroupBarrier();
@@ -3250,6 +3293,8 @@ ${
     for (var probe = 0u; probe < 32u; probe++) {
       let res = atomicCompareExchangeWeak(&warm[ab + h], 0u, hk);
       if (res.exchanged) {
+        let aidx = atomicAdd(&sched[S_AH_EXT + (1u - P.parity)], 1u);
+        if (aidx < MAXU * 2u) { atomicStore(&sched[S_AH_LIST + (1u - P.parity) * (MAXU * 2u) + aidx], h); }
         let vo = AV + ((1u - P.parity) * AH + h) * AVN;
         let il = qinvrot(qa, lt); let nl_ = qinvrot(qa, n);
         atomicStore(&warm[vo + 11u], bitcast<u32>(nl_.x)); atomicStore(&warm[vo + 12u], bitcast<u32>(nl_.y)); atomicStore(&warm[vo + 13u], bitcast<u32>(nl_.z));

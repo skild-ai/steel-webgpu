@@ -242,6 +242,8 @@ export class Sim {
     (S.mimics ?? []).forEach((m) => { if (m.enabled) addMimic(m.follower, m.leader, m.c0, m.c1); });
     this.NB = NB; this.NA = NA; this.NL = NL; this.ND = ND;
     this.bodyKind = bodyKind;
+    this._bodyActive = new Array(NB).fill(true);
+    this._artActive = new Array(NA).fill(true);
     // Bodies the mouse spring may pull: free bodies and the movable links of articulations without drives
     // (robots follow their targets), or of every articulation when the scene sets mouse_drag "all"; never
     // kinematic bodies, and nothing when the scene sets mouse_drag false.
@@ -773,7 +775,7 @@ export class Sim {
     const diffOn = !!this.opts.differentiable;
     const maxTapeSteps = this.opts.maxTapeSteps ?? 64;
     const maxTapeContacts = this.opts.maxTapeContacts ?? Math.min(MAXC, 1024);
-    const tapeLayout = diffOn ? tapeBufferLayout(maxTapeSteps, maxTapeContacts, Math.max(ND, 1), Math.max(NB, 1)) : null;
+    const tapeLayout = diffOn ? tapeBufferLayout(maxTapeSteps, maxTapeContacts, Math.max(ND, 1), Math.max(NB, 1), angOn) : null;
     if (tapeLayout) {
       const maxBind = this.device.limits.maxStorageBufferBindingSize;
       for (const [name, bytes] of [
@@ -790,6 +792,7 @@ export class Sim {
     this.tapeLayout = tapeLayout;
     this.tapeSteps = 0;
     this.tapeOverflowed = false;
+    this._tapeHadInactive = false;
     this.tapeMassSnaps = [];
     this.massEpoch = 0;
     this._lastMassSnapEpoch = -1;
@@ -849,7 +852,10 @@ export class Sim {
       ['S_RHT', RH], ['S_SHCNT', NBP * NBATCH], ['S_SHLIST', NBP], ['S_SHACC', NBP * 12],
       ['S_LINKHIT', NBP],
       ['S_UTORS', sparseTors ? MAXU : 1], ['S_TMEM', sparseTors ? MAXC : 1],
-      ['S_PINCH_OWNED', pinchActive ? MAXC : 1]]) {
+      ['S_PINCH_OWNED', pinchActive ? MAXC : 1],
+      ['S_UH_EXT', 1], ['S_WH_EXT', 2], ['S_WH_LIST', (MAXC + MAXDENSE) * 2],
+      ['S_AH_EXT', 2], ['S_AH_LIST', anchorBeta > 0 ? MAXU * 4 : 1],
+      ['S_PACT_CNT', 1], ['S_PACT_LIST', anchorBeta > 0 ? MAXU : 1]]) {
       Sd[k] = so; so += n;
     }
     const amort = resolveAmortizationSchedule(this.opts, SV, {
@@ -893,7 +899,7 @@ export class Sim {
         ['A_ROD_ACC', rodTree.bodyCount * 48], ['A_ROD_TWIST', rodTree.bodyCount * 6], ['A_ROD_DAHL', rodTree.jointCount * 8],
         ['A_ROD_SLP', rodTree.articulationCount * 2], ['A_ROD_IMP', rodTree.bodyCount * 6],
         ['A_ROD_EXTRA', rodTree.bodyCount * 12], ['A_ROD_MAXJ', rodTree.articulationCount],
-        ['A_ROD_TOUCH', rodTree.articulationCount], ['A_ROD_CLOS', Math.max(rodTree.closures.length, 1) * 16],
+        ['A_ROD_TOUCH', rodTree.articulationCount], ['A_ROD_CLOS', Math.max(rodTree.closures.length, 1) * 16], ['A_ROD_CLOS_K', Math.max(rodTree.closures.length, 1) * 36],
         ['A_ROD_RESP', rodTree.bodyCount * 36], ['A_ROD_RESP_EXACT', rodTree.bodyCount * 36],
         ['A_ROD_ACT', rodTree.bodyCount], ['A_ROD_WGT', rodTree.bodyCount],
         ['A_ROD_CHUNK', Math.max(rodTree.chunkCount ?? 0, 1) * 36],
@@ -981,6 +987,7 @@ export class Sim {
       ...(tapeLayout ? tapeLayout.constants : {}),
       ...(rodTree ? {
         ROD_NA: rodTree.articulationCount, ROD_NJ: rodTree.jointCount, ROD_NB: rodTree.bodyCount,
+        ROD_REACTION: rodTree.closures.some((c) => c.anchorSceneBody >= 0 && [1, 2].includes(this.bodyKind[c.anchorSceneBody])) ? 1 : 0,
         ROD_ND: rodTree.dofCount, ROD_NC: rodTree.coordCount, ROD_NCLOS: rodTree.closures.length,
         ROD_NCHUNK: rodChunkCount, ROD_CHUNK_ON: rodChunkOn, ROD_CHUNK_LEVELS: rodChunkLevels, ROD_CHUNK_2LVL: rodChunk2Lvl, ROD_ALL_CHUNKED: rodChunkOn ? rodAllChunked : 0, ROD_PROP_INT: rodPropInt, ROD_SPLIT_SAME: rodSplitSame,
         ROD_ALL_SPATIAL: rodAllSpatial,
@@ -1318,6 +1325,11 @@ export class Sim {
         capBodies: mkPipe(capMod, capPL, 'tape_capture_bodies'),
         capDofs: mkPipe(capMod, capPL, 'tape_capture_dofs'),
         capRows: mkPipe(capMod, capPL, 'tape_capture_rows'),
+        prepareTree: mkPipe(adjMod, adjPL, 'backward_prepare_tree'),
+        rowsTree: mkPipe(adjMod, adjPL, 'backward_tree_rows'),
+        tangentTree: mkPipe(adjMod, adjPL, 'backward_tree_tangent'),
+        dynamicsBody: mkPipe(adjMod, adjPL, 'backward_dynamics_body'),
+        integrateBody: mkPipe(adjMod, adjPL, 'backward_integrate_body'),
         classify: mkPipe(adjMod, adjPL, 'backward_classify_rows'),
         solveAdj: mkPipe(adjMod, adjPL, 'backward_solve_adjoint'),
         pullDofs: mkPipe(adjMod, adjPL, 'backward_pullback_dofs'),
@@ -1348,12 +1360,14 @@ export class Sim {
     q.writeBuffer(this.buffers.vel, 0, this.initial.bodyVel);
     q.writeBuffer(this.buffers.art, 0, this.initial.art);
     q.writeBuffer(this.buffers.warm, 0, new Uint32Array(this.buffers.warm.size / 4));
+    q.writeBuffer(this.buffers.sched, 0, new Uint32Array(this.buffers.sched.size / 4));
     q.writeBuffer(this.buffers.counters, 0, new Uint32Array(16));
     q.writeBuffer(this.buffers.stats, 0, new Uint32Array(16));
     this.phase = 0; this.time = 0; this.frame = 0; this.substepCount = 0;
     this.prepBlockCount = 0; this.lastMass = null;
     this.tapeSteps = 0;
     this.tapeOverflowed = false;
+    this._tapeHadInactive = false;
     this.tapeMassSnaps = [];
     this.massEpoch = 0;
     this._lastMassSnapEpoch = -1;
@@ -1484,6 +1498,9 @@ export class Sim {
       let tapeTc = null;
       if (this.differentiable && this.diffPipes) {
         if (captureThisStep) {
+          if (this._bodyActive?.some((a) => !a)) {
+            this._tapeHadInactive = true;
+          }
           const maxTapeContacts = this.tapeLayout.constants.TAPE_MAX_CONTACTS;
           const ctrlAb = new ArrayBuffer(32);
           const cu = new Uint32Array(ctrlAb), cf = new Float32Array(ctrlAb);
@@ -1526,13 +1543,13 @@ export class Sim {
         } else {
           this.dispatch(pass, 'prepare', pg);
         }
-        if (captureThisStep && this.ND > 0) {
+        if (captureThisStep) {
           const dp = this.diffPipes;
           pass.setBindGroup(0, dp.group0);
           pass.setBindGroup(1, pg);
           pass.setBindGroup(2, tapeTc.tapeGroup2);
           pass.setPipeline(dp.capDofs.pipeline);
-          pass.dispatchWorkgroups(Math.ceil(this.ND / 64));
+          pass.dispatchWorkgroups(Math.ceil(Math.max(1, this.NB, this.ND) / 64));
         }
         if (this.pipes.closureBuild) this.dispatch(pass, 'closureBuild', pg);
         if (this.pipes.closureSolve) this.dispatch(pass, 'closureSolve', pg);
@@ -1673,6 +1690,118 @@ export class Sim {
     if (this.bodyKind[body] === 1) this.device.queue.writeBuffer(this.buffers.art, (this.layout.A.A_SLP + body * 4) * 4, new Float32Array(2));
   }
 
+  _clearWarmStart() {
+    if (!((this.opts?.warmStart ?? 0) > 0) || !this.buffers?.warm || !(this.buffers.warm.size > 0)) return;
+    if (typeof this.device.createCommandEncoder === 'function') {
+      const enc = this.device.createCommandEncoder();
+      if (typeof enc?.clearBuffer === 'function') {
+        enc.clearBuffer(this.buffers.warm);
+        this.device.queue.submit([enc.finish()]);
+        return;
+      }
+    }
+    this.device.queue.writeBuffer(this.buffers.warm, 0, new Uint32Array(this.buffers.warm.size / 4));
+  }
+
+  _applyBodyActivity(updates) {
+    let changed = false;
+    const sleepNodes = new Set();
+    for (const [body, active] of updates) {
+      const want = !!active;
+      const o = (this.layout.SF.SF_BODY + body * 8) * 4;
+      const flagIdx = o + 31;
+      const oldFlags = Math.round(this.statF[flagIdx]) >>> 0;
+      const newFlags = want ? oldFlags & ~8 : oldFlags | 8;
+      if (this._bodyActive) this._bodyActive[body] = want;
+      if (newFlags === oldFlags) continue;
+      this.statF[flagIdx] = newFlags;
+      this.device.queue.writeBuffer(this.buffers.statF, flagIdx * 4, new Float32Array([newFlags]));
+      changed = true;
+      // Wake sleep state cleanly on activation/deactivation.
+      if (this.buffers.art && this.layout.A?.A_SLP !== undefined && this.C?.SLEEP === 1) {
+        const kind = this.bodyKind?.[body] ?? Math.round(this.statF[o + 1]);
+        const node = kind === 1 ? body : kind === 2 || kind === 3 ? this.NB + Math.round(this.statF[o + 2]) : -1;
+        if (node >= 0) sleepNodes.add(node);
+      }
+    }
+    if (!changed) return;
+    this.massEpoch++;
+    // Force contact reschedule on the next prepare when collisionInterval > 1 (#34).
+    if (this.buffers?.sched && this.layout?.Sd?.S_META !== undefined) {
+      this.device.queue.writeBuffer(this.buffers.sched, (this.layout.Sd.S_META + 8) * 4, new Uint32Array([1]));
+    }
+    for (const node of sleepNodes) {
+      this.device.queue.writeBuffer(this.buffers.art, (this.layout.A.A_SLP + node * 4) * 4, new Float32Array([0, 0]));
+    }
+    // Clear warm-start table at most once per call so reactivated bodies do not inherit stale anchors/impulses.
+    this._clearWarmStart();
+  }
+
+  _assertRuntimeActivitySupported(method) {
+    if ((this.C?.NLOOP ?? 0) > 0 || (this.C?.NCLOS ?? 0) > 0 || (this.C?.NMIMIC ?? 0) > 0) {
+      throw new Error(`${method} is not supported on models with loop closures or mimic joints`);
+    }
+  }
+
+  // Runtime body/articulation activation (Newton PR #6127): toggle bit 3 (8) on body flags in statF
+  // without rebuilding pipelines or resizing GPU buffers.
+  setBodyActive(body, active) {
+    this._assertRuntimeActivitySupported('setBodyActive');
+    if (!Number.isInteger(body) || body < 0 || body >= this.NB) {
+      throw new RangeError(`body ${body} out of range [0, ${this.NB})`);
+    }
+    const o = (this.layout.SF.SF_BODY + body * 8) * 4;
+    const kind = this.bodyKind?.[body] ?? Math.round(this.statF[o + 1]);
+    if (kind === 4) {
+      throw new Error('setBodyActive is not supported on cable segments');
+    }
+    if (kind === 2 || kind === 3) {
+      throw new Error('setBodyActive cannot target a single link of an articulation; use setArticulationActive instead');
+    }
+    this._applyBodyActivity([[body, !!active]]);
+  }
+
+  setArticulationActive(artIdx, active) {
+    this._assertRuntimeActivitySupported('setArticulationActive');
+    if (!Number.isInteger(artIdx) || artIdx < 0 || artIdx >= this.NA) {
+      throw new RangeError(`articulation ${artIdx} out of range [0, ${this.NA})`);
+    }
+    const want = !!active;
+    if (this._artActive) this._artActive[artIdx] = want;
+    const updates = [];
+    for (let b = 0; b < this.NB; b++) {
+      const o = (this.layout.SF.SF_BODY + b * 8) * 4;
+      const kind = this.bodyKind?.[b] ?? Math.round(this.statF[o + 1]);
+      if ((kind === 2 || kind === 3) && Math.round(this.statF[o + 2]) === artIdx) {
+        updates.push([b, want]);
+      }
+    }
+    this._applyBodyActivity(updates);
+  }
+
+  setArticulationActivity(activeMask) {
+    this._assertRuntimeActivitySupported('setArticulationActivity');
+    if (!activeMask || activeMask.length !== this.NA) {
+      throw new RangeError(`setArticulationActivity expects length ${this.NA}, got ${activeMask?.length}`);
+    }
+    if (this.NA === 0) return;
+    for (let a = 0; a < this.NA; a++) {
+      if (this._artActive) this._artActive[a] = !!activeMask[a];
+    }
+    const updates = [];
+    for (let b = 0; b < this.NB; b++) {
+      const o = (this.layout.SF.SF_BODY + b * 8) * 4;
+      const kind = this.bodyKind?.[b] ?? Math.round(this.statF[o + 1]);
+      if (kind === 2 || kind === 3) {
+        const a = Math.round(this.statF[o + 2]);
+        if (a >= 0 && a < this.NA) {
+          updates.push([b, !!activeMask[a]]);
+        }
+      }
+    }
+    this._applyBodyActivity(updates);
+  }
+
   // Edit a body's mass, COM, and 3x3 inertia tensor between steps (PR #52 / 833d020).
   setBodyMassProperties(body, { mass, com, inertia } = {}) {
     if (body < 0 || body >= this.NB) throw new Error(`body ${body} out of range [0, ${this.NB})`);
@@ -1784,28 +1913,31 @@ export class Sim {
     if ((this.C?.DRIVE_SCALED ?? 0) === 1) {
       throw new Error('Sim.backward(): drive_mode="scaled" is not yet supported in GPU backward; refusing to return unconstrained gradients');
     }
-    const steps = Math.min(opts.steps ?? this.tapeSteps, this.tapeSteps);
-    if (this.ND > 0) {
-      const g = this.scene.json.gravity ?? [0, 0, 0];
-      if (Math.hypot(g[0] ?? 0, g[1] ?? 0, g[2] ?? 0) > 0) {
-        throw new Error('Sim.backward(): articulated GPU backward under non-zero gravity is not yet supported (missing pose-tangent gravity/inverse-dynamics adjoint terms)');
-      }
-      // The mass matrix is constant only for prismatic trees and for a lone revolute on a fixed base.
-      const links = this.links ?? [];
-      const rootOf = (i) => { while (links[i].parent >= 0) i = links[i].parent; return i; };
-      const moving = new Map();
-      links.forEach((l, i) => { if (l.type !== JT.FIXED) moving.set(rootOf(i), (moving.get(rootOf(i)) ?? 0) + 1); });
-      const rotational = links.map((l, i) => ({ l, i })).filter(({ l }) => l.type !== JT.PRISMATIC && l.type !== JT.FIXED);
-      if (rotational.some(({ l, i }) => l.type !== JT.REVOLUTE || moving.get(rootOf(i)) > 1)) {
-        throw new Error('Sim.backward(): articulated GPU backward with a pose-dependent mass matrix is not yet supported: a rotational joint must be the only moving joint on a fixed base (missing pose-tangent mass-matrix/Coriolis adjoint terms)');
-      }
-      if (steps > 1 && rotational.length > 0) {
-        throw new Error('Sim.backward(): multi-step articulated GPU backward with rotational joints is not yet supported');
-      }
+    if (this._tapeHadInactive || (this.tapeSteps > 0 && this._bodyActive?.some((a) => !a))) {
+      throw new Error('Sim.backward(): inactive bodies/articulations are not yet supported in GPU backward; refusing to return unconstrained gradients');
     }
+    // The tape does not record these, so the result would be wrong rather than incomplete.
+    const unsupported = [
+      [this.scene.json.shapes?.some((s) => s.restitution > 0) && (this.C?.REST ?? 0) === 1, 'restitution'],
+      [this.solver.contact_compliance, 'contact_compliance'],
+      [(this.C?.VELITERS ?? 0) > 0, 'velocity_iterations'],
+      [(this.C?.HAS_CABLES ?? 0) === 1, 'cables'],
+      [(this.C?.SLEEP ?? 0) === 1, 'enable_sleeping'],
+      [(this.C?.FMODE ?? 0) > 0, 'friction_mode other than "fixed_normal"'],
+      [(this.C?.TORS ?? 0) === 1, 'torsion_radius'],
+      [(this.C?.PYRAMID ?? 0) === 1 && (this.C?.ANG_ART ?? 0) === 1, 'pyramidal torsional and rolling friction'],
+    ].filter(([on]) => on);
+    if (unsupported.length) {
+      throw new Error(`Sim.backward(): ${unsupported.map(([, name]) => name).join(', ')} not yet supported in GPU backward; refusing to return wrong gradients`);
+    }
+    const steps = Math.min(opts.steps ?? this.tapeSteps, this.tapeSteps);
+    if (!Number.isInteger(steps) || steps < 0) throw new RangeError('backward steps must be a non-negative integer');
     const tl = this.tapeLayout.constants;
     const adjFloats = this.tapeLayout.sizes.adjointFBytes / 4;
     const adjInit = new Float32Array(adjFloats);
+    if (terminalGrad.dBodyQ) {
+      for (let i = 0; i < this.NB * 6; i++) adjInit[tl.ADJ_OFF_BODY_Q + i] = terminalGrad.dBodyQ[i] ?? 0;
+    }
     if (terminalGrad.dBodyQd) {
       for (let b = 0; b < this.NB; b++) {
         const bo = tl.ADJ_OFF_WRENCH + b * 6;
@@ -1857,14 +1989,26 @@ export class Sim {
       pass.setBindGroup(0, dp.adjGroup0);
       pass.setBindGroup(1, pg);
       pass.setBindGroup(2, tc.adjGroup2);
+      pass.setPipeline(dp.integrateBody.pipeline);
+      pass.dispatchWorkgroups(Math.ceil(Math.max(1, this.NB) / 64));
+      if (this.NA > 0 && this.ND > 0) {
+        pass.setPipeline(dp.prepareTree.pipeline);
+        pass.dispatchWorkgroups(Math.ceil(this.NA / 32));
+        pass.setPipeline(dp.rowsTree.pipeline);
+        pass.dispatchWorkgroups(Math.ceil(tl.TAPE_MAX_ROWS / 32), this.NA);
+      }
       pass.setPipeline(dp.classify.pipeline);
       pass.dispatchWorkgroups(Math.ceil(tl.TAPE_MAX_ROWS / 64));
       pass.setPipeline(dp.solveAdj.pipeline);
       pass.dispatchWorkgroups(1);
       if (this.NA > 0 && this.ND > 0) {
         pass.setPipeline(dp.pullDofs.pipeline);
-        pass.dispatchWorkgroups(Math.ceil(this.NA / 64));
+        pass.dispatchWorkgroups(Math.ceil(this.NA / 32));
+        pass.setPipeline(dp.tangentTree.pipeline);
+        pass.dispatchWorkgroups(Math.ceil(this.ND / 32));
       }
+      pass.setPipeline(dp.dynamicsBody.pipeline);
+      pass.dispatchWorkgroups(Math.ceil(Math.max(1, this.NB) / 64));
       pass.end();
       this.device.queue.submit([enc.finish()]);
     }
@@ -1885,7 +2029,7 @@ export class Sim {
     }
     const artContactFlag = outF[tl.ADJ_OFF_OVERFLOW + 1];
     if (artContactFlag > 0) {
-      throw new Error('Sim.backward(): active contact rows on articulated bodies are not yet supported in GPU backward; refusing to return unconstrained gradients');
+      throw new Error('Sim.backward(): missing link map for contact on articulated bodies; refusing to return unconstrained gradients');
     }
     const jointLimitFlag = outF[tl.ADJ_OFF_OVERFLOW + 3];
     if (jointLimitFlag > 0) {
@@ -1898,6 +2042,13 @@ export class Sim {
     const jointFrictionFlag = outF[tl.ADJ_OFF_OVERFLOW + 5];
     if (jointFrictionFlag > 0) {
       throw new Error('Sim.backward(): joint friction is not yet supported in GPU backward; refusing to return unconstrained gradients');
+    }
+    if (outF[tl.ADJ_OFF_OVERFLOW + 7] > 0) {
+      throw new Error('Sim.backward(): contact between links of one articulation is not yet supported in GPU backward; refusing to return unconstrained gradients');
+    }
+    const patchFrictionFlag = outF[tl.ADJ_OFF_OVERFLOW + 6];
+    if (patchFrictionFlag > 0) {
+      throw new Error('Sim.backward(): contact patch friction is not yet supported in GPU backward; set solver friction_anchor_beta to 0 for per-contact friction');
     }
     const overflowCount = outF[tl.ADJ_OFF_OVERFLOW];
     if (overflowCount > 0) {
@@ -1919,7 +2070,16 @@ export class Sim {
       dTargetQ[d] = outF[tl.ADJ_OFF_DTGTQ + d];
       dTargetQd[d] = outF[tl.ADJ_OFF_DTGTQD + d];
     }
-    return { steps, dBodyQd, dJointQ, dJointQd, dJointForce, dTargetQ, dTargetQd };
+    const dBodyQ = outF.slice(tl.ADJ_OFF_BODY_Q, tl.ADJ_OFF_BODY_Q + 6 * this.NB);
+    const controls = Array.from({ length: steps }, (_, s) => {
+      const i = tl.ADJ_OFF_HISTORY + 3 * s * this.ND;
+      return {
+        dJointForce: outF.slice(i, i + this.ND),
+        dTargetQ: outF.slice(i + this.ND, i + 2 * this.ND),
+        dTargetQd: outF.slice(i + 2 * this.ND, i + 3 * this.ND),
+      };
+    });
+    return { steps, dBodyQ, dBodyQd, dJointQ, dJointQd, dJointForce, dTargetQ, dTargetQd, controls };
   }
 
   // Staging buffers are pooled by size: stats and state are read several times a second.
@@ -1969,5 +2129,89 @@ export class Sim {
       out.gpuFrameMs = Number(t[1] - t[0]) / 1e6;
     }
     return out;
+  }
+}
+
+// Pre-allocated slot pool for zero-allocation runtime spawning and recycling of
+// articulation or body slots at 60+ FPS (Newton PR #6127 TemplatePool).
+export class TemplatePool {
+  constructor(slots) {
+    const list = typeof slots === 'number' ? Array.from({ length: slots }, (_, i) => i) : Array.from(slots);
+    this.slots = list;
+    this._freeStack = Array.from({ length: list.length }, (_, i) => list.length - 1 - i);
+    this._active = new Array(list.length).fill(false);
+    this._lookup = new Map();
+    for (let i = 0; i < list.length; i++) {
+      if (this._lookup.has(list[i])) {
+        throw new Error(`TemplatePool: duplicate slot index ${list[i]}`);
+      }
+      this._lookup.set(list[i], i);
+    }
+    this._poses = new Array(list.length).fill(null);
+    this._twists = new Array(list.length).fill(null);
+    this._activeCount = 0;
+  }
+
+  get capacity() {
+    return this.slots.length;
+  }
+
+  get activeCount() {
+    return this._activeCount;
+  }
+
+  get availableCount() {
+    return this.slots.length - this._activeCount;
+  }
+
+  get activeMask() {
+    return this._active.slice();
+  }
+
+  isActive(slot) {
+    const local = this._lookup.get(slot);
+    return local !== undefined && this._active[local];
+  }
+
+  getPose(slot) {
+    const local = this._lookup.get(slot);
+    return local !== undefined ? this._poses[local] : null;
+  }
+
+  getTwist(slot) {
+    const local = this._lookup.get(slot);
+    return local !== undefined ? this._twists[local] : null;
+  }
+
+  acquire(pose = null, twist = null) {
+    if (this._freeStack.length === 0) return null;
+    const local = this._freeStack.pop();
+    this._active[local] = true;
+    this._poses[local] = pose;
+    this._twists[local] = twist;
+    this._activeCount++;
+    return this.slots[local];
+  }
+
+  release(slot) {
+    const local = this._lookup.get(slot);
+    if (local === undefined || !this._active[local]) return false;
+    this._active[local] = false;
+    this._poses[local] = null;
+    this._twists[local] = null;
+    this._activeCount--;
+    this._freeStack.push(local);
+    return true;
+  }
+
+  releaseAll() {
+    this._freeStack.length = 0;
+    for (let i = this.slots.length - 1; i >= 0; i--) {
+      this._active[i] = false;
+      this._poses[i] = null;
+      this._twists[i] = null;
+      this._freeStack.push(i);
+    }
+    this._activeCount = 0;
   }
 }

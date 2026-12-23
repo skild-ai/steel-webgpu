@@ -16,7 +16,7 @@ const UNLIMITED = 1e10;
 const IDENTITY = [0, 0, 0, 0, 0, 0, 1];
 
 // Newton's ShapeConfig defaults; gap is ModelBuilder.rigid_gap.
-const SHAPE_DEFAULTS = { density: 1000, mu: 1.0, restitution: 0, muTorsional: 0.005, muRolling: 0.0001, gap: 0.1,
+const SHAPE_DEFAULTS = { density: 1000, mu: 1.0, restitution: 0, muTorsional: 0.005, muRolling: 0.0001, condim: 3, gap: 0.1,
   ke: 2.5e3, kd: 100, collisionGroup: 1, world: -1, color: [0.7, 0.7, 0.7] };
 // Newton's JointDofConfig defaults.
 const DOF_DEFAULTS = { limitLower: -UNLIMITED, limitUpper: UNLIMITED, targetPos: 0, targetVel: 0, targetKe: 0, targetKd: 0,
@@ -827,7 +827,7 @@ export class SceneBuilder {
     this.shapes.forEach((s, sid) => {
       const o = s.o;
       const entry = { sid, body: s.body, xf: s.xform, type: s.type, color: o.color, mu: o.mu, gap: o.gap, restitution: o.restitution,
-        mu_torsional: o.muTorsional, mu_rolling: o.muRolling, group: o.collisionGroup, condim: 3, ke: o.ke, kd: o.kd,
+        mu_torsional: o.muTorsional, mu_rolling: o.muRolling, group: o.collisionGroup, condim: o.condim, ke: o.ke, kd: o.kd,
         torsion_radius: 0, world: o.world };
       if (o.muPriority !== undefined) {
         if (!Number.isFinite(o.muPriority)) throw new Error('muPriority must be finite');

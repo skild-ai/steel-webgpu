@@ -29,6 +29,13 @@ const PREPARE_DEFAULTS = {
   A_TORS: 0,
   S_UTORS: 0,
   S_TMEM: 0,
+  S_UH_EXT: 0,
+  S_WH_EXT: 0,
+  S_WH_LIST: 0,
+  S_AH_EXT: 0,
+  S_AH_LIST: 0,
+  S_PACT_CNT: 0,
+  S_PACT_LIST: 0,
   S_LINKHIT: 0,
   HAS_CABLES: 0,
   ROD_NA: 0,
@@ -65,6 +72,16 @@ const PREPARE_DEFAULTS = {
   A_ROD_WGT: 0,
   A_ROD_CHUNK: 0,
 };
+
+// A link that carries a cable clamp needs its response even without contacts.
+function markClampAnchors(C, slot) {
+  if (!C.ROD_REACTION) return '';
+  return `  for (var c = tid; c < ROD_NCLOS; c += WG) {
+    let anchor = statU[RU_CLOS + c * 4u + 3u];
+    if (anchor > 0u && body_kind(i32(anchor) - 1) == 2u) { atomicMax(&${slot}, 1u); }
+  }
+`;
+}
 
 function prepareFlags(C) {
   const hasArt = (C.NA ?? 1) > 0;
@@ -1052,7 +1069,7 @@ ${
 }`;
 }
 
-function prepareSleepWGSL(f) {
+function prepareSleepWGSL(C, f) {
   const { hasArt, hasCables, hasDirectClos, hasSleep, sleepMotion } = f;
   if (!hasSleep) return '';
   return /* wgsl */ `
@@ -1385,7 +1402,19 @@ ${
   }
 `
     : ''
-}  storageBarrier(); workgroupBarrier();
+}${
+    C.ROD_REACTION
+      ? `  // Ropes with clamps never sleep, so neither may the bodies they pull on.
+  for (var c = tid; c < ROD_NCLOS; c += WG) {
+    let anchor = i32(statU[RU_CLOS + c * 4u + 3u]) - 1;
+    if (anchor < 0) { continue; }
+    let kind = body_kind(anchor);
+    if (kind == 1u) { atomicOr(&sched[S_UFF + atomicLoad(&sched[S_UF + u32(anchor)])], 2u); }
+    if (kind == 2u) { atomicOr(&sched[S_UFF + atomicLoad(&sched[S_UF + NB + u32(body_art(anchor))])], 2u); }
+  }
+`
+      : ''
+  }  storageBarrier(); workgroupBarrier();
   // Ages: reset in vetoed or unsupported islands; advance in quiet supported ones.
   for (var n = tid; n < NN; n += WG) {
     if (n < NB && body_kind(i32(n)) != 1u) { continue; }
@@ -2197,6 +2226,7 @@ fn contact_pair(c: u32) -> u32 {
   return u32(i32(m.x) + 1) | (u32(i32(m.y) + 1) << 16u);
 }
 fn pair_asleep(a: i32, b: i32) -> bool {
+  if (body_inactive(a) || body_inactive(b)) { return true; }
 ${
   hasSleep
     ? `  let na = body_node(a); let nb = body_node(b);
@@ -2305,17 +2335,52 @@ fn uniform_atomic_load(tid: u32, p: ptr<workgroup, atomic<u32>>) -> u32 {
 }
 `
     : ''
-}${prepareSleepWGSL(f)}${prepareJumpRopeCtrlWGSL(f)}
+}${prepareSleepWGSL(C, f)}${prepareJumpRopeCtrlWGSL(f)}
 @compute @workgroup_size(PWG)
 fn main(@builtin(local_invocation_index) tid: u32) {
   let reschedule = (P.amort.x == 0u) || ((P.amort.x & 1u) != 0u);
   if (reschedule) {
-    for (var i = tid; i < UH; i += WG) { atomicStore(&sched[S_HKEY + i], 0u); atomicStore(&sched[S_HCNT + i], 0u); }
+    let uh_ext = min(atomicLoad(&sched[S_UH_EXT]), UH);
+    for (var i = tid; i < uh_ext; i += WG) { atomicStore(&sched[S_HKEY + i], 0u); atomicStore(&sched[S_HCNT + i], 0u); }
     for (var i = tid; i < NBP; i += WG) { atomicStore(&sched[S_LINKHIT + i], 0u); }
   }
-  let wbase = (1u - P.parity) * WH;
-  for (var i = tid; i < WH; i += WG) { atomicStore(&warm[wbase + i], 0u); atomicStore(&sched[S_WWIN + i], 0u); }
-${hasPatch ? '  for (var i = tid; i < AH; i += WG) { atomicStore(&warm[AK + (1u - P.parity) * AH + i], 0u); }\n' : ''}  if (tid == 0u) {
+  let write_gen = 1u - P.parity;
+  let read_gen = P.parity;
+  let wbase = write_gen * WH;
+  let wh_cap = MAXC + MAXDENSE;
+  let wh_write = atomicLoad(&sched[S_WH_EXT + write_gen]);
+  if (wh_write <= wh_cap) {
+    for (var i = tid; i < wh_write; i += WG) {
+      let h = atomicLoad(&sched[S_WH_LIST + write_gen * wh_cap + i]);
+      atomicStore(&warm[wbase + h], 0u);
+    }
+  } else {
+    for (var i = tid; i < WH; i += WG) { atomicStore(&warm[wbase + i], 0u); }
+  }
+  let wh_prev = atomicLoad(&sched[S_WH_EXT + read_gen]);
+  if (wh_prev <= wh_cap) {
+    for (var i = tid; i < wh_prev; i += WG) {
+      let h = atomicLoad(&sched[S_WH_LIST + read_gen * wh_cap + i]);
+      atomicStore(&sched[S_WWIN + h], 0u);
+    }
+  } else {
+    for (var i = tid; i < WH; i += WG) { atomicStore(&sched[S_WWIN + i], 0u); }
+  }
+${
+  hasPatch
+    ? `  let ah_cap = MAXU * 2u;
+  let ah_write = atomicLoad(&sched[S_AH_EXT + write_gen]);
+  if (ah_write <= ah_cap) {
+    for (var i = tid; i < ah_write; i += WG) {
+      let h = atomicLoad(&sched[S_AH_LIST + write_gen * ah_cap + i]);
+      atomicStore(&warm[AK + write_gen * AH + h], 0u);
+    }
+  } else {
+    for (var i = tid; i < AH; i += WG) { atomicStore(&warm[AK + write_gen * AH + i], 0u); }
+  }
+`
+    : ''
+}  if (tid == 0u) {
     atomicStore(&sched[S_META + 5u], 0u);
     atomicStore(&sched[S_META + 6u], 0u);
     atomicStore(&sched[S_META + 8u], 0u);
@@ -2327,6 +2392,10 @@ ${
 `
     : ''
 }  storageBarrier(); workgroupBarrier();
+  if (tid == 0u) {
+    atomicStore(&sched[S_WH_EXT + write_gen], 0u);
+${hasPatch ? '    atomicStore(&sched[S_AH_EXT + write_gen], 0u);\n    atomicStore(&sched[S_PACT_CNT], 0u);\n' : ''}  }
+  storageBarrier(); workgroupBarrier();
 ${
   hasArt
     ? `  if (tid < P.driven) {
@@ -2469,7 +2538,8 @@ ${hasSleep ? '  if (tid == 0u) { wsleep_changed = atomicLoad(&sched[S_META + 8u]
   let sleep_changed = ${hasSleep ? 'workgroupUniformLoad(&wsleep_changed) != 0u' : 'false'};
   if (!force_sched && !sleep_changed) { return; }
   if (!force_sched && sleep_changed) {
-    for (var i = tid; i < UH; i += WG) { atomicStore(&sched[S_HKEY + i], 0u); atomicStore(&sched[S_HCNT + i], 0u); }
+    let uh_ext = min(atomicLoad(&sched[S_UH_EXT]), UH);
+    for (var i = tid; i < uh_ext; i += WG) { atomicStore(&sched[S_HKEY + i], 0u); atomicStore(&sched[S_HCNT + i], 0u); }
     for (var i = tid; i < NBP; i += WG) { atomicStore(&sched[S_LINKHIT + i], 0u); }
     storageBarrier(); workgroupBarrier();
   }
@@ -2508,6 +2578,8 @@ ${
   workgroupBarrier();
   scan(tid);
   var unit = (wscan[tid] & 0xffffu) - heads;
+  let uh_active = min(wscan[WG - 1u] & 0xffffu, UH);
+  if (tid == 0u) { atomicStore(&sched[S_UH_EXT], uh_active); }
 ${
   hasDense
     ? `  var dslot = (wscan[tid] >> 16u) - dn;
@@ -2546,10 +2618,13 @@ ${
     if (a >= 0 && (body_kind(a) == 2u || (HAS_CABLES == 1u && body_kind(a) == 4u))) { atomicMax(&sched[S_LINKHIT + u32(a)], hit_val); }
     if (b >= 0 && (body_kind(b) == 2u || (HAS_CABLES == 1u && body_kind(b) == 4u))) { atomicMax(&sched[S_LINKHIT + u32(b)], hit_val); }
   }
-  storageBarrier(); workgroupBarrier();
-  let per = UH / WG;
+${markClampAnchors(C, 'sched[S_LINKHIT + anchor - 1u]')}  storageBarrier(); workgroupBarrier();
+  let per = (uh_active + WG - 1u) / WG;
   var cnt = 0u; var csz = 0u;
-  for (var k = 0u; k < per; k++) { if (atomicLoad(&sched[S_HKEY + tid * per + k]) != 0u) { cnt++; csz += atomicLoad(&sched[S_HCNT + tid * per + k]); } }
+  for (var k = 0u; k < per; k++) {
+    let h = tid * per + k;
+    if (h < uh_active && atomicLoad(&sched[S_HKEY + h]) != 0u) { cnt++; csz += atomicLoad(&sched[S_HCNT + h]); }
+  }
   wscan[tid] = cnt | (csz << 16u);
   workgroupBarrier();
   scan(tid);
@@ -2557,6 +2632,7 @@ ${
   var woff = (wscan[tid] >> 16u) - csz;
   for (var k = 0u; k < per; k++) {
     let h = tid * per + k;
+    if (h >= uh_active) { continue; }
     let key = atomicLoad(&sched[S_HKEY + h]);
     if (key != 0u) {
       if (u < MAXU) {
@@ -3391,17 +3467,23 @@ ${
     : ''
 }${
         hasPatch
-          ? `  if (tid == 0u) { atomicStore(&wbig_cnt, 0u); }
-  workgroupBarrier();
+          ? `  if (tid == 0u) { atomicStore(&wbig_cnt, 0u); atomicStore(&sched[S_PACT_CNT], 0u); }
+  storageBarrier(); workgroupBarrier();
   for (var sp = tid; sp < nu; sp += WG) {
     if (nsh_c > 0u && atomicLoad(&sched[S_UTC + sp]) > exact_c) { continue; }
     let n = min(atomicLoad(&sched[S_USIZE + sp]), MAXC - min(atomicLoad(&sched[S_USTART + sp]), MAXC));
-    var run_local = true;
+    if (n == 0u) { continue; }
     if (n > 32u && WG <= MAXU) {
       let idx_big = atomicAdd(&wbig_cnt, 1u);
-      if (idx_big < 64u) { wbig[idx_big] = sp; run_local = false; }
+      if (idx_big < 64u) { wbig[idx_big] = sp; continue; }
     }
-    if (run_local) { build_patch(sp); }
+    let idx_p = atomicAdd(&sched[S_PACT_CNT], 1u);
+    if (idx_p < MAXU) { atomicStore(&sched[S_PACT_LIST + idx_p], sp); }
+  }
+  storageBarrier(); workgroupBarrier();
+  let npact = min(atomicLoad(&sched[S_PACT_CNT]), MAXU);
+  for (var pi = tid; pi < npact; pi += WG) {
+    build_patch(atomicLoad(&sched[S_PACT_LIST + pi]));
   }
   storageBarrier();
   let nbig = min(uniform_atomic_load(tid, &wbig_cnt), 64u);
@@ -3507,7 +3589,7 @@ ${
 }
 `
         : ''
-    }${prepareSleepWGSL(f)}${
+    }${prepareSleepWGSL(C, f)}${
       hasLongestFirst
         ? `fn row_count(row: u32) -> u32 {
   let o = row * ROWS;
@@ -3522,11 +3604,46 @@ ${
     }${preparePatchHelpersWGSL(f)}${prepareHertzWGSL(f)}${prepareJumpRopeCtrlWGSL(f)}
 @compute @workgroup_size(PWG)
 fn main(@builtin(local_invocation_index) tid: u32) {
-  // Phase 0: clear unit hash and the warm table being written this substep; drive commands.
-  for (var i = tid; i < UH; i += WG) { atomicStore(&sched[S_HKEY + i], 0u); atomicStore(&sched[S_HCNT + i], 0u); }
-  let wbase = (1u - P.parity) * WH;
-  for (var i = tid; i < WH; i += WG) { atomicStore(&warm[wbase + i], 0u); atomicStore(&sched[S_WWIN + i], 0u); }
-${hasPatch ? '  for (var i = tid; i < AH; i += WG) { atomicStore(&warm[AK + (1u - P.parity) * AH + i], 0u); }\n' : ''}  for (var i = tid; i < NBP; i += WG) { atomicStore(&wlinkhit[i], 0u); }
+  // Phase 0: clear active unit-hash extent and touched warm/anchor slots; drive commands.
+  let uh_ext = min(atomicLoad(&sched[S_UH_EXT]), UH);
+  for (var i = tid; i < uh_ext; i += WG) { atomicStore(&sched[S_HKEY + i], 0u); atomicStore(&sched[S_HCNT + i], 0u); }
+  let write_gen = 1u - P.parity;
+  let read_gen = P.parity;
+  let wbase = write_gen * WH;
+  let wh_cap = MAXC + MAXDENSE;
+  let wh_write = atomicLoad(&sched[S_WH_EXT + write_gen]);
+  if (wh_write <= wh_cap) {
+    for (var i = tid; i < wh_write; i += WG) {
+      let h = atomicLoad(&sched[S_WH_LIST + write_gen * wh_cap + i]);
+      atomicStore(&warm[wbase + h], 0u);
+    }
+  } else {
+    for (var i = tid; i < WH; i += WG) { atomicStore(&warm[wbase + i], 0u); }
+  }
+  let wh_prev = atomicLoad(&sched[S_WH_EXT + read_gen]);
+  if (wh_prev <= wh_cap) {
+    for (var i = tid; i < wh_prev; i += WG) {
+      let h = atomicLoad(&sched[S_WH_LIST + read_gen * wh_cap + i]);
+      atomicStore(&sched[S_WWIN + h], 0u);
+    }
+  } else {
+    for (var i = tid; i < WH; i += WG) { atomicStore(&sched[S_WWIN + i], 0u); }
+  }
+${
+  hasPatch
+    ? `  let ah_cap = MAXU * 2u;
+  let ah_write = atomicLoad(&sched[S_AH_EXT + write_gen]);
+  if (ah_write <= ah_cap) {
+    for (var i = tid; i < ah_write; i += WG) {
+      let h = atomicLoad(&sched[S_AH_LIST + write_gen * ah_cap + i]);
+      atomicStore(&warm[AK + write_gen * AH + h], 0u);
+    }
+  } else {
+    for (var i = tid; i < AH; i += WG) { atomicStore(&warm[AK + write_gen * AH + i], 0u); }
+  }
+`
+    : ''
+}  for (var i = tid; i < NBP; i += WG) { atomicStore(&wlinkhit[i], 0u); }
   for (var i = tid; i < NBP * NCOLW; i += WG) { wmask[i] = 0u; }
   for (var i = tid; i < NCOL + 2u; i += WG) { atomicStore(&wcount[i], 0u); }
   if (tid == 0u) {
@@ -3537,6 +3654,10 @@ ${hasPatch ? '  for (var i = tid; i < AH; i += WG) { atomicStore(&warm[AK + (1u 
   }
   let hertz_w = workgroupUniformLoad(&whertz);
 ${hasSleep ? '  sleep_islands(tid);\n' : ''}  storageBarrier(); workgroupBarrier();
+  if (tid == 0u) {
+    atomicStore(&sched[S_WH_EXT + write_gen], 0u);
+${hasPatch ? '    atomicStore(&sched[S_AH_EXT + write_gen], 0u);\n    atomicStore(&sched[S_PACT_CNT], 0u);\n' : ''}  }
+  storageBarrier(); workgroupBarrier();
 ${
   hasArt
     ? `  // Baked targets (60 Hz samples), interpolated at every substep so the drives see a smooth path at any substep
@@ -3707,6 +3828,8 @@ ${
   workgroupBarrier();
   scan(tid);
   var unit = (wscan[tid] & 0xffffu) - heads;
+  let uh_active = min(wscan[WG - 1u] & 0xffffu, UH);
+  if (tid == 0u) { atomicStore(&sched[S_UH_EXT], uh_active); }
   var dslot = (wscan[tid] >> 16u) - dn;
   let ndc = wscan[WG - 1u] >> 16u;
   let nruns = max(wscan[WG - 1u] & 0xffffu, 1u);
@@ -3731,13 +3854,16 @@ ${
     if (a >= 0 && (body_kind(a) == 2u || (HAS_CABLES == 1u && body_kind(a) == 4u))) { atomicMax(&wlinkhit[u32(a)], hit_val); }
     if (b >= 0 && (body_kind(b) == 2u || (HAS_CABLES == 1u && body_kind(b) == 4u))) { atomicMax(&wlinkhit[u32(b)], hit_val); }
   }
-  storageBarrier(); workgroupBarrier();
+${markClampAnchors(C, 'wlinkhit[anchor - 1u]')}  storageBarrier(); workgroupBarrier();
   // Phase 2: compact occupied slots into units.
   // One scan counts the units (low half) and their contacts (high half): each unit's offset in the
   // coloring walk (units in slot order, a unit's contacts together, as they arrive per pair).
-  let per = UH / WG;
+  let per = (uh_active + WG - 1u) / WG;
   var cnt = 0u; var csz = 0u;
-  for (var k = 0u; k < per; k++) { if (atomicLoad(&sched[S_HKEY + tid * per + k]) != 0u) { cnt++; csz += atomicLoad(&sched[S_HCNT + tid * per + k]); } }
+  for (var k = 0u; k < per; k++) {
+    let h = tid * per + k;
+    if (h < uh_active && atomicLoad(&sched[S_HKEY + h]) != 0u) { cnt++; csz += atomicLoad(&sched[S_HCNT + h]); }
+  }
   wscan[tid] = cnt | (csz << 16u);
   workgroupBarrier();
   scan(tid);
@@ -3745,6 +3871,7 @@ ${
   var woff = (wscan[tid] >> 16u) - csz;
   for (var k = 0u; k < per; k++) {
     let h = tid * per + k;
+    if (h >= uh_active) { continue; }
     let key = atomicLoad(&sched[S_HKEY + h]);
     if (key != 0u) {
       if (u < MAXU) {
@@ -4303,17 +4430,23 @@ ${
 }${
       hasPatch
         ? `  storageBarrier(); workgroupBarrier();
-  if (tid == 0u) { atomicStore(&wbig_cnt, 0u); }
-  workgroupBarrier();
+  if (tid == 0u) { atomicStore(&wbig_cnt, 0u); atomicStore(&sched[S_PACT_CNT], 0u); }
+  storageBarrier(); workgroupBarrier();
   for (var sp = tid; sp < nu; sp += WG) {
     if (nsh_c > 0u && atomicLoad(&sched[S_UTC + sp]) > exact_c) { continue; }
     let n = min(atomicLoad(&sched[S_USIZE + sp]), MAXC - min(atomicLoad(&sched[S_USTART + sp]), MAXC));
-    var run_local = true;
+    if (n == 0u) { continue; }
     if (n > 32u && WG <= MAXU) {
       let idx_big = atomicAdd(&wbig_cnt, 1u);
-      if (idx_big < 64u) { wbig[idx_big] = sp; run_local = false; }
+      if (idx_big < 64u) { wbig[idx_big] = sp; continue; }
     }
-    if (run_local) { build_patch(sp); }
+    let idx_p = atomicAdd(&sched[S_PACT_CNT], 1u);
+    if (idx_p < MAXU) { atomicStore(&sched[S_PACT_LIST + idx_p], sp); }
+  }
+  storageBarrier(); workgroupBarrier();
+  let npact = min(atomicLoad(&sched[S_PACT_CNT]), MAXU);
+  for (var pi = tid; pi < npact; pi += WG) {
+    build_patch(atomicLoad(&sched[S_PACT_LIST + pi]));
   }
   storageBarrier();
   let nbig = min(uniform_atomic_load(tid, &wbig_cnt), 64u);

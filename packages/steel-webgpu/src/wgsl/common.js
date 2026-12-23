@@ -91,6 +91,7 @@ fn depen_cap(a: i32, b: i32) -> f32 {
   return m;
 }
 fn body_flags(b: i32) -> u32 { if (b < 0) { return 0u; } return u32(statF[SF_BODY + u32(b) * 8u + 7u].w); }
+fn body_inactive(b: i32) -> bool { return b >= 0 && (body_flags(b) & 8u) != 0u; }
 fn body_radius(b: i32) -> f32 { if (b < 0) { return 1e30; } return statF[SF_BODY + u32(b) * 8u + 2u].w; }
 // Friction-anchor table after the contact warm table: keys [2 * AH], then AVN values per slot
 // (pair key, anchor index, anchor, displacement, tangent impulse and normal in body-a frame).

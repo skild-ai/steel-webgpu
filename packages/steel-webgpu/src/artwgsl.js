@@ -70,6 +70,7 @@ fn dof_spring(d: u32) -> vec2f { return statF[SF_DOF + d * 5u + 4u].xy; } // sti
 // A dof whose velocity limit rides the fused drive clamp (drive rows, fuse_joint_velocity_limits).
 fn fused_dof(d: u32) -> bool { let dr = dof_drive(d); return DRIVE_ROWS == 1u && FUSE_VLIM == 1u && (dr.y > 0.0 || dr.z > 0.0); }
 fn art_info(a: u32) -> vec4u { return vec4u(statU[SU_ART + a * 4u], statU[SU_ART + a * 4u + 1u], statU[SU_ART + a * 4u + 2u], statU[SU_ART + a * 4u + 3u]); }
+fn art_inactive(a: u32) -> bool { let ai = art_info(a); return ai.y > 0u && body_inactive(link_body(ai.x)); }
 
 fn lo(l: u32) -> u32 { return A_LINK + l * LB; }
 fn ld3(o: u32) -> vec3f { return vec3f(art[o], art[o + 1u], art[o + 2u]); }
@@ -118,6 +119,7 @@ const ART_FK = /* wgsl */ `
 // Link poses, COMs and world motion subspaces.
 fn art_fk(a: u32) {
   let ai = art_info(a);
+  if (ai.y > 0u && body_inactive(link_body(ai.x))) { return; }
   for (var k = 0u; k < ai.y; k++) {
     let l = ai.x + k;
     let o = SF_LINK + l * 6u;
@@ -255,6 +257,10 @@ fn reused_drive_torque(d: u32, qi: u32, m: f32, dt: f32) -> f32 {
 // and runs only the O(N) bias-force and unconstrained-acceleration passes.
 fn art_factor(a: u32) {
   let ai = art_info(a);
+  if (ai.y > 0u && body_inactive(link_body(ai.x))) {
+    for (var k = 0u; k < ai.w; k++) { art[A_QD + ai.z + k] = 0.0; art[A_QDH + ai.z + k] = 0.0; }
+    return;
+  }
   let g = P.gravity.xyz;
   let art_dt = P.dt * f32(max(P.amort.y, 1u));
   let refresh_mass = (P.amort.x == 0u) || ((P.amort.x & 2u) != 0u);
@@ -740,6 +746,10 @@ fn add_gen_ang(x: u32, sgn: f32, d0: vec3f, d1: vec3f, ds: u32, J: ptr<function,
 // skip backward elimination and forward substitution entirely.
 fn art_solve_gen(a: u32, tau: ptr<function, array<f32, NDA>>, out: ptr<function, array<f32, NDA>>) {
   let ai = art_info(a);
+  if (ai.y > 0u && body_inactive(link_body(ai.x))) {
+    for (var k = 0u; k < ai.w; k++) { (*out)[k] = 0.0; }
+    return;
+  }
   var p: array<SV, MAXLP>; var uu: array<array<f32, 6>, MAXLP>; var dvs: array<SV, MAXLP>;
   var is_active: array<bool, MAXLP>; var moved: array<bool, MAXLP>;
   for (var k = 0u; k < ai.y; k++) { p[k] = sv0(); is_active[k] = false; moved[k] = false; }

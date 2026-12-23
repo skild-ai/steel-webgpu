@@ -751,4 +751,52 @@ describe('prepareWGSL & solveWGSL generation', () => {
     expect(run).toEqual(['solveMain']);
     expect(() => dispatch.call(sim, pass, 'solve', null, 'missing')).toThrow('no stage');
   });
+
+  it('emits compact friction-patch pair listing and active-extent tracking in prepare and solve', () => {
+    const C = legacyC({
+      S_LINKHIT: 27000,
+      S_UH_EXT: 27100,
+      S_WH_EXT: 27101,
+      S_WH_LIST: 27103,
+      S_AH_EXT: 28300,
+      S_AH_LIST: 28302,
+      S_PACT_CNT: 29400,
+      S_PACT_LIST: 29401,
+      PATCH: 1,
+    });
+
+    // Monolithic prepareWGSL / solveWGSL
+    const prepMono = prepareWGSL(C);
+    const solveMono = solveWGSL(C);
+    assertCleanWGSL(prepMono);
+    assertCleanWGSL(solveMono);
+    expect(prepMono).toContain('let uh_ext = min(atomicLoad(&sched[S_UH_EXT]), UH);');
+    expect(prepMono).toContain('let uh_active = min(wscan[WG - 1u] & 0xffffu, UH);');
+    expect(prepMono).toContain('let ah_write = atomicLoad(&sched[S_AH_EXT + write_gen]);');
+    expect(prepMono).toContain('let wh_write = atomicLoad(&sched[S_WH_EXT + write_gen]);');
+    expect(prepMono).toContain('let npact = min(atomicLoad(&sched[S_PACT_CNT]), MAXU);');
+    expect(prepMono).toContain('build_patch(atomicLoad(&sched[S_PACT_LIST + pi]));');
+    expect(solveMono).toContain('atomicAdd(&sched[S_WH_EXT + write_gen], 1u)');
+    expect(solveMono).toContain('atomicAdd(&sched[S_AH_EXT + (1u - P.parity)], 1u)');
+
+    // Split stages prepareSplitStages / solveSplitStages
+    const pStages = prepareSplitStages(C);
+    const sStages = solveSplitStages(C);
+    for (const st of [...pStages, ...sStages]) {
+      assertCleanWGSL(st.code);
+    }
+    const preStage = pStages.find((s) => s.name === 'preparePre')!;
+    const schedStage = pStages.find((s) => s.name === 'prepareSched')!;
+    const patchStage = pStages.find((s) => s.name === 'preparePatch')!;
+    const postStage = sStages.find((s) => s.name === 'solvePost')!;
+    expect(preStage.code).toMatch(/if \(reschedule\) \{\s*let uh_ext = min\(atomicLoad\(&sched\[S_UH_EXT\]\), UH\);/);
+    expect(preStage.code).toContain('let ah_write = atomicLoad(&sched[S_AH_EXT + write_gen]);');
+    expect(preStage.code).toContain('let wh_write = atomicLoad(&sched[S_WH_EXT + write_gen]);');
+    expect(schedStage.code).toMatch(/if \(!force_sched && sleep_changed\) \{\s*let uh_ext = min\(atomicLoad\(&sched\[S_UH_EXT\]\), UH\);/);
+    expect(schedStage.code).toContain('let uh_active = min(wscan[WG - 1u] & 0xffffu, UH);');
+    expect(patchStage.code).toContain('let npact = min(atomicLoad(&sched[S_PACT_CNT]), MAXU);');
+    expect(patchStage.code).toContain('build_patch(atomicLoad(&sched[S_PACT_LIST + pi]));');
+    expect(postStage.code).toContain('atomicAdd(&sched[S_WH_EXT + write_gen], 1u)');
+    expect(postStage.code).toContain('atomicAdd(&sched[S_AH_EXT + (1u - P.parity)], 1u)');
+  });
 });

@@ -36,6 +36,7 @@ export interface SimOptions {
   differentiable?: boolean;
   /** Maximum substeps stored in the GPU tape when `differentiable` is true (default 64). */
   maxTapeSteps?: number;
+  maxTapeContacts?: number;
   /**
    * Detect contacts every this many substeps, at most `substeps`; `'frame'` is once per frame. Between detections,
    * contacts follow the bodies. Default: `prepareInterval`, so 1. (steel-metal detects once per frame by default.)
@@ -115,6 +116,7 @@ export declare class Sim {
   readonly hasTimestamps: boolean;
   pick: DragState | null;
   destroy(): void;
+  /** Reset poses, velocities, and articulation state. Preserves the current body and articulation activity masks (matching Newton and `steel-metal`). */
   reset(): void;
   /** Encodes and submits `frames` frames; `timestamps` records physics GPU time for `stats()`. */
   step(frames?: number, timestamps?: boolean): void;
@@ -127,15 +129,31 @@ export declare class Sim {
   setBodyWrench(body: number, force: ArrayLike<number>, torque: ArrayLike<number>): void;
   setBodyPose(body: number, com: ArrayLike<number>, quat: ArrayLike<number>): void;
   setBodyTwist(body: number, twist: ArrayLike<number>): void;
+  /** Activate or deactivate a single free body at runtime without rebuilding pipelines or resizing buffers. Throws on articulated links or cable segments. */
+  setBodyActive(body: number, active: boolean): void;
+  /** Activate or deactivate a single packed articulation (`0 <= artIdx < NA`, excluding standalone free bodies; use `setBodyActive` for standalone free bodies) at runtime. */
+  setArticulationActive(artIdx: number, active: boolean): void;
+  /** Activate or deactivate all packed articulations from a boolean/numeric mask of length `NA` (excluding standalone free bodies; use `setBodyActive` for standalone free bodies). */
+  setArticulationActivity(activeMask: ArrayLike<boolean | number>): void;
   setBodyMassProperties(
     body: number,
     props?: { mass?: number; com?: ArrayLike<number>; inertia?: ArrayLike<number> },
   ): ReturnType<typeof import('./builder.js').computePrincipalInertia>;
+  /**
+   * Gradients of a loss through the taped rollout, from its gradients at the final state. Contact normals are held
+   * fixed, so gradients miss how a normal turns with a moving face or between two round shapes. Unsupported
+   * features throw. Terminal gradients on links come back in the joint outputs; `dBodyQ` and `dBodyQd` are zero there.
+   */
   backward(
-    terminalGrad?: { dBodyQd?: ArrayLike<number>; dJointQd?: ArrayLike<number> },
+    terminalGrad?: { dBodyQ?: ArrayLike<number>; dBodyQd?: ArrayLike<number>; dJointQ?: ArrayLike<number>; dJointQd?: ArrayLike<number> },
     opts?: { steps?: number },
   ): Promise<{
     steps: number;
+    /** Position and world rotation tangent, six entries per body. */
+    dBodyQ: Float32Array;
+    /** One entry per DOF, using left rotation tangents for ball and free joints. */
+    dJointQ: Float32Array;
+    controls: Array<{ dJointForce: Float32Array; dTargetQ: Float32Array; dTargetQd: Float32Array }>;
     dBodyQd: Float32Array;
     dJointQd: Float32Array;
     dJointForce: Float32Array;
@@ -148,4 +166,28 @@ export declare class Sim {
   /** Pose readback through a small staging-buffer pool; resolves with a copy. */
   readPosesPooled(): Promise<Float32Array>;
   stats(): Promise<SimStats>;
+}
+
+export interface TemplatePoolPose {
+  position: ArrayLike<number>;
+  rotation: ArrayLike<number>;
+}
+
+/**
+ * Pre-allocated slot pool for zero-allocation runtime spawning and recycling of
+ * articulation or body slots at 60+ FPS (Newton PR #6127 TemplatePool).
+ */
+export declare class TemplatePool {
+  constructor(slots: number | Iterable<number>);
+  readonly slots: readonly number[];
+  readonly capacity: number;
+  readonly activeCount: number;
+  readonly availableCount: number;
+  readonly activeMask: boolean[];
+  isActive(slot: number): boolean;
+  getPose(slot: number): TemplatePoolPose | ArrayLike<number> | null;
+  getTwist(slot: number): ArrayLike<number> | null;
+  acquire(pose?: TemplatePoolPose | ArrayLike<number> | null, twist?: ArrayLike<number> | null): number | null;
+  release(slot: number): boolean;
+  releaseAll(): void;
 }

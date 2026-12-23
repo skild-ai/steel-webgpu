@@ -13,6 +13,8 @@ export interface ShapeOptions {
   restitution?: number;
   muTorsional?: number;
   muRolling?: number;
+  /** Free contacts: 3 sliding, 4 adds torsion, 6 adds rolling. */
+  condim?: 3 | 4 | 6;
   gap?: number;
   ke?: number;
   kd?: number;

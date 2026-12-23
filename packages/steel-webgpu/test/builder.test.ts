@@ -30,3 +30,15 @@ test('sliding priority is per shape, opt-in and finite', () => {
   invalid.addShapeSphere(invalid.addBody(), { radius: 0.01, muPriority: Infinity });
   expect(() => invalid.finalize()).toThrow('muPriority must be finite');
 });
+
+test('angular contact dimensions remain opt-in and survive scene packing', () => {
+  const b = new SceneBuilder();
+  for (const condim of [undefined, 4, 6] as const) {
+    b.addShapeSphere(b.addBody(), { radius: 0.05, ...(condim ? { condim } : {}), muTorsional: 0.002, muRolling: 0.0002 });
+  }
+  expect(b.finalize().json.shapes.map((s) => [s.condim, s.mu_torsional, s.mu_rolling])).toEqual([
+    [3, 0.002, 0.0002],
+    [4, 0.002, 0.0002],
+    [6, 0.002, 0.0002],
+  ]);
+});
