@@ -347,6 +347,12 @@ describe('prepareWGSL & solveWGSL generation', () => {
     expect(prep).toContain('fn sortable_float(');
   }, 15_000);
 
+  it('avoids atomicCompareExchangeWeak, which fails to compile on iOS without WebKit bug 323873 fixed', () => {
+    const C = legacyC({ REST: 0 });
+    const stages = [...prepareSplitStages(C), ...solveSplitStages(C)].map((s) => s.code);
+    for (const code of [prepareWGSL(C), solveWGSL(C), ...stages]) expect(code).not.toContain('atomicCompareExchangeWeak');
+  });
+
   it('supports CONV_EPS_ON early exit in solveWGSL', () => {
     const C = legacyC({ CONV_EPS_ON: 1, F_CONV_EPS: 1e-4 });
     const sol = solveWGSL(C);
