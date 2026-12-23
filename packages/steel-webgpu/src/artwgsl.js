@@ -312,15 +312,16 @@ fn art_factor(a: u32) {
     if ((u32(statF[SF_BODY + u32(b) * 8u + 7u].w) & 2u) != 0u) { pa0 = sadd(pa0, SV(vec3f(0.0), m * g)); }
     // Applied wrench (State.body_f) at the link COM.
     pa0 = sadd(pa0, SV(-ld3(A_BF + u32(b) * 8u + 4u), -ld3(A_BF + u32(b) * 8u)));
-    // Mouse spring on a grabbed link: the free body's point spring (5 Hz, at most ~6 g) as a force at the grab
+    // Mouse spring on a grabbed link: the free body's point spring (5 Hz and at most ~6 g at strength 1) as a force at the grab
     // point; the rest of the articulation only adds mass, so the link follows more softly than a free body.
     if (P.pick_target.w > 0.5 && u32(P.pick_local.w) == u32(b)) {
       let lq = link_rot(l);
       let r = qrot(lq, P.pick_local.xyz);
       let x = ld3(L + L_COM) + r;
-      let wn = 2.0 * 3.14159265 * 5.0;
+      let wn = min(2.0 * 3.14159265 * 5.0 * sqrt(P.pick_target.w), 0.7 / P.dt);
       var acc = wn * wn * (P.pick_target.xyz - x) - 2.0 * wn * (v.l + cross(v.a, r));
-      if (length(acc) > 60.0) { acc *= 60.0 / length(acc); }
+      let lim = 60.0 * P.pick_target.w;
+      if (length(acc) > lim) { acc *= lim / length(acc); }
       let Iinv = R * body_inv_inertia(b) * transpose(R);
       let S = mat3x3f(vec3f(0.0, r.z, -r.y), vec3f(-r.z, 0.0, r.x), vec3f(r.y, -r.x, 0.0));
       let im = body_inv_mass(b);

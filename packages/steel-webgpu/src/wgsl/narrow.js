@@ -9,6 +9,16 @@ fn combine(a: f32, b: f32, mode: u32) -> f32 {
   if (mode == 3u) { return max(a, b); }
   return 0.5 * (a + b);
 }
+
+// Sliding material priority is symmetric in shape order and independent
+// of restitution and angular resistance. Both priorities default to zero.
+fn sliding_mu(sa: u32, sb: u32) -> f32 {
+  let a = SF_SHAPE + sa * 7u; let b = SF_SHAPE + sb * 7u;
+  let pa = statF[a + 5u].w; let pb = statF[b + 5u].w;
+  let ma = statF[a].z; let mb = statF[b].z;
+  if (pa != pb) { return select(mb, ma, pa > pb); }
+  return combine(ma, mb, FRICTION_COMBINE);
+}
 `;
 
 export function narrowWGSL(C) {
@@ -35,20 +45,13 @@ const GT_CONVEX: u32 = 10u;
 fn geo_type(s: u32) -> u32 { return u32(statF[SF_SHAPE + s * 7u + 6u].x); }
 fn shape_prim(s: u32) -> vec4f { return statF[SF_SHAPE + s * 7u + 3u]; }  // kind (0 hull, 1 sphere, 2 capsule, 4 plane), radius, half height
 
-// 0 average, 1 min, 2 multiply, 3 max.
-fn combine(a: f32, b: f32, mode: u32) -> f32 {
-  if (mode == 1u) { return min(a, b); }
-  if (mode == 2u) { return a * b; }
-  if (mode == 3u) { return max(a, b); }
-  return 0.5 * (a + b);
-}
-
+${COMBINE_WGSL}
 fn emit(sa: u32, sb: u32, p: vec3f, n: vec3f, phi: f32, key: u32) {
   let ba = i32(statF[SF_SHAPE + sa * 7u].x);
   let bb = i32(statF[SF_SHAPE + sb * 7u].x);
   // Pair materials by Steel's friction_combine (mu, torsional, rolling) and restitution_combine.
   let ma = statF[SF_SHAPE + sa * 7u + 4u]; let mb = statF[SF_SHAPE + sb * 7u + 4u];
-  let mu = combine(statF[SF_SHAPE + sa * 7u].z, statF[SF_SHAPE + sb * 7u].z, FRICTION_COMBINE);
+  let mu = sliding_mu(sa, sb);
   // Angular coefficients: articulated contacts combine them under enable_torsional_rolling_friction;
   // free-body contacts take the larger of the shapes' steel:condim >= 4 (spin) / 6 (rolling) values.
   let art_c = (ba >= 0 && body_kind(ba) >= 2u) || (bb >= 0 && body_kind(bb) >= 2u);
@@ -69,7 +72,7 @@ fn emit(sa: u32, sb: u32, p: vec3f, n: vec3f, phi: f32, key: u32) {
   if (a > b) { a = bb; b = ba; nn = -n; shape_mu = shape_mu.yx; }
   let k = atomicAdd(&counters[1], 1u);
   if (k >= MAXC) { return; }
-  contacts[MAXC * 5u + k] = vec4f(shape_mu, 0.0, 0.0);
+  contacts[MAXC * 5u + k] = vec4f(shape_mu, mu, 0.0);
   contacts[k * 5u] = vec4f(p, phi);
   contacts[k * 5u + 1u] = vec4f(nn, mu);
   contacts[k * 5u + 2u] = vec4f(f32(a), f32(b), f32(key & 0xffffu), f32(key >> 16u));
@@ -1104,7 +1107,7 @@ fn flush_staged(sa: u32, sb: u32) {
   let ba = i32(statF[SF_SHAPE + sa * 7u].x);
   let bb = i32(statF[SF_SHAPE + sb * 7u].x);
   let ma = statF[SF_SHAPE + sa * 7u + 4u]; let mb = statF[SF_SHAPE + sb * 7u + 4u];
-  let mu = combine(statF[SF_SHAPE + sa * 7u].z, statF[SF_SHAPE + sb * 7u].z, FRICTION_COMBINE);
+  let mu = sliding_mu(sa, sb);
   let art_c = (ba >= 0 && body_kind(ba) >= 2u) || (bb >= 0 && body_kind(bb) >= 2u);
   var mt = 0.0; var mr = 0.0;
   if (art_c) {
@@ -1132,7 +1135,7 @@ fn flush_staged(sa: u32, sb: u32) {
     if (k >= MAXC) { break; }
     let c = wstaged[i];
     let nn = select(c.n, -c.n, flip_n);
-    contacts[MAXC * 5u + k] = vec4f(shape_mu, 0.0, 0.0);
+    contacts[MAXC * 5u + k] = vec4f(shape_mu, mu, 0.0);
     contacts[k * 5u] = vec4f(c.p, c.phi);
     contacts[k * 5u + 1u] = vec4f(nn, mu);
     contacts[k * 5u + 2u] = vec4f(f32(a), f32(b), f32(c.key & 0xffffu), f32(c.key >> 16u));
@@ -1843,7 +1846,7 @@ fn main(@builtin(local_invocation_index) lane: u32) {
         let bb = i32(statF[SF_SHAPE + sb * 7u].x);
         let ma = statF[SF_SHAPE + sa * 7u + 4u];
         let mb = statF[SF_SHAPE + sb * 7u + 4u];
-        let mu = combine(statF[SF_SHAPE + sa * 7u].z, statF[SF_SHAPE + sb * 7u].z, FRICTION_COMBINE);
+        let mu = sliding_mu(sa, sb);
         let art_c = (ba >= 0 && body_kind(ba) >= 2u) || (bb >= 0 && body_kind(bb) >= 2u);
         var mt = 0.0; var mr = 0.0;
         if (art_c) {
@@ -1874,7 +1877,7 @@ fn main(@builtin(local_invocation_index) lane: u32) {
         let key = hash_u32(base_key ^ id);
         let nn = select(cn.xyz, -cn.xyz, flip_n);
 
-        craw[MAXC * 5u + k] = vec4f(shape_mu, 0.0, 0.0);
+        craw[MAXC * 5u + k] = vec4f(shape_mu, mu, 0.0);
         craw[k * 5u] = cp;
         craw[k * 5u + 1u] = vec4f(nn, mu);
         craw[k * 5u + 2u] = vec4f(f32(a), f32(b), f32(key & 0xffffu), f32(key >> 16u));

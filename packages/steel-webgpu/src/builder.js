@@ -829,6 +829,10 @@ export class SceneBuilder {
       const entry = { sid, body: s.body, xf: s.xform, type: s.type, color: o.color, mu: o.mu, gap: o.gap, restitution: o.restitution,
         mu_torsional: o.muTorsional, mu_rolling: o.muRolling, group: o.collisionGroup, condim: o.condim, ke: o.ke, kd: o.kd,
         torsion_radius: 0, world: o.world };
+      if (o.muPriority !== undefined) {
+        if (!Number.isFinite(o.muPriority)) throw new Error('muPriority must be finite');
+        entry.mu_priority = o.muPriority;
+      }
       if (s.type === GT.PLANE) entry.plane = true;
       else {
         if (s.hull) {

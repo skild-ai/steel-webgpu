@@ -86,10 +86,13 @@ function startWorker(): Worker | null {
   }
 }
 
-function sceneFromFiles(base: string, json: string, bin: ArrayBuffer, sharedFiles: ReadonlyMap<string, ArrayBuffer>): LoadedScene {
+/** Decode a browser scene from memory. Key shared meshes by absolute URL, resolved relative to the scene directory. */
+export function sceneFromFiles(base: string, json: string, bin: ArrayBuffer, sharedFiles: ReadonlyMap<string, ArrayBuffer>): LoadedScene {
   const parsed = JSON.parse(json);
   const baseUrl = `${new URL(base, document.baseURI).href}/`;
-  const files = new Map(meshFiles(parsed.visuals).map((path) => [path, sharedFiles.get(new URL(path, baseUrl).href)!]));
+  // Simulation may start before visual buffers arrive. Resolve each
+  // shared file on first use, after the caller has finished loading it.
+  const files = new Map<string, ArrayBuffer>();
   const { meshData } = geometryKernels();
   return {
     json: parsed,
@@ -97,7 +100,13 @@ function sceneFromFiles(base: string, json: string, bin: ArrayBuffer, sharedFile
     base,
     f32: (r: BinRange) => new Float32Array(bin, r.off, r.n),
     u32: (r: BinRange) => new Uint32Array(bin, r.off, r.n),
-    mesh: (ref) => meshData({ bin, files }, ref),
+    mesh: (ref) => {
+      if (ref.file && !files.has(ref.file)) {
+        const data = sharedFiles.get(new URL(ref.file, baseUrl).href);
+        if (data) files.set(ref.file, data);
+      }
+      return meshData({ bin, files }, ref);
+    },
   };
 }
 

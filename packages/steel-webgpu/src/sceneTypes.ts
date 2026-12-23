@@ -85,6 +85,7 @@ export interface ShapeJson {
   xf: Transform;
   color: Vec3;
   mu?: number;
+  mu_priority?: number;
   gap?: number;
   restitution?: number;
   mu_torsional?: number;

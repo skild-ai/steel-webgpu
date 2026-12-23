@@ -68,6 +68,23 @@ once per frame by default, so pass `collisionInterval: 'frame'` to match it.
 
 `@skild-ai/steel-webgpu/device` holds the viewer helpers (`metric`, `binCount` and the query-flag readers).
 
+### Sleeping
+
+`enable_sleeping` in the scene's solver settings rests islands that stay still. By default an articulation with a
+driven joint never sleeps. Set `sleep_stationary_drives` as well to let it rest once its drives settle on a constant
+position target. A drive pushing at its effort limit stays awake. A changed target, velocity target, joint force, body wrench, brake or contact wakes it. Scenes with a
+recorded target path or a built-in controller keep their driven articulations awake.
+
+### Joint brakes
+
+Pass `{ jointBrakes: true }` to `Sim.create` to enable `sim.setJointBrake(dof, effort)` on scalar articulation DOFs.
+Use the velocity index from `builder.jointDof(joint)` after finalizing the scene. Specify a nonnegative torque in N·m
+for a rotary shaft or force in N for a slider. A zero command releases the brake. Reset clears all brake commands.
+
+The control adds to the joint's dry friction limit. The solver opposes relative motion up to that limit and can hold
+at rest. A change wakes the island. A constant setting allows normal sleep rules to apply. As with passive joint
+friction, an active brake row is unsupported in the backward pass.
+
 ### Importing robots
 
 Meshes collide as convex hulls; STL and OBJ load.

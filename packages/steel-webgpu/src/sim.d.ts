@@ -30,6 +30,8 @@ export interface SimOptions {
   warmStart?: number;
   /** Solver block overrides, e.g. `{ enable_sleeping: true }`. */
   solver?: Record<string, unknown>;
+  /** Enable independently controlled dry-friction brakes on scalar articulation DOFs. */
+  jointBrakes?: boolean;
   /** Enable GPU forward tape recording and `sim.backward()` implicit adjoint pass. */
   differentiable?: boolean;
   /** Maximum substeps stored in the GPU tape when `differentiable` is true (default 64). */
@@ -60,6 +62,8 @@ export interface DragState {
   local: number[];
   /** World point the spring pulls toward. */
   target: number[];
+  /** Multiplier for point-spring stiffness and acceleration limit, 1 (default) to 6. */
+  strength?: number;
 }
 
 export interface SimStats {
@@ -120,6 +124,8 @@ export declare class Sim {
   setJointTarget(newtonDof: number, pos: number, vel?: number): void;
   setJointTargets(pos: ArrayLike<number>, vel?: ArrayLike<number> | null, first?: number): void;
   setJointForce(newtonDof: number, value: number): void;
+  /** Additional joint friction limit in N or N·m. Held until changed or reset. Zero releases the brake. */
+  setJointBrake(newtonDof: number, effort: number): void;
   setBodyWrench(body: number, force: ArrayLike<number>, torque: ArrayLike<number>): void;
   setBodyPose(body: number, com: ArrayLike<number>, quat: ArrayLike<number>): void;
   setBodyTwist(body: number, twist: ArrayLike<number>): void;

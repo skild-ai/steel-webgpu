@@ -4,6 +4,7 @@ import { SceneBuilder } from '../src/builder.js';
 import { Sim, resolveAmortizationSchedule } from '../src/sim.js';
 import { prepareSplitStages, prepareWGSL } from '../src/wgsl/prepare.js';
 import { solveSplitStages, solveWGSL } from '../src/wgsl/solve.js';
+import { tapeCaptureWGSL } from '../src/wgsl/backward.js';
 import { contactStoreWGSL, contactUpdateWGSL } from '../src/wgsl/sort.js';
 
 /** Minimal legacy `C` dictionary matching existing `sim.js` callers (no new feature flags). */
@@ -367,6 +368,79 @@ describe('prepareWGSL & solveWGSL generation', () => {
     expect(prep).toContain('contact_hertz_weights(F_CONTACT_HERTZ, P.dt, P.iterations)');
     expect(prep).toContain('hertz_w.x');
     expect(prep).toContain('hertz_w.y');
+  });
+
+  it('finishes the striped velocity load before other lanes clear sleeping articulations', () => {
+    const sol = solveWGSL(legacyC({ SLEEP: 1 }));
+    const load = sol.indexOf('aqd[i] = art[A_QDH + i]');
+    const clear = sol.indexOf('aqd[d] = 0.0', load);
+    expect(load).toBeGreaterThan(0);
+    expect(clear).toBeGreaterThan(load);
+    expect(sol.slice(load, clear)).toContain('workgroupBarrier();');
+  });
+
+  it('only lets constant drives sleep when target history has been allocated', () => {
+    const C = legacyC({ SLEEP: 1, A_SLP_TGT: 5400, A_SLP_QD: 5410 });
+    const prep = prepareWGSL(C);
+    const sol = solveWGSL(C);
+    assertCleanWGSL(prep);
+    assertCleanWGSL(sol);
+    expect(prep).toContain('goal != art[A_SLP_TGT + d]');
+    expect(prep).toContain('art[A_TGTV + d] != 0.0');
+    expect(prep).toContain('art[A_JF + d] != 0.0');
+    expect(sol).toContain('if (node_asleep(i32(NB + a))) { return; }');
+    // A slow approach is not settled, and an applied joint force wakes any articulation.
+    expect(prep).toContain('!drives_settled(ai, art[A_SLP + n * 4u])');
+    expect(prep).toContain('if (limited || !(travel <= 1e-3)) { settled = false; }');
+    expect(prep).toContain('if (art[A_JF + d] != 0.0) { veto = true; }');
+    const legacy = prepareWGSL(legacyC({ SLEEP: 1 }));
+    expect(legacy).toContain('if (dr.y > 0.0 || dr.z > 0.0) { veto = true; }');
+    expect(legacy).not.toContain('A_SLP_TGT');
+  });
+
+  it('schedules a brake even on an undriven shaft and wakes on release', () => {
+    const C = legacyC({ SLEEP: 1, A_BRAKE: 5500, A_SLP_BRAKE: 5506 });
+    for (const code of [
+      prepareWGSL(C),
+      prepareSplitStages(C)
+        .map((s) => s.code)
+        .join('\n'),
+    ]) {
+      expect(code).toContain('brake != art[A_SLP_BRAKE + d]');
+      expect(code.match(/art\[A_BRAKE \+ d\] > 0.0/g)).toHaveLength(2);
+    }
+    for (const code of [solveWGSL(C), solveSplitStages(C)[0].code]) {
+      expect(code).toContain('var fr = pv.y + art[A_BRAKE + d]');
+      expect(code).toContain('-fr * P.dt, fr * P.dt');
+    }
+    expect(tapeCaptureWGSL(C)).toContain('art[A_BRAKE + idx] > 0.0');
+    expect(prepareWGSL(legacyC())).not.toContain('A_BRAKE');
+    expect(solveWGSL(legacyC())).not.toContain('A_BRAKE');
+  });
+
+  it('maps held brake effort to the scalar DOF and rejects invalid commands', () => {
+    const writes: number[][] = [];
+    const sim = Object.assign(Object.create(Sim.prototype), {
+      layout: { A: { A_BRAKE: 12 }, SF: { SF_DOF: 0 } },
+      dofMap: new Map([
+        [3, 1],
+        [4, 0],
+      ]),
+      statF: new Float32Array(40),
+      device: { queue: { writeBuffer: (_buf: unknown, offset: number, data: Float32Array) => writes.push([offset, ...data]) } },
+      buffers: { art: {} },
+    });
+    sim.statF[31] = 1;
+    for (const effort of [-1, Infinity, NaN, 1e50]) expect(() => sim.setJointBrake(3, effort)).toThrow(/effort/);
+    for (const dof of [0, 4]) expect(() => sim.setJointBrake(dof, 1)).toThrow(/scalar/);
+    sim.setJointBrake(3, 0.25);
+    sim.setJointBrake(3, 0);
+    expect(writes).toEqual([
+      [52, 0.25],
+      [52, 0],
+    ]);
+    delete sim.layout.A.A_BRAKE;
+    expect(() => sim.setJointBrake(3, 0.25)).toThrow(/jointBrakes/);
   });
 
   it('supports displacement-based SLEEP_MOTION sleeping', () => {

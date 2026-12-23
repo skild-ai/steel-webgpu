@@ -115,6 +115,8 @@ function prepareFlags(C) {
     hasDense,
     hasSleep,
     sleepMotion,
+    stationaryDrives: C.A_SLP_TGT !== undefined,
+    brakeHistory: C.A_SLP_BRAKE !== undefined,
     hasPatch,
     hasExtra,
     hasTors,
@@ -1071,7 +1073,56 @@ function prepareSleepWGSL(C, f) {
   const { hasArt, hasCables, hasDirectClos, hasSleep, sleepMotion } = f;
   if (!hasSleep) return '';
   return /* wgsl */ `
-fn uf_find(n: u32) -> u32 {
+${
+  f.stationaryDrives
+    ? `// Whether every position drive has at most 1e-3 (rad or m) of travel left. A slow approach stays below the speed
+// thresholds, so bound the travel by the drive's own oscillator, M a + c v + k x = 0. a is the mean acceleration
+// over the quiet window, M the inertia the joint moves with the joints below it locked.
+fn drives_settled(ai: vec4u, age: f32) -> bool {
+  // One prepare covers a block of substeps, and the age is about to advance by all of them.
+  let step = P.dt * f32(max(P.amort.y, 1u));
+  let elapsed = max(age, step);
+  let decide = age + step + 0.5 * P.dt >= F_SLEEP_TIME;
+  var inertia: array<f32, NDA>;
+  if (decide) {
+    for (var i = 0u; i < ai.y; i++) {
+      let b = link_body(ai.x + i);
+      let R = qmat(link_rot(ai.x + i));
+      let com = ld3(lo(ai.x + i) + L_COM);
+      var up = i32(ai.x + i);
+      while (up >= 0) {
+        let l = u32(up);
+        for (var j = 0u; j < link_ndof(l); j++) {
+          let s = mshift(ldS(l, j), com - ld3(lo(l) + L_COM));
+          let w = transpose(R) * s.a;
+          inertia[link_dof(l) + j - ai.z] += body_mass(b) * dot(s.l, s.l) + dot(w, body_inertia(b) * w);
+        }
+        up = link_parent(l);
+      }
+    }
+  }
+  var settled = true;
+  for (var d = ai.z; d < ai.z + ai.w; d++) {
+    let dr = dof_drive(d);
+    let v = art[A_QD + d];
+    if (decide && dr.y > 0.0) {
+      let k = dr.y + max(dof_spring(d).x, 0.0);
+      let m = inertia[d - ai.z] + dr.x;
+      let a = (v - art[A_SLP_QD + d]) / elapsed;
+      let travel = abs(v) * (dr.z + max(dof_passive(d).x, 0.0)) / k + length(vec2f(m * a / k, v * sqrt(m / k)));
+      // At its effort limit the drive pushes less than k x, which this bound assumes, so it may be far from its target.
+      let l = u32(dof_limit(d).w);
+      let q = art[A_Q + link_qs(l) + d - link_dof(l)];
+      let limited = dr.w > 0.0 && abs(dr.y * (art[A_TGT + d] - q) - dr.z * v) >= dr.w;
+      if (limited || !(travel <= 1e-3)) { settled = false; }
+    }
+    if (age == 0.0) { art[A_SLP_QD + d] = v; }
+  }
+  return settled;
+}
+`
+    : ''
+}fn uf_find(n: u32) -> u32 {
   var r = n;
   for (var k = 0u; k < NB + NA + ROD_NA; k++) {
     let p = atomicLoad(&sched[S_UF + r]);
@@ -1153,6 +1204,10 @@ fn clos_check_misaligned_prep(c: u32) -> bool {
 `
       : ''
   }
+fn has_applied_wrench(b: u32) -> bool {
+  let bf = A_BF + b * 8u;
+  return any(ld3(bf) != vec3f(0.0)) || any(ld3(bf + 4u) != vec3f(0.0));
+}
 fn sleep_islands(tid: u32) {
   let NN = NB + NA + ROD_NA;
   for (var n = tid; n < NN; n += WG) { atomicStore(&sched[S_UF + n], n); atomicStore(&sched[S_UFF + n], 0u); }
@@ -1212,7 +1267,7 @@ ${
     : `        moving = length(lin) > F_SLEEP_LIN || length(ang) > F_SLEEP_ANG;`
 }
       }
-      veto = P.pick_target.w > 0.5 && u32(P.pick_local.w) == n;
+      veto = has_applied_wrench(n) || (P.pick_target.w > 0.5 && u32(P.pick_local.w) == n);
 ${
   hasArt
     ? `    } else if (n < NB + NA) {
@@ -1247,9 +1302,31 @@ ${
     : `          if (length(v.l) > F_SLEEP_LIN || length(v.a) > F_SLEEP_ANG) { moving = true; }`
 }
         }
-        if (P.pick_target.w > 0.5 && u32(P.pick_local.w) == b) { veto = true; }
+        if (has_applied_wrench(b) || (P.pick_target.w > 0.5 && u32(P.pick_local.w) == b)) { veto = true; }
       }
-      for (var d = ai.z; d < ai.z + ai.w; d++) { let dr = dof_drive(d); if (dr.y > 0.0 || dr.z > 0.0) { veto = true; } }
+${
+  f.stationaryDrives
+    ? `      // A settled drive with a held position target acts as a passive spring. A changed target,
+      // a velocity target or a recorded path keeps it awake.
+      for (var d = ai.z; d < ai.z + ai.w; d++) {
+        let dr = dof_drive(d);
+        let goal = art[A_TGT + d];
+        if ((dr.y > 0.0 || dr.z > 0.0) && (P.driven > 0u || goal != art[A_SLP_TGT + d] || art[A_TGTV + d] != 0.0)) { veto = true; }
+        art[A_SLP_TGT + d] = goal;
+      }
+      if (art[A_SLP + n * 4u + 1u] < 0.5 && !drives_settled(ai, art[A_SLP + n * 4u])) { veto = true; }`
+    : '      for (var d = ai.z; d < ai.z + ai.w; d++) { let dr = dof_drive(d); if (dr.y > 0.0 || dr.z > 0.0) { veto = true; } }'
+}
+      for (var d = ai.z; d < ai.z + ai.w; d++) { if (art[A_JF + d] != 0.0) { veto = true; } }
+${
+  f.brakeHistory
+    ? `      for (var d = ai.z; d < ai.z + ai.w; d++) {
+        let brake = art[A_BRAKE + d];
+        if (brake != art[A_SLP_BRAKE + d]) { veto = true; }
+        art[A_SLP_BRAKE + d] = brake;
+      }`
+    : ''
+}
       if (art_has_constraint(n - NB)) { veto = true; }
 `
     : ''
@@ -1274,9 +1351,7 @@ ${
       if (!veto) {
         for (var j = j_start; j < j_end; j++) {
           let b = statU[RU_SB + statU[RU_JOINT + j * 8u + 3u]];
-          let bf = A_BF + b * 8u;
-          if (art[bf] != 0.0 || art[bf + 1u] != 0.0 || art[bf + 2u] != 0.0 ||
-              art[bf + 4u] != 0.0 || art[bf + 5u] != 0.0 || art[bf + 6u] != 0.0) {
+          if (has_applied_wrench(b)) {
             veto = true;
             break;
           }
@@ -1548,7 +1623,7 @@ fn sortable_float(f: f32) -> u32 {
 fn unsortable_float(u: u32) -> f32 {
   return bitcast<f32>(u ^ select(0xffffffffu, 0x80000000u, (u >> 31u) != 0u));
 }
-fn contact_shape_mu(c: u32) -> vec2f { return contacts[MAXC * 5u + c].xy; }
+fn contact_shape_mu(c: u32) -> vec3f { return contacts[MAXC * 5u + c].xyz; }
 fn patch_seed_key(i: u32) -> f32 {
   return select(rows[i * ROWS + 1u].w, rows[i * ROWS + 6u].w, COMPL == 1u);
 }
@@ -2202,6 +2277,12 @@ fn sort_overflow_color(tid: u32, nc: u32, totp: u32) {
 `;
 }
 
+// Row scheduling and the inverse-inertia pass must agree, including for
+// brakes on free-spinning shafts with no passive friction or limits.
+function frictionRow(C) {
+  return C.A_BRAKE === undefined ? 'dof_passive(d).y > 0.0' : 'dof_passive(d).y > 0.0 || art[A_BRAKE + d] > 0.0';
+}
+
 // Parallel-compiled split prepare stages (used when LONGEST_FIRST == 0):
 //   1. preparePre: clears + sleep_islands + drives/controllers + art_fk/art_factor + VLIM_FREE
 //   2. prepareSched: grouping + compaction + contact reduction + coloring + CSTART/PORD/overflow sort
@@ -2412,7 +2493,7 @@ ${
       }
       art[A_LG + d] = select(0.0, 1.0, on);
       let dr = dof_drive(d);
-      let row = on || dof_passive(d).y > 0.0 || JFL == 1u || (DRIVE_ROWS == 1u && (dr.y > 0.0 || dr.z > 0.0));
+      let row = on || ${frictionRow(C)} || JFL == 1u || (DRIVE_ROWS == 1u && (dr.y > 0.0 || dr.z > 0.0));
       if (row && scalar_dof(d)) { art[A_RL + ai.z + n] = f32(d); n++; }
     }
     art[A_RLN + tid] = f32(n);
@@ -2868,7 +2949,7 @@ ${
   for (var d = tid; d < ND; d += WG) {
     let lim = dof_limit(d);
     let dr = dof_drive(d);
-    if (lim.z > 0.5 || dof_passive(d).y > 0.0 || dof_passive(d).z >= 0.0 || statF[SF_DOF + d * 5u + 3u].w > 0.0 || (DRIVE_ROWS == 1u && (dr.y > 0.0 || dr.z > 0.0))) {
+    if (lim.z > 0.5 || ${frictionRow(C)} || dof_passive(d).z >= 0.0 || statF[SF_DOF + d * 5u + 3u].w > 0.0 || (DRIVE_ROWS == 1u && (dr.y > 0.0 || dr.z > 0.0))) {
       let l = u32(lim.w);
       art[A_HINV + d] = dof_hinv(l, d - link_dof(l));
     }
@@ -3687,7 +3768,7 @@ ${
       }
       art[A_LG + d] = select(0.0, 1.0, on);
       let dr = dof_drive(d);
-      let row = on || dof_passive(d).y > 0.0 || JFL == 1u || (DRIVE_ROWS == 1u && (dr.y > 0.0 || dr.z > 0.0));
+      let row = on || ${frictionRow(C)} || JFL == 1u || (DRIVE_ROWS == 1u && (dr.y > 0.0 || dr.z > 0.0));
       if (row && scalar_dof(d)) { art[A_RL + ai.z + n] = f32(d); n++; }
     }
     art[A_RLN + tid] = f32(n);
@@ -3828,7 +3909,7 @@ ${
   for (var d = tid; d < ND; d += WG) {
     let lim = dof_limit(d);
     let dr = dof_drive(d);
-    if (lim.z > 0.5 || dof_passive(d).y > 0.0 || dof_passive(d).z >= 0.0 || statF[SF_DOF + d * 5u + 3u].w > 0.0 || (DRIVE_ROWS == 1u && (dr.y > 0.0 || dr.z > 0.0))) {
+    if (lim.z > 0.5 || ${frictionRow(C)} || dof_passive(d).z >= 0.0 || statF[SF_DOF + d * 5u + 3u].w > 0.0 || (DRIVE_ROWS == 1u && (dr.y > 0.0 || dr.z > 0.0))) {
       let l = u32(lim.w);
       art[A_HINV + d] = dof_hinv(l, d - link_dof(l));
     }

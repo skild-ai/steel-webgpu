@@ -8,5 +8,5 @@ export { SceneGraph } from './sceneGraph';
 export { DEFAULT_CAMERA, ScenePreviewer, initialPoses } from './scenePreviewer';
 export { checkerDataTexture, checkerTexture, skyNode, studioFog, studioLights } from './studio';
 export { SteelWorld, rendererDevice, sceneCamera, type LoadBreakdown, type StepCallback, type SteelWorldOptions } from './steelWorld';
-export { SceneLoader, prefetchScene, sceneLoader, type SceneAssets, type SceneGeometry } from './sceneLoader';
+export { SceneLoader, prefetchScene, sceneFromFiles, sceneLoader, type SceneAssets, type SceneGeometry } from './sceneLoader';
 export type { BuiltGeometry } from './renderGeometry';

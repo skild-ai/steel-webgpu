@@ -532,9 +532,10 @@ fn pick_impulse(b: u32, v: vec3f, w: vec3f) -> array<vec3f, 2> {
   let im = body_inv_mass(i32(b));
   let r = qrot(q, P.pick_local.xyz);
   let vp = v + cross(w, r);
-  let wn = 2.0 * 3.14159265 * 5.0;
+  // The spring is explicit, so its rate is capped where a substep would overshoot.
+  let wn = min(2.0 * 3.14159265 * 5.0 * sqrt(P.pick_target.w), 0.7 / P.dt);
   var dv = (wn * wn * (P.pick_target.xyz - (c + r)) - 2.0 * wn * vp) * P.dt;
-  let lim = 60.0 * P.dt;  // at most ~6 g of pull
+  let lim = 60.0 * P.pick_target.w * P.dt;  // ~6 g at default strength
   if (length(dv) > lim) { dv *= lim / length(dv); }
   let S = skew(r);
   let K = mat3x3f(vec3f(im, 0.0, 0.0), vec3f(0.0, im, 0.0), vec3f(0.0, 0.0, im)) - S * Iinv * S;
@@ -1962,7 +1963,7 @@ fn art_dof_impulse(a: u32, l: u32, r: u32, dl: f32) {
 // (Steel solves them last).
 fn art_propagate(a: u32, vlim: bool, rows: bool) {
   if (art_inactive(a)) { return; }
-  let ai = art_info(a);
+${C.A_SLP_TGT !== undefined ? '  if (node_asleep(i32(NB + a))) { return; }\n' : ''}  let ai = art_info(a);
   if (rows) {
     let n = u32(art[A_RLN + a]);
     for (var i = 0u; i < n; i++) {
@@ -1994,7 +1995,7 @@ fn dof_moved(d: u32) -> f32 {
   let lim = dof_limit(d);
   let driveK = P.dt * P.dt * dr.y + P.dt * dr.z;
   let driven = rows && DRIVE_ROWS == 1u && (dr.y > 0.0 || dr.z > 0.0) && driveK > 0.0 && !(vpass && VEL_DRIVE_ACTIVE == 0u);
-  var fr = pv.y;
+  var fr = pv.y${C.A_BRAKE === undefined ? '' : ' + art[A_BRAKE + d]'};
   if (JFL == 1u) { fr += art[A_JFL + d]; }
   let do_fric = rows && fr > 0.0;
   let do_lim = rows && art[A_LG + d] > 0.5;
@@ -2520,7 +2521,11 @@ ${
   hasArt
     ? `${hasPrepAmort ? '  let prep_frozen_a = (P.amort.x & 16u) != 0u;\n  for (var i = tid; i < ND; i += WG) { aqd[i] = select(art[A_QDH + i], art[A_QD + i], prep_frozen_a); }\n' : '  for (var i = tid; i < ND; i += WG) { aqd[i] = art[A_QDH + i]; }\n'}${
         hasSleep
-          ? `  for (var a = tid; a < NA; a += WG) {
+          ? `  // The load is striped by DOF, the sleep mask by articulation.
+  // Finish every lane's predicted velocity write before zeroing any
+  // sleeping DOFs, including those loaded by a different subgroup.
+  workgroupBarrier();
+  for (var a = tid; a < NA; a += WG) {
     if (!node_asleep(i32(NB + a))) { continue; }
     let ai = art_info(a);
     for (var d = ai.z; d < ai.z + ai.w; d++) { aqd[d] = 0.0; }

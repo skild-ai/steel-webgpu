@@ -506,7 +506,7 @@ export class Sim {
     // shapes per body and exact material signature.
     const rkeys = new Map();
     const rgroup = shapes.map((s, i) => {
-      const k = s.body < 0 ? `s${i}` : [s.body, s.mu, s.restitution, s.mu_torsional, s.mu_rolling, s.ke, s.kd, s.condim, s.torsion_radius].join();
+      const k = s.body < 0 ? `s${i}` : [s.body, s.mu, s.mu_priority ?? 0, s.restitution, s.mu_torsional, s.mu_rolling, s.ke, s.kd, s.condim, s.torsion_radius].join();
       if (!rkeys.has(k)) rkeys.set(k, rkeys.size);
       return rkeys.get(k);
     });
@@ -532,7 +532,7 @@ export class Sim {
         sx += cOff[0]; sy += cOff[1]; sz += cOff[2];
       }
       statF.set([sx, sy, sz, 0, s.xf[3], s.xf[4], s.xf[5], s.xf[6]], o + 4);
-      statF.set([s.ke ?? 0, s.kd ?? 0, rgroup[i], 0], o + 20);
+      statF.set([s.ke ?? 0, s.kd ?? 0, rgroup[i], s.mu_priority ?? 0], o + 20);
       statF.set([s.plane ? 4 : s.prim?.kind ?? 0, s.prim?.r ?? 0, s.prim?.h ?? 0, s.torsion_radius ?? 0], o + 12);
       statF.set([s.restitution ?? 0, s.mu_torsional ?? 0, s.mu_rolling ?? 0, s.condim ?? 3], o + 16);
       statF.set([s.plane ? GT.PLANE : (isMeshSdf ? (GT.MESH ?? 8) : s.type), ...geoScale(s)], o + 24);
@@ -904,6 +904,15 @@ export class Sim {
         ['A_ROD_ACT', rodTree.bodyCount], ['A_ROD_WGT', rodTree.bodyCount],
         ['A_ROD_CHUNK', Math.max(rodTree.chunkCount ?? 0, 1) * 36],
       );
+    }
+    // Track held targets in the checkpointed state. Built-in controllers
+    // can rewrite commands after sleep evaluation and must remain awake.
+    if (SV.enable_sleeping && SV.sleep_stationary_drives && ND && !ctrlKind) aEntries.push(['A_SLP_TGT', ND], ['A_SLP_QD', ND]);
+    // A brake is a held control, distinct from passive joint friction.
+    // Its value and wake history travel with the other articulation state.
+    if (this.opts.jointBrakes && ND) {
+      aEntries.push(['A_BRAKE', ND]);
+      if (SV.enable_sleeping) aEntries.push(['A_SLP_BRAKE', ND]);
     }
     for (const [k, n] of aEntries) {
       A[k] = ao; ao += Math.max(n, 1);
@@ -1378,7 +1387,7 @@ export class Sim {
     f[13] = this.opts.warmStart * this.solver.contact_warmstart_decay; u[14] = S.target_frames; u[15] = this.userTargets ? 0 : S.driven;
     u[16] = S.integral_count;
     const pk = this.pick;
-    if (pk) f.set([pk.local[0], pk.local[1], pk.local[2], pk.body, pk.target[0], pk.target[1], pk.target[2], 1], 20);
+    if (pk) f.set([pk.local[0], pk.local[1], pk.local[2], pk.body, pk.target[0], pk.target[1], pk.target[2], Math.min(6, Math.max(1, pk.strength ?? 1))], 20);
     if (sched) {
       u[28] = sched.prepFlags;
       u[29] = sched.blockLen;
@@ -1651,6 +1660,19 @@ export class Sim {
     this.device.queue.writeBuffer(this.buffers.art, (this.layout.A.A_JF + d) * 4, new Float32Array([value]));
   }
 
+  // Additional dry friction on a scalar joint, in N·m or N. The solver
+  // chooses the sign and the impulse needed to stop, up to effort * dt.
+  setJointBrake(newtonDof, effort) {
+    const base = this.layout.A.A_BRAKE;
+    if (base === undefined) throw new Error('setJointBrake needs jointBrakes enabled on an articulated simulation');
+    const d = this.dofMap.get(newtonDof);
+    if (d === undefined || !this.statF[(this.layout.SF.SF_DOF + d * 5) * 4 + 11]) {
+      throw new Error(`dof ${newtonDof} is not a scalar articulation dof`);
+    }
+    if (!(effort >= 0) || !Number.isFinite(Math.fround(effort))) throw new RangeError('Brake effort must be finite and nonnegative');
+    this.device.queue.writeBuffer(this.buffers.art, (base + d) * 4, new Float32Array([effort]));
+  }
+
   // Applied wrench at a body's COM, world frame (State.body_f), held until changed.
   setBodyWrench(body, force, torque) {
     this.device.queue.writeBuffer(this.buffers.art, (this.layout.A.A_BF + body * 8) * 4, new Float32Array([...force, 0, ...torque, 0]));
@@ -1664,6 +1686,8 @@ export class Sim {
   // Prescribe a free (e.g. kinematic) body's twist: COM linear velocity and angular velocity, world frame.
   setBodyTwist(body, twist) {
     this.device.queue.writeBuffer(this.buffers.vel, body * 32, new Float32Array([twist[0], twist[1], twist[2], 0, twist[3], twist[4], twist[5], 0]));
+    // A sleeping body ignores its velocity, so restart its rest timer.
+    if (this.bodyKind[body] === 1) this.device.queue.writeBuffer(this.buffers.art, (this.layout.A.A_SLP + body * 4) * 4, new Float32Array(2));
   }
 
   _clearWarmStart() {
