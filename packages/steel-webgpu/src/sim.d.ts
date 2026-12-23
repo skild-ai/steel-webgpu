@@ -34,6 +34,7 @@ export interface SimOptions {
   differentiable?: boolean;
   /** Maximum substeps stored in the GPU tape when `differentiable` is true (default 64). */
   maxTapeSteps?: number;
+  maxTapeContacts?: number;
   /**
    * Detect contacts every this many substeps, at most `substeps`; `'frame'` is once per frame. Between detections,
    * contacts follow the bodies. Default: `prepareInterval`, so 1. (steel-metal detects once per frame by default.)
@@ -132,11 +133,21 @@ export declare class Sim {
     body: number,
     props?: { mass?: number; com?: ArrayLike<number>; inertia?: ArrayLike<number> },
   ): ReturnType<typeof import('./builder.js').computePrincipalInertia>;
+  /**
+   * Gradients of a loss through the taped rollout, from its gradients at the final state. Contact normals are held
+   * fixed, so gradients miss how a normal turns with a moving face or between two round shapes. Unsupported
+   * features throw. Terminal gradients on links come back in the joint outputs; `dBodyQ` and `dBodyQd` are zero there.
+   */
   backward(
-    terminalGrad?: { dBodyQd?: ArrayLike<number>; dJointQd?: ArrayLike<number> },
+    terminalGrad?: { dBodyQ?: ArrayLike<number>; dBodyQd?: ArrayLike<number>; dJointQ?: ArrayLike<number>; dJointQd?: ArrayLike<number> },
     opts?: { steps?: number },
   ): Promise<{
     steps: number;
+    /** Position and world rotation tangent, six entries per body. */
+    dBodyQ: Float32Array;
+    /** One entry per DOF, using left rotation tangents for ball and free joints. */
+    dJointQ: Float32Array;
+    controls: Array<{ dJointForce: Float32Array; dTargetQ: Float32Array; dTargetQd: Float32Array }>;
     dBodyQd: Float32Array;
     dJointQd: Float32Array;
     dJointForce: Float32Array;

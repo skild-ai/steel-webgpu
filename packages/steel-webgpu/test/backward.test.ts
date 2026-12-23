@@ -1004,6 +1004,15 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     expect(layout.sizes.totalBytes).toBe(layout.sizes.tapeFBytes + layout.sizes.tapeUBytes + layout.sizes.adjointFBytes);
   });
 
+  it('keeps the per-step control gradients separate from the contact and pose workspaces', () => {
+    const { constants: c, buffers } = tapeBufferLayout(12, 96, 40, 36);
+    expect(c.ADJ_MAX_ACTIVE).toBe(128);
+    expect(c.ADJ_OFF_Y - c.ADJ_OFF_J).toBe(96 * 3 * 40);
+    expect(c.ADJ_OFF_BODY_Q - c.ADJ_OFF_Y).toBe(96 * 3 * 40);
+    expect(c.ADJ_OFF_HISTORY - c.ADJ_OFF_BODY_Q).toBe(36 * 6);
+    expect(buffers.adjointF.count - c.ADJ_OFF_HISTORY).toBe(12 * 3 * 40);
+  });
+
   it('generates clean WGSL for tapeCaptureWGSL and backwardAdjointWGSL', () => {
     const layout = tapeBufferLayout(16, 64, 32, 16);
     const C = {
@@ -1089,6 +1098,8 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
       C: Record<string, number> = { NLOOP: 0, NCLOS: 0, NMIMIC: 0 },
       velocityLimitFlag = 0,
       jointFrictionFlag = 0,
+      patchFrictionFlag = 0,
+      selfContactFlag = 0,
     ) => {
       const outF = new Float32Array(layout.sizes.adjointFBytes / 4);
       outF[layout.constants.ADJ_OFF_OVERFLOW] = overflowActiveRows;
@@ -1097,6 +1108,8 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
       outF[layout.constants.ADJ_OFF_OVERFLOW + 3] = jointLimitFlag;
       outF[layout.constants.ADJ_OFF_OVERFLOW + 4] = velocityLimitFlag;
       outF[layout.constants.ADJ_OFF_OVERFLOW + 5] = jointFrictionFlag;
+      outF[layout.constants.ADJ_OFF_OVERFLOW + 6] = patchFrictionFlag;
+      outF[layout.constants.ADJ_OFF_OVERFLOW + 7] = selfContactFlag;
       return {
         differentiable: true,
         tapeLayout: layout,
@@ -1114,6 +1127,11 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
         tapeCtrlRing: [{ buf: {}, adjGroup2: {} }],
         diffPipes: {
           adjGroup0: {},
+          prepareTree: { pipeline: {} },
+          rowsTree: { pipeline: {} },
+          tangentTree: { pipeline: {} },
+          integrateBody: { pipeline: {} },
+          dynamicsBody: { pipeline: {} },
           classify: { pipeline: {} },
           solveAdj: { pipeline: {} },
           pullDofs: { pipeline: {} },
@@ -1150,15 +1168,15 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     const simTapeOv = makeMockSim(true, 0);
     await expect(Sim.prototype.backward.call(simTapeOv, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/tape capacity exceeded/i);
 
-    // 66 active rows (> ADJ_MAX_ACTIVE=64) must reject instead of returning truncated gradients.
-    const simActOv = makeMockSim(false, 66);
-    await expect(Sim.prototype.backward.call(simActOv, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/active constraint overflow.*66/i);
+    // 130 active rows (> ADJ_MAX_ACTIVE=128) must reject instead of returning truncated gradients.
+    const simActOv = makeMockSim(false, 130);
+    await expect(Sim.prototype.backward.call(simActOv, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/active constraint overflow.*130/i);
 
     // Pre-clamp contact tape overflow (e.g. 2 contacts > maxTapeContacts=1) must reject.
     const simContactOv = makeMockSim(false, 0, 0, 2);
     await expect(Sim.prototype.backward.call(simContactOv, { dBodyQd: [0, 0, 1, 0, 0, 0] })).rejects.toThrow(/contact tape overflow/i);
 
-    // Active contact on an articulated link (body_kind == 2) must reject instead of returning unconstrained gradients.
+    // An articulated contact without a link mapping must reject instead of returning unconstrained gradients.
     const simArtContact = makeMockSim(false, 0, 1, 0);
     await expect(Sim.prototype.backward.call(simArtContact, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/articulated bodies/i);
 
@@ -1175,10 +1193,29 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     await expect(Sim.prototype.backward.call(simVelLim, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/active velocity limits/i);
     const simFric = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0 }, 0, 1);
     await expect(Sim.prototype.backward.call(simFric, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/joint friction/i);
+    const simPatch = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0 }, 0, 0, 1);
+    await expect(Sim.prototype.backward.call(simPatch, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/friction_anchor_beta to 0/i);
     const simMimic = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 1 });
     await expect(Sim.prototype.backward.call(simMimic, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/mimic joints/i);
     const simHertz = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0, HERTZ: 1 });
     await expect(Sim.prototype.backward.call(simHertz, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/contact_hertz/i);
+    for (const [flags, name] of [
+      [{ VELITERS: 2 }, /velocity_iterations/],
+      [{ HAS_CABLES: 1 }, /cables/],
+      [{ SLEEP: 1 }, /enable_sleeping/],
+      [{ FMODE: 1 }, /friction_mode/],
+      [{ TORS: 1 }, /torsion_radius/],
+      [{ PYRAMID: 1, ANG_ART: 1 }, /pyramidal/],
+    ] as const) {
+      const sim = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0, ...flags });
+      await expect(Sim.prototype.backward.call(sim, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(name);
+    }
+    const simCompliant = { ...makeMockSim(false, 0), solver: { contact_compliance: true } };
+    await expect(Sim.prototype.backward.call(simCompliant, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/contact_compliance/);
+    const simBounce = { ...makeMockSim(false, 0, 0, 0, 0, { REST: 1 }), scene: { json: { fps: 60, shapes: [{ restitution: 0.5 }] } } };
+    await expect(Sim.prototype.backward.call(simBounce, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/restitution/);
+    const simSelf = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0 }, 0, 0, 0, 1);
+    await expect(Sim.prototype.backward.call(simSelf, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/links of one articulation/);
     const simScaled = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0, DRIVE_SCALED: 1 });
     await expect(Sim.prototype.backward.call(simScaled, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/drive_mode="scaled"/i);
 
@@ -1187,7 +1224,7 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     const res = await Sim.prototype.backward.call(simOk, { dJointQd: [1, 0, 0, 0] });
     expect(res.steps).toBe(4);
 
-    // Articulations whose mass matrix depends on the pose reject even for one step (missing dM/dq adjoint).
+    // Articulations under gravity route through the tree pullback, also for nonconstant mass.
     const PRISMATIC = 0,
       REVOLUTE = 1,
       BALL = 2,
@@ -1195,7 +1232,7 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
       FREE = 4;
     const run = (links: Array<[type: number, parent: number]>, steps: number) =>
       Sim.prototype.backward.call(
-        { ...makeMockSim(false, 0), links: links.map(([type, parent]) => ({ type, parent })) },
+        { ...makeMockSim(false, 0), scene: { json: { fps: 60, gravity: [0, 0, -9.81] } }, links: links.map(([type, parent]) => ({ type, parent })) },
         { dJointQd: [1, 0, 0, 0] },
         { steps },
       );
@@ -1219,7 +1256,7 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
       ],
       [[BALL, -1]],
     ];
-    for (const links of poseDependent) await expect(run(links, 1)).rejects.toThrow(/pose-dependent mass matrix/i);
+    for (const links of poseDependent) expect((await run(links, 4)).steps).toBe(4);
 
     // Constant mass matrix: a lone revolute on a fixed base (one step) and prismatic trees (any length).
     expect(
@@ -1256,7 +1293,7 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
         )
       ).steps,
     ).toBe(4);
-    await expect(run([[REVOLUTE, -1]], 4)).rejects.toThrow(/multi-step/i);
+    expect((await run([[REVOLUTE, -1]], 4)).controls).toHaveLength(4);
   });
 
   it('prismatic body joint force gradient scales inversely with body mass (2 kg => dt / 2)', () => {

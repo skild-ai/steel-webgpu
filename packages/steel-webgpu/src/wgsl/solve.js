@@ -2428,7 +2428,7 @@ ${convOn ? '              record_dv(tb[0] - start_b[0]); record_dv(tb[1] - start
     : ''
 }    }
   }
-${hasCables ? `  if (ph != 2u) {\n    let prop_cab = (mode == 0u) || (ROD_PROP_INT <= 1u) || (((it + 1u) % ROD_PROP_INT) == 0u) || (it + 1u >= P.iterations);\n${hasNest ? '    if (mode == 1u && prop_cab && (it + 1u < P.iterations)) { momentum_post_cables(tid, ncol, it); }\n' : ''}    if (prop_cab) { solve_cables(tid, it); workgroupBarrier(); }\n  }\n` : ''}${
+${hasCables ? `  if (ph != 2u) {\n    let prop_cab = (mode == 0u) || (ROD_PROP_INT <= 1u) || (((it + 1u) % ROD_PROP_INT) == 0u) || (it + 1u >= P.iterations);\n${hasNest ? '    if (mode == 1u && prop_cab && (it + 1u < P.iterations)) { momentum_post_cables(tid, ncol, it); }\n' : ''}    if (prop_cab) { solve_cables(tid, it); workgroupBarrier(); ${C.ROD_REACTION ? 'storageBarrier(); if (tid == 0u) { rod_s_react(); } workgroupBarrier(); storageBarrier();' : ''} }\n  }\n` : ''}${
       hasArt
         ? artPar
           ? `  if (workgroupUniformLoad(&wLpOk) != 0u) { art_contact_impulses_wg(tid); if (tid < NA && ph != 1u) { art_propagate(tid, true, false); } } else if (tid < NA) { art_contact_impulses(tid); if (ph != 1u) { art_propagate(tid, true, false); } }\n  workgroupBarrier();\n`

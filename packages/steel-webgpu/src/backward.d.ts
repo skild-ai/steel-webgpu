@@ -205,6 +205,7 @@ export declare function tapeBufferLayout(
   maxContacts?: number,
   maxDofs?: number,
   maxBodies?: number,
+  angular?: boolean,
 ): {
   constants: Record<string, number>;
   buffers: {

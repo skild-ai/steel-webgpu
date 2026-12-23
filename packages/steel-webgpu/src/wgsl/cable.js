@@ -64,6 +64,7 @@ const DEFAULT_ROD_CONSTS = {
   A_ROD_MAXJ: 0,
   A_ROD_TOUCH: 0,
   A_ROD_CLOS: 0,
+  A_ROD_CLOS_K: 0,
   A_ROD_RESP: 0,
   A_ROD_RESP_EXACT: 0,
   A_ROD_ACT: 0,
@@ -3893,6 +3894,77 @@ fn rod_s_solve3_from_resp(c_idx: u32, resp_base: u32, reg: f32, rhs: vec3f) -> v
   return vec3f(x0, x1, x2);
 }
 
+// Two-way coupling between cable clamps and the moving bodies that carry them.
+${
+  C.ROD_REACTION
+    ? `
+// Response of the anchor's COM twist to a wrench at its COM. Fixed and kinematic anchors do not respond.
+fn rod_s_anchor_response(b: i32, f: vec3f, t: vec3f) -> array<vec3f, 2> {
+  if (body_kind(b) == 1u) {
+    let R = qmat(poses[P_BODY + u32(b) * 2u + 1u]);
+    return array<vec3f, 2>(f * body_inv_mass(b), R * (body_inv_inertia(b) * (transpose(R) * t)));
+  }
+  var o = array<vec3f, 2>(vec3f(0.0), vec3f(0.0));
+${
+  (C.NA ?? 0) > 0
+    ? `  if (body_kind(b) == 2u) {
+    let w = lo(u32(body_link(b))) + L_W;
+    for (var r = 0u; r < 6u; r++) {
+      let k = w + r * 6u;
+      o[r / 3u][r % 3u] = dot(ld3(k), f) + dot(ld3(k + 3u), t);
+    }
+  }`
+    : ''
+}
+  return o;
+}
+// Clamp matrix: the cable's response plus the anchor's at the clamp point. Clamps that share an anchor are
+// solved in parallel, so each sees the anchor's response times their number (mass splitting).
+fn rod_s_clamp_matrix(c: u32, resp_base: u32, anchor: i32, r: vec3f) -> u32 {
+  let m = A_ROD_CLOS_K + c * 36u;
+  if (wCabClampL[c * 21u] != 0.0) { return m; }
+  var n = 0.0;
+  for (var i = 0u; i < ROD_NCLOS; i++) { n += select(0.0, 1.0, statU[RU_CLOS + 4u * i + 3u] == u32(anchor + 1)); }
+  for (var e = 0u; e < 6u; e++) {
+    var f = vec3f(0.0); var t = vec3f(0.0);
+    if (e < 3u) { f[e] = 1.0; } else { t[e - 3u] = 1.0; }
+    let v = rod_s_anchor_response(anchor, f, t + cross(r, f));
+    let l = v[0] + cross(v[1], r);
+    for (var i = 0u; i < 3u; i++) {
+      art[m + i * 6u + e] = art[resp_base + i * 6u + e] + n * l[i];
+      art[m + (i + 3u) * 6u + e] = art[resp_base + (i + 3u) * 6u + e] + n * v[1][i];
+    }
+  }
+  return m;
+}
+// Equal and opposite impulses on the anchors, gathered by one lane because clamps may share an anchor.
+// Each clamp owns one slot. Links accumulate into imp and update with their articulation.
+fn rod_s_react() {
+  for (var c = 0u; c < ROD_NCLOS; c++) {
+    let cu = RU_CLOS + 4u * c;
+    let anchor = i32(statU[cu + 3u]) - 1;
+    if (anchor < 0) { continue; }
+    let kind = body_kind(anchor);
+    if (kind != 1u && kind != 2u) { continue; }
+    let o = A_ROD_CLOS + 16u * c;
+    let f = -ld3(o);
+    let b = statU[RU_SB + statU[cu + 1u]];
+    let t = cross(poses[P_BODY + 2u * b].xyz - poses[P_BODY + 2u * u32(anchor)].xyz, f) - ld3(o + 3u);
+    let k = 2u * u32(anchor);
+    if (kind == 2u) {
+      imp[k] += vec4f(f, 0.0);
+      imp[k + 1u] += vec4f(t, 0.0);
+    } else {
+      let dv = rod_s_anchor_response(anchor, f, t);
+      tw[k] += vec4f(dv[0], 0.0);
+      tw[k + 1u] += vec4f(dv[1], 0.0);
+    }
+    st3(o, vec3f(0.0)); st3(o + 3u, vec3f(0.0));
+  }
+}
+`
+    : ''
+}
 fn rod_s_apply_world_clamps(a: u32, tw_state: vec2f) -> bool {
   var hit = false;
   for (var c = 0u; c < ROD_NCLOS; c = c + 1u) {
@@ -3937,9 +4009,18 @@ fn rod_s_apply_world_clamps(a: u32, tw_state: vec2f) -> bool {
     if (ep_len > 40.0) { ep_rate *= 40.0 / ep_len; }
     let dv = (v_tgt + P.beta * ep_rate) - tw[csb * 2u].xyz;
     let reg = comp / (P.dt * P.dt) + 1.0e-6;
+${
+  C.ROD_REACTION
+    ? `    var resp = A_ROD_RESP + b * 36u;
+    if (anchor_p1 > 0u) {
+      resp = rod_s_clamp_matrix(c, resp, i32(anchor_p1) - 1, tp - poses[P_BODY + (anchor_p1 - 1u) * 2u].xyz);
+    }`
+    : '    let resp = A_ROD_RESP + b * 36u;'
+}
     if (ckind == 2u) {
-      let d_imp3 = rod_s_solve3_from_resp(c, A_ROD_RESP + b * 36u, reg, dv);
+      let d_imp3 = rod_s_solve3_from_resp(c, resp, reg, dv);
       imp[csb * 2u] += vec4f(d_imp3, 0.0);
+${C.ROD_REACTION ? '      st3(A_ROD_CLOS + 16u * c, d_imp3);' : ''}
     } else {
       var dq = qmul(tq, qconj(cur_q));
       if (dq.w < 0.0) { dq = -dq; }
@@ -3950,12 +4031,13 @@ fn rod_s_apply_world_clamps(a: u32, tw_state: vec2f) -> bool {
       let dw = (w_tgt + P.beta * er_rate) - tw[csb * 2u + 1u].xyz;
       let d_imp = rod_s_solve6_from_resp(
         c,
-        A_ROD_RESP + b * 36u,
+        resp,
         reg,
         array<f32, 6>(dv.x, dv.y, dv.z, dw.x, dw.y, dw.z)
       );
       imp[csb * 2u] += vec4f(d_imp[0], d_imp[1], d_imp[2], 0.0);
       imp[csb * 2u + 1u] += vec4f(d_imp[3], d_imp[4], d_imp[5], 0.0);
+${C.ROD_REACTION ? '      st3(A_ROD_CLOS + 16u * c, vec3f(d_imp[0], d_imp[1], d_imp[2])); st3(A_ROD_CLOS + 16u * c + 3u, vec3f(d_imp[3], d_imp[4], d_imp[5]));' : ''}
     }
     hit = true;
   }
