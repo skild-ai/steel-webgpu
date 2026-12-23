@@ -324,28 +324,40 @@ fn art_factor(a: u32) {
       stsv(L + L_U, U0);
       let d = link_dof(l);
       let dr = dof_drive(d);
-      let damp = dof_passive(d).x;
+      let damp = max(dof_passive(d).x, 0.0);
       var d0 = sdot(S0, U0) + dr.x + P.dt * damp;
       var tau = -damp * art[A_QD + d] + art[A_JF + d];
       let sp = dof_spring(d);
       if (sp.x != 0.0) { tau += sp.x * (sp.y - art[A_Q + link_qs(l)]); }
-      if (DRIVE_ROWS == 0u && (dr.y > 0.0 || dr.z > 0.0)) {
+      let driveK = P.dt * P.dt * dr.y + P.dt * dr.z;
+      if (DRIVE_ROWS == 0u && (dr.y > 0.0 || dr.z > 0.0) && driveK > 0.0) {
         let q = art[A_Q + link_qs(l)]; let qd = art[A_QD + d];
         let err = art[A_TGT + d] - q;
         let tv = art[A_TGTV + d];
-        let m = max(d0, 1e-9);
-        let qdn = (m * qd + P.dt * (dr.y * err + dr.z * tv)) / (m + P.dt * dr.z + P.dt * P.dt * dr.y);
-        let ti = dr.y * (err - P.dt * qdn) + dr.z * (tv - qdn);
-        if (abs(ti) <= dr.w || dr.w <= 0.0) {
-          d0 += P.dt * P.dt * dr.y + P.dt * dr.z;
-          tau += dr.y * err - P.dt * dr.y * qd + dr.z * (tv - qd);
+        if (DRIVE_SCALED == 1u) {
+          var u0 = dr.y * (err - P.dt * qd) + dr.z * (tv - qd);
+          var scaledK = driveK;
+          if (dr.w > 0.0 && abs(u0) > dr.w) {
+            scaledK *= dr.w / abs(u0);
+            u0 = clamp(u0, -dr.w, dr.w);
+          }
+          d0 += scaledK;
+          tau += u0;
         } else {
-          tau += clamp(ti, -dr.w, dr.w);
+          let m = max(d0, 1e-9);
+          let qdn = (m * qd + P.dt * (dr.y * err + dr.z * tv)) / (m + driveK);
+          let ti = dr.y * (err - P.dt * qdn) + dr.z * (tv - qdn);
+          if (abs(ti) <= dr.w || dr.w <= 0.0) {
+            d0 += driveK;
+            tau += dr.y * err - P.dt * dr.y * qd + dr.z * (tv - qd);
+          } else {
+            tau += clamp(ti, -dr.w, dr.w);
+          }
         }
-      } else if (DRIVE_ROWS == 2u && (dr.y > 0.0 || dr.z > 0.0)) {
+      } else if (DRIVE_ROWS == 2u && (dr.y > 0.0 || dr.z > 0.0) && driveK > 0.0) {
         // Backward row-drive reconstruction: use taped forward row saturation flag in A_DRV.
         if (art[A_DRV + d] < 0.5) {
-          d0 += P.dt * P.dt * dr.y + P.dt * dr.z;
+          d0 += driveK;
         }
       }
       let u0 = tau - sdot(S0, pA);
@@ -794,7 +806,7 @@ fn art_assemble_mass_sparse(a: u32, H: ptr<function, array<f32, NDA2>>) {
       var f = SV(cA[k] * Si.a + cB[k] * Si.l, transpose(cB[k]) * Si.a + cC[k] * Si.l);
       let d_glob = link_dof(l) + r;
       let dr = dof_drive(d_glob);
-      let damp = dof_passive(d_glob).x;
+      let damp = max(dof_passive(d_glob).x, 0.0);
       // Same-link lower triangle (including diagonal + armature + implicit damping).
       for (var c = 0u; c <= r; c++) {
         var s = sdot(ldS(l, c), f);

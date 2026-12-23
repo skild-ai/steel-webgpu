@@ -8,7 +8,7 @@ export interface SolverTuning {
   momentum?: boolean;
 }
 
-/** What the page URL can set: `?demo=&paused&without&ss=&it=&sleep=&nest=&reg=&warm=&gallery&collision`. */
+/** What the page URL can set: `?demo=&paused&without&ss=&it=&sleep=&nest=&hertz=&warm=&gallery&collision`. */
 export interface ViewerQuery {
   scene: string;
   paused: boolean;

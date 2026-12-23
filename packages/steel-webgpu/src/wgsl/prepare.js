@@ -17,7 +17,6 @@ const PREPARE_DEFAULTS = {
   F_CONTACT_HERTZ: 0,
   F_CONTACT_DAMPING: 1,
   DRIVE_SCALED: 0,
-  SURFACE_NORMAL_VEL: 0,
   SAMPLE_SUBSTEPS: 1,
   SLEEP_MOTION: 0,
   F_SLEEP_MOTION: 0.005,
@@ -1408,15 +1407,11 @@ ${
 
 function prepareHertzWGSL(f) {
   return /* wgsl */ `
-fn row_weight(phi: f32) -> f32 {
-  let _unused = phi;
-  return 1.0;
-}
 ${
   f.hertzOn
     ? `fn contact_hertz_weights(hertz: f32, dt: f32, iterations: u32) -> vec2f {
   if (hertz <= 0.0 || dt <= 0.0 || iterations == 0u) {
-    return vec2f(P.beta, row_weight(0.0));
+    return vec2f(P.beta, 1.0);
   }
   let pi = 3.141592653589793;
   let samples = f32(max(SAMPLE_SUBSTEPS, 1u));
@@ -2846,7 +2841,7 @@ fn put_bilateral(o: u32, art_id: u32, J: ptr<function, array<f32, JDIM>>, nb: u3
 @compute @workgroup_size(PWG)
 fn main(@builtin(local_invocation_index) tid: u32) {
   if (tid == 0u) {
-    whertz = ${hertzOn ? 'contact_hertz_weights(F_CONTACT_HERTZ, P.dt, P.iterations)' : 'vec2f(P.beta, row_weight(0.0))'};
+    whertz = ${hertzOn ? 'contact_hertz_weights(F_CONTACT_HERTZ, P.dt, P.iterations)' : 'vec2f(P.beta, 1.0)'};
   }
   let hertz_w = workgroupUniformLoad(&whertz);
   let nu = atomicLoad(&sched[S_META + 0u]);
@@ -3421,7 +3416,7 @@ ${hasPatch ? '  for (var i = tid; i < AH; i += WG) { atomicStore(&warm[AK + (1u 
     atomicStore(&sched[S_META + 3u], 0u);
     atomicStore(&sched[S_META + 5u], 0u);
     atomicStore(&sched[S_META + 6u], 0u);
-    whertz = ${hertzOn ? 'contact_hertz_weights(F_CONTACT_HERTZ, P.dt, P.iterations)' : 'vec2f(P.beta, row_weight(0.0))'};
+    whertz = ${hertzOn ? 'contact_hertz_weights(F_CONTACT_HERTZ, P.dt, P.iterations)' : 'vec2f(P.beta, 1.0)'};
   }
   let hertz_w = workgroupUniformLoad(&whertz);
 ${hasSleep ? '  sleep_islands(tid);\n' : ''}  storageBarrier(); workgroupBarrier();

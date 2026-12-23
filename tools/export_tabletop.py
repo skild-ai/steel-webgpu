@@ -31,8 +31,8 @@ from newton_export import export_model  # noqa: E402
 # contacts let the piles and the rope converge in fewer sweeps (and keep the rope still at rest).
 # Regularization stops single bolts rocking in the settled bin.
 SOLVER = {
-    "bolt_sweep": {"iterations": 8, "contact_warmstart": True, "nesterov_momentum": True, "contact_regularization": 0.01},
-    "cup_unpacking": {"substeps": 2, "iterations": 8, "contact_warmstart": True, "friction_anchor_beta": 0.2, "contact_regularization": 0.01, "enable_sleeping": True},
+    "bolt_sweep": {"iterations": 8, "contact_warmstart": True, "nesterov_momentum": True, "contact_hertz": 120.0, "contact_damping_ratio": 6.0},
+    "cup_unpacking": {"substeps": 2, "iterations": 8, "contact_warmstart": True, "friction_anchor_beta": 0.2, "contact_hertz": 60.0, "contact_damping_ratio": 6.0, "enable_sleeping": True},
     "plate_rack": {"friction_anchor_beta": 0.2},
     "toy_well": {"substeps": 2, "iterations": 12, "contact_warmstart": True},
     "wrecking_ball": {"substeps": 3, "iterations": 12},
@@ -113,7 +113,6 @@ def build(demo):
         "contact_response": defaults.contact_response,
         "enable_joint_friction": task == "crane",
         "enable_joint_velocity_limits": True,
-        "contact_regularization": 0.0,
         # Validated: same outcome, faster once the scene comes to rest.
         "enable_sleeping": task in ("crane", "plates"),
     }

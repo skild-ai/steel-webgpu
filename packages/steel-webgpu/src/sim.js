@@ -705,7 +705,7 @@ export class Sim {
     if (!['contact', 'longest_first'].includes(SV.propagation_color_order ?? 'contact')) throw new Error(`propagation_color_order ${SV.propagation_color_order} is not supported`);
     // Steel options the port does not take, at anything but their defaults.
     for (const [k, def] of [['enable_bilateral_preelimination', false],
-      ['update_mass_matrix_interval', 1]]) {
+      ['update_mass_matrix_interval', 1], ['contact_surface_normal_velocity', false]]) {
       if (SV[k] !== undefined && SV[k] !== def) throw new Error(`${k}=${SV[k]} is not supported`);
     }
     if (SV.propagation_same_articulation_rows !== undefined && SV.propagation_same_articulation_rows !== false && !hasCables) {
@@ -763,8 +763,33 @@ export class Sim {
     this.massEpoch = 0;
     this._lastMassSnapEpoch = -1;
     this._lastMassSnap = null;
-    const contactHertz = this.opts.contactHertz ?? SV.contact_hertz ?? 0;
+    if (this.opts.regularization !== undefined) {
+      throw new Error('SimOptions.regularization has been retired; use contactHertz and contactDampingRatio instead');
+    }
+    const rawOldReg = SV.contact_regularization;
+    const rawHertz = this.opts.contactHertz ?? SV.contact_hertz;
+    if (rawOldReg !== undefined && rawOldReg !== null) {
+      if (rawHertz !== undefined && rawHertz !== null) {
+        throw new Error('contact_regularization cannot be combined with contact_hertz; contact_regularization has been retired');
+      }
+      if (rawOldReg !== 0) {
+        throw new Error(`contact_regularization=${rawOldReg} has been retired; migrate to contact_hertz and contact_damping_ratio`);
+      }
+    }
+    const contactHertz = rawHertz ?? 0;
     const contactDampingRatio = this.opts.contactDampingRatio ?? SV.contact_damping_ratio ?? 1.0;
+    if (!Number.isFinite(contactHertz) || contactHertz < 0) {
+      throw new Error(`contact_hertz must be finite and >= 0 (got ${contactHertz})`);
+    }
+    if (!Number.isFinite(contactDampingRatio) || contactDampingRatio < 0) {
+      throw new Error(`contact_damping_ratio must be finite and >= 0 (got ${contactDampingRatio})`);
+    }
+    if (contactHertz > 0 && compliance) {
+      throw new Error('contact_hertz > 0 is incompatible with contact_compliance=true');
+    }
+    if (contactHertz > 0 && fmode > 0) {
+      throw new Error(`contact_hertz > 0 requires friction_mode="fixed_normal" (got "${SV.friction_mode}")`);
+    }
     const sleepMotion = SV.sleep_motion_threshold ?? 0;
     const sweepVel = !!SV.sweep_velocity_aabb;
     const PO = angOn ? 34 : 19;
@@ -875,8 +900,8 @@ export class Sim {
       F_SLEEP_TIME: SV.sleep_quiet_time ?? 0.5,
       SLEEP_MOTION: sleepMotion > 0 ? 1 : 0, F_SLEEP_MOTION: sleepMotion > 0 ? sleepMotion : 0.005,
       CONV_EPS_ON: convEps > 0 ? 1 : 0, F_CONV_EPS: convEps,
-      HERTZ: !compliance && contactHertz > 0 ? 1 : 0, F_CONTACT_HERTZ: contactHertz, F_CONTACT_DAMPING: contactDampingRatio,
-      SAMPLE_SUBSTEPS: contactHertz > 0 ? this.opts.substeps : 1,
+      HERTZ: contactHertz > 0 ? 1 : 0, F_CONTACT_HERTZ: contactHertz, F_CONTACT_DAMPING: contactDampingRatio,
+      SAMPLE_SUBSTEPS: 1,
       SPARSE_TORS: sparseTors ? 1 : 0, MAXTORS,
       HAS_HULL_ADJ: shapes.some((s) => s.hull && !s.plane && !(s.mesh && s.sdf) && !(s.prim?.kind > 0) && s.hull.nv > 32) ? 1 : 0,
       HAS_LARGE_HULL: shapes.some((s) => s.hull && !s.plane && !(s.mesh && s.sdf) && !(s.prim?.kind > 0) && s.hull.nv > 16) ? 1 : 0,
@@ -908,7 +933,7 @@ export class Sim {
         F_ROD_LDAMP: SV.linear_damping ?? 0, F_ROD_ADAMP: SV.angular_damping ?? 0.05, F_ROD_MASS_LOAD: 0,
       } : {}),
       DRIVE_ROWS: driveMode === 'rows' ? 1 : 0, DRIVE_SCALED: driveMode === 'scaled' ? 1 : 0,
-      SURFACE_NORMAL_VEL: SV.contact_surface_normal_velocity ? 1 : 0, VEL_DRIVE_ACTIVE: SV.velocity_drive_mode === 'active' ? 1 : 0,
+      VEL_DRIVE_ACTIVE: SV.velocity_drive_mode === 'active' ? 1 : 0,
       FUSE_VLIM: SV.fuse_joint_velocity_limits === false ? 0 : 1, VLIM_ON: SO.enable_joint_velocity_limits ? 1 : 0, FSTART: fpi < 0 ? 0 : iters - Math.min(fpi, iters), VELITERS: SV.velocity_iterations, AH: 4096, ANG: angOn ? 1 : 0, ANG_ART: angArt ? 1 : 0, F_FR_MUT: frMut, F_FR_MUR: frMur, JFL: dofs.some((d) => d.loadCoef > 0) ? 1 : 0, TORS: torsOn ? 1 : 0, TO, EO, PYRAMID: SV.torsional_rolling_friction_cone === 'pyramidal' ? 1 : 0, CO, COMPL: compliance ? 1 : 0, F_CREEP: SV.torsional_rolling_friction_creep_speed ?? 0, F_BP_CELL: SV.body_pair_cell_size, LONGEST_FIRST: SV.propagation_color_order === 'longest_first' ? 1 : 0, SG: sgOn, SG32: sg32On, F_VLIM_FRAC: SV.velocity_limit_activation_fraction, F_JL_GAP: Math.min(SV.joint_limit_activation_gap ?? 0.05, 1e30), F_JL_SPEED: SV.joint_limit_activation_gap == null ? 2 : 0, VLIM_FREE: S.bodies.max_linear_velocity || S.bodies.max_angular_velocity ? 1 : 0, JT_REVOLUTE: JT.REVOLUTE, JT_PRISMATIC: JT.PRISMATIC, JT_BALL: JT.BALL, JT_FREE: JT.FREE, JT_D6: JT.D6, JT_CABLE: JT.CABLE,
       FRICTION_COMBINE: COMBINE.indexOf(SO.friction_combine ?? 'average'), RESTITUTION_COMBINE: COMBINE.indexOf(SO.restitution_combine ?? 'average'),
       JM: links.some((l) => l.ndof > 3) ? 6 : 3,  // widest joint; sizes per-thread path buffers
@@ -1281,7 +1306,6 @@ export class Sim {
     f.set([...S.gravity, 0], 8);
     f[13] = this.opts.warmStart * this.solver.contact_warmstart_decay; u[14] = S.target_frames; u[15] = this.userTargets ? 0 : S.driven;
     u[16] = S.integral_count;
-    f[17] = 0;
     const pk = this.pick;
     if (pk) f.set([pk.local[0], pk.local[1], pk.local[2], pk.body, pk.target[0], pk.target[1], pk.target[2], 1], 20);
     this.device.queue.writeBuffer(this.params[slot].buf, 0, ab);
@@ -1354,7 +1378,6 @@ export class Sim {
           cu[2] = this.NB;
           cu[3] = this.ND;
           cf[4] = dt;
-          cf[5] = 0;
           cu[6] = 0;
           cu[7] = 0;
           tapeTc = this.tapeCtrlRing[(this.frameSlot * this.opts.substeps + s) % this.tapeCtrlRing.length];
@@ -1610,6 +1633,9 @@ export class Sim {
     if ((this.C?.NMIMIC ?? 0) > 0) {
       throw new Error('Sim.backward(): mimic joints are not yet supported in GPU backward; refusing to return unconstrained gradients');
     }
+    if ((this.C?.HERTZ ?? 0) === 1) {
+      throw new Error('Sim.backward(): contact_hertz is not yet supported in GPU backward; refusing to return unconstrained gradients');
+    }
     const steps = Math.min(opts.steps ?? this.tapeSteps, this.tapeSteps);
     if (this.ND > 0) {
       const g = this.scene.json.gravity ?? [0, 0, 0];
@@ -1650,7 +1676,6 @@ export class Sim {
     }
     this.device.queue.writeBuffer(this.buffers.adjointF, 0, adjInit);
     const dt = 1 / this.scene.json.fps / this.opts.substeps;
-    const reg = 0;
     const dp = this.diffPipes;
     const pg = this.params[0].group;
     // Snapshot live statF body masses and art buffer so backward uses each substep's recorded
@@ -1676,7 +1701,7 @@ export class Sim {
       const ctrlAb = new ArrayBuffer(32);
       const cu = new Uint32Array(ctrlAb), cf = new Float32Array(ctrlAb);
       cu[0] = s; cu[1] = tl.TAPE_MAX_CONTACTS; cu[2] = this.NB; cu[3] = this.ND;
-      cf[4] = dt; cf[5] = reg; cu[6] = 0; cu[7] = 0;
+      cf[4] = dt; cu[6] = 0; cu[7] = 0;
       const tc = this.tapeCtrlRing[s % this.tapeCtrlRing.length];
       this.device.queue.writeBuffer(tc.buf, 0, ctrlAb);
       const enc = this.device.createCommandEncoder();
