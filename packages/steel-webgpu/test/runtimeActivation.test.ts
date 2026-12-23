@@ -139,43 +139,89 @@ function makeMinimalC(overrides: Record<string, number> = {}): Record<string, nu
   };
 }
 
-/** Lightweight mock Sim instance exercising Sim.prototype.setBodyActive / setArticulationActivity. */
-function makeMockSim(NB: number, NA: number, bodyArtMap: number[] = []) {
+/** Lightweight mock Sim instance exercising Sim.prototype.setBodyActive / setArticulationActivity / reset. */
+function makeMockSim(
+  NB: number,
+  NA: number,
+  bodyArtMap: number[] = [],
+  opts: {
+    bodyKindMap?: number[];
+    warmStart?: number;
+    warmSize?: number;
+    supportsClearBuffer?: boolean;
+  } = {},
+) {
   const SF_BODY = 0;
   const statF = new Float32Array(NB * 32);
+  const bodyKind: number[] = [];
   for (let b = 0; b < NB; b++) {
     const o = (SF_BODY + b * 8) * 4;
     const art = bodyArtMap[b] ?? -1;
-    statF[o + 1] = art >= 0 ? 2 : 1; // kind: 2 = articulated link, 1 = free body
+    const kind = opts.bodyKindMap?.[b] ?? (art >= 0 ? 2 : 1);
+    bodyKind.push(kind);
+    statF[o + 1] = kind;
     statF[o + 2] = art;
     statF[o + 31] = 0; // flags = 0 (active, dynamic, gravity enabled)
   }
-  const writes: Array<{ buffer: string; offset: number; data: Float32Array | Uint32Array }> = [];
+  const writes: Array<{ buffer: string; offset: number; byteLength: number; data: Float32Array | Uint32Array }> = [];
+  const clears: Array<{ buffer: string }> = [];
+  const warmSize = opts.warmSize ?? 128;
   const buffers = {
     statF: { name: 'statF', size: statF.byteLength },
+    poses: { name: 'poses', size: NB * 32 },
+    vel: { name: 'vel', size: NB * 32 },
     art: { name: 'art', size: (NB + NA) * 16 },
-    warm: { name: 'warm', size: 128 },
+    warm: { name: 'warm', size: warmSize },
+    counters: { name: 'counters', size: 64 },
+    stats: { name: 'stats', size: 64 },
   };
   const sim = Object.create(Sim.prototype);
   sim.NB = NB;
   sim.NA = NA;
+  sim.bodyKind = bodyKind;
+  sim._bodyActive = new Array(NB).fill(true);
+  sim._artActive = new Array(NA).fill(true);
   sim.statF = statF;
   sim.massEpoch = 0;
+  sim.opts = { warmStart: opts.warmStart ?? 1 };
   sim.C = { SLEEP: 1 };
   sim.layout = { SF: { SF_BODY }, A: { A_SLP: 0 } };
   sim.buffers = buffers;
+  sim.initial = {
+    bodyPose: new Float32Array(NB * 8),
+    bodyVel: new Float32Array(NB * 8),
+    art: new Float32Array((NB + NA) * 4),
+  };
+  const supportsClearBuffer = opts.supportsClearBuffer ?? true;
   sim.device = {
+    ...(supportsClearBuffer
+      ? {
+          createCommandEncoder() {
+            return {
+              clearBuffer(buf: { name: string }) {
+                clears.push({ buffer: buf.name });
+              },
+              finish() {
+                return {};
+              },
+            };
+          },
+        }
+      : {}),
     queue: {
-      writeBuffer(buf: { name: string }, offset: number, data: Float32Array | ArrayBuffer, dataOffset = 0, size?: number) {
+      submit() {},
+      writeBuffer(buf: { name: string }, offset: number, data: Float32Array | Uint32Array | ArrayBuffer, dataOffset = 0, size?: number) {
         const view =
           data instanceof ArrayBuffer
             ? new Uint32Array(data, dataOffset, (size ?? data.byteLength) / 4)
-            : new Float32Array(data.buffer, data.byteOffset, data.length);
-        writes.push({ buffer: buf.name, offset, data: view.slice() });
+            : data instanceof Uint32Array
+              ? new Uint32Array(data.buffer, data.byteOffset, data.length)
+              : new Float32Array(data.buffer, data.byteOffset, data.length);
+        writes.push({ buffer: buf.name, offset, byteLength: view.byteLength, data: view.slice() });
       },
     },
   };
-  return { sim, statF, writes };
+  return { sim, statF, writes, clears };
 }
 
 describe('TemplatePool', () => {
@@ -228,27 +274,50 @@ describe('TemplatePool', () => {
 });
 
 describe('Sim runtime activation API', () => {
-  it('toggles body inactive bit (8), wakes sleep node, and clears warm-start without rebuilding pipelines', () => {
-    const { sim, statF, writes } = makeMockSim(3, 0);
+  it('toggles body inactive bit (8), wakes sleep node, and clears warm-start via clearBuffer without rebuilding pipelines', () => {
+    const { sim, statF, writes, clears } = makeMockSim(3, 0, [], { warmStart: 1, supportsClearBuffer: true });
     sim.setBodyActive(1, false);
     expect(statF[1 * 32 + 31]).toBe(8);
     expect(sim.massEpoch).toBe(1);
+    expect(sim._bodyActive).toEqual([true, false, true]);
     expect(writes.some((w) => w.buffer === 'statF' && w.offset === (1 * 32 + 31) * 4 && w.data[0] === 8)).toBe(true);
     expect(writes.some((w) => w.buffer === 'art' && w.offset === 1 * 16)).toBe(true);
-    expect(writes.some((w) => w.buffer === 'warm')).toBe(true);
+    expect(clears).toEqual([{ buffer: 'warm' }]);
+    expect(writes.some((w) => w.buffer === 'warm')).toBe(false);
 
     // No-op when unchanged.
     const prevWrites = writes.length;
+    const prevClears = clears.length;
     sim.setBodyActive(1, false);
     expect(writes.length).toBe(prevWrites);
+    expect(clears.length).toBe(prevClears);
 
     // Reactivate body 1.
     sim.setBodyActive(1, true);
     expect(statF[1 * 32 + 31]).toBe(0);
     expect(sim.massEpoch).toBe(2);
+    expect(sim._bodyActive).toEqual([true, true, true]);
+    expect(clears.length).toBe(2);
   });
 
-  it('setArticulationActivity toggles all links of each articulation and validates length', () => {
+  it('rejects setBodyActive on cable segments (bodyKind 4) and articulated links (bodyKind 2/3)', () => {
+    const { sim } = makeMockSim(4, 1, [-1, 0, 0, -1], { bodyKindMap: [1, 3, 2, 4] });
+    // Free body 0 succeeds.
+    expect(() => sim.setBodyActive(0, false)).not.toThrow();
+    // Articulated links (immovable root kind 3 and movable link kind 2) throw.
+    expect(() => sim.setBodyActive(1, false)).toThrow(/cannot target a single link of an articulation/);
+    expect(() => sim.setBodyActive(2, false)).toThrow(/cannot target a single link of an articulation/);
+    // Cable segment (kind 4) throws.
+    expect(() => sim.setBodyActive(3, false)).toThrow(/not supported on cable segments/);
+  });
+
+  it('setArticulationActive / setArticulationActivity always index 0..<NA and throw when NA === 0 or length mismatches', () => {
+    // Scene with 3 free bodies and NA = 0: articulation APIs never silently fall back to body indexing.
+    const freeOnly = makeMockSim(3, 0);
+    expect(() => freeOnly.sim.setArticulationActive(0, false)).toThrow(/out of range/);
+    expect(() => freeOnly.sim.setArticulationActivity([false, true, true])).toThrow(/expects length 0/);
+    expect(() => freeOnly.sim.setArticulationActivity([])).not.toThrow();
+
     // 4 bodies: bodies 0,1 belong to articulation 0; bodies 2,3 belong to articulation 1.
     const { sim, statF } = makeMockSim(4, 2, [0, 0, 1, 1]);
     sim.setArticulationActivity([false, true]);
@@ -256,14 +325,72 @@ describe('Sim runtime activation API', () => {
     expect(statF[1 * 32 + 31]).toBe(8);
     expect(statF[2 * 32 + 31]).toBe(0);
     expect(statF[3 * 32 + 31]).toBe(0);
+    expect(sim._artActive).toEqual([false, true]);
 
     sim.setArticulationActive(0, true);
     expect(statF[31]).toBe(0);
     expect(statF[1 * 32 + 31]).toBe(0);
+    expect(sim._artActive).toEqual([true, true]);
 
     expect(() => sim.setArticulationActivity([true])).toThrow(/expects length 2/);
     expect(() => sim.setArticulationActive(5, false)).toThrow(/out of range/);
+    expect(() => sim.setArticulationActive(-1, false)).toThrow(/out of range/);
     expect(() => sim.setBodyActive(-1, false)).toThrow(/out of range/);
+  });
+
+  it('setArticulationActivity on a 48-body scene clears warm-start at most once with 0 CPU upload bytes', () => {
+    // 16 articulations × 3 links each = 48 bodies.
+    const bodyArtMap = Array.from({ length: 48 }, (_, b) => Math.floor(b / 3));
+    const { sim, writes, clears } = makeMockSim(48, 16, bodyArtMap, {
+      warmStart: 1,
+      warmSize: 1024 * 1024,
+      supportsClearBuffer: true,
+    });
+    sim.setArticulationActivity(new Array(16).fill(false));
+    expect(clears).toEqual([{ buffer: 'warm' }]);
+    const warmUploadBytes = writes.filter((w) => w.buffer === 'warm').reduce((sum, w) => sum + w.byteLength, 0);
+    expect(warmUploadBytes).toBe(0);
+
+    // Fallback when clearBuffer is unavailable still uploads warm-start at most once (not 48x).
+    const fallback = makeMockSim(48, 16, bodyArtMap, {
+      warmStart: 1,
+      warmSize: 1024,
+      supportsClearBuffer: false,
+    });
+    fallback.sim.setArticulationActivity(new Array(16).fill(false));
+    const warmWrites = fallback.writes.filter((w) => w.buffer === 'warm');
+    expect(warmWrites.length).toBe(1);
+    expect(warmWrites[0].byteLength).toBe(1024);
+
+    // When warmStart is disabled (0), warm buffer is not cleared at all.
+    const noWarm = makeMockSim(48, 16, bodyArtMap, {
+      warmStart: 0,
+      warmSize: 1024 * 1024,
+      supportsClearBuffer: true,
+    });
+    noWarm.sim.setArticulationActivity(new Array(16).fill(false));
+    expect(noWarm.clears.length).toBe(0);
+    expect(noWarm.writes.some((w) => w.buffer === 'warm')).toBe(false);
+  });
+
+  it('reset() restores deactivated bodies and articulations back to active', () => {
+    const { sim, statF, writes } = makeMockSim(4, 1, [-1, -1, 0, 0]);
+    sim.setBodyActive(0, false);
+    sim.setArticulationActive(0, false);
+    expect(statF[31]).toBe(8);
+    expect(statF[2 * 32 + 31]).toBe(8);
+    expect(statF[3 * 32 + 31]).toBe(8);
+    expect(sim._bodyActive).toEqual([false, true, false, false]);
+    expect(sim._artActive).toEqual([false]);
+
+    writes.length = 0;
+    sim.reset();
+    for (let b = 0; b < 4; b++) {
+      expect(statF[b * 32 + 31] & 8).toBe(0);
+    }
+    expect(sim._bodyActive).toEqual([true, true, true, true]);
+    expect(sim._artActive).toEqual([true]);
+    expect(writes.some((w) => w.buffer === 'statF' && w.offset === 0 && w.byteLength === 4 * 32 * 4)).toBe(true);
   });
 });
 
@@ -291,5 +418,14 @@ describe('WGSL active-mask guards', () => {
     const allSplitSrc = split.map((s: { code?: string; src?: string }) => s.code ?? s.src ?? JSON.stringify(s)).join('\n');
     expect(allSplitSrc).toContain('if (body_inactive(i32(b)))');
     expect(allSplitSrc).toContain('if (ai.y > 0u && body_inactive(link_body(ai.x)))');
+
+    // Level-parallel integrator checks art_inactive consistently instead of per-link body_inactive.
+    const parC = makeMinimalC({ NA: 2, NL: 8, NLP: 8, MAXLP: 8, MAXPATH: 4 });
+    const parSolve = solveWGSL(parC);
+    const fnStart = parSolve.indexOf('fn art_integrate_fk_wg(tid: u32)');
+    expect(fnStart).toBeGreaterThan(-1);
+    const fnBody = parSolve.slice(fnStart, fnStart + 2000);
+    expect(fnBody).toContain('art_inactive(u32(body_art(link_body(l))))');
+    expect(fnBody).not.toContain('body_inactive(link_body(l))');
   });
 });

@@ -1706,7 +1706,12 @@ ${
 // Level-parallel joint integration, forward kinematics, and body pose writeback.
 fn art_integrate_fk_wg(tid: u32) {
   for (var l = tid; l < NL; l += WG) {
-    if (body_inactive(link_body(l))) { continue; }
+    if (art_inactive(u32(body_art(link_body(l))))) {
+      let d = wLpDof[l];
+      let nd = wLpNdof[l];
+      for (var r = 0u; r < nd; r++) { art[A_QD + d + r] = 0.0; }
+      continue;
+    }
     let qs = link_qs(l); let d = wLpDof[l];
     let t = link_type(l);
     if (t == JT_REVOLUTE || t == JT_PRISMATIC || t == JT_D6) {
@@ -1731,7 +1736,7 @@ fn art_integrate_fk_wg(tid: u32) {
   let max_d = workgroupUniformLoad(&wLpMaxD);
   for (var dep = 0u; dep <= max_d; dep++) {
     for (var l = tid; l < NL; l += WG) {
-      if (wLpDepth[l] != dep || body_inactive(link_body(l))) { continue; }
+      if (wLpDepth[l] != dep || art_inactive(u32(body_art(link_body(l))))) { continue; }
       let o = SF_LINK + l * 6u;
       var pp = vec3f(0.0); var pq = vec4f(0.0, 0.0, 0.0, 1.0);
       let par = wLpPar[l];

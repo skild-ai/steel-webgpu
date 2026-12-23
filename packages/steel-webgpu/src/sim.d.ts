@@ -111,6 +111,7 @@ export declare class Sim {
   readonly hasTimestamps: boolean;
   pick: DragState | null;
   destroy(): void;
+  /** Reset poses, velocities, articulation state, and restore all bodies and articulations to active. */
   reset(): void;
   /** Encodes and submits `frames` frames; `timestamps` records physics GPU time for `stats()`. */
   step(frames?: number, timestamps?: boolean): void;
@@ -121,11 +122,11 @@ export declare class Sim {
   setBodyWrench(body: number, force: ArrayLike<number>, torque: ArrayLike<number>): void;
   setBodyPose(body: number, com: ArrayLike<number>, quat: ArrayLike<number>): void;
   setBodyTwist(body: number, twist: ArrayLike<number>): void;
-  /** Activate or deactivate a single body at runtime without rebuilding pipelines or resizing buffers. */
+  /** Activate or deactivate a single free body at runtime without rebuilding pipelines or resizing buffers. Throws on articulated links or cable segments. */
   setBodyActive(body: number, active: boolean): void;
-  /** Activate or deactivate a single articulation (or free body when NA == 0) at runtime. */
+  /** Activate or deactivate a single articulation (`0 <= artIdx < NA`) at runtime. */
   setArticulationActive(artIdx: number, active: boolean): void;
-  /** Activate or deactivate all articulations (or free bodies when NA == 0) from a boolean/numeric mask. */
+  /** Activate or deactivate all articulations from a boolean/numeric mask of length `NA`. */
   setArticulationActivity(activeMask: ArrayLike<boolean | number>): void;
   setBodyMassProperties(
     body: number,

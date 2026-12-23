@@ -242,6 +242,8 @@ export class Sim {
     (S.mimics ?? []).forEach((m) => { if (m.enabled) addMimic(m.follower, m.leader, m.c0, m.c1); });
     this.NB = NB; this.NA = NA; this.NL = NL; this.ND = ND;
     this.bodyKind = bodyKind;
+    this._bodyActive = new Array(NB).fill(true);
+    this._artActive = new Array(NA).fill(true);
     // Bodies the mouse spring may pull: free bodies and the movable links of articulations without drives
     // (robots follow their targets), or of every articulation when the scene sets mouse_drag "all"; never
     // kinematic bodies, and nothing when the scene sets mouse_drag false.
@@ -1341,6 +1343,24 @@ export class Sim {
     q.writeBuffer(this.buffers.warm, 0, new Uint32Array(this.buffers.warm.size / 4));
     q.writeBuffer(this.buffers.counters, 0, new Uint32Array(16));
     q.writeBuffer(this.buffers.stats, 0, new Uint32Array(16));
+    if (this.statF && this.layout?.SF?.SF_BODY !== undefined && this.buffers?.statF) {
+      let flagsChanged = false;
+      for (let b = 0; b < this.NB; b++) {
+        const flagIdx = (this.layout.SF.SF_BODY + b * 8) * 4 + 31;
+        const oldFlags = Math.round(this.statF[flagIdx]) >>> 0;
+        const newFlags = oldFlags & ~8;
+        if (newFlags !== oldFlags) {
+          this.statF[flagIdx] = newFlags;
+          flagsChanged = true;
+        }
+      }
+      if (flagsChanged) {
+        const bodyOff = this.layout.SF.SF_BODY * 4;
+        q.writeBuffer(this.buffers.statF, bodyOff * 4, this.statF.subarray(bodyOff, bodyOff + this.NB * 32));
+      }
+    }
+    this._bodyActive = new Array(this.NB).fill(true);
+    this._artActive = new Array(this.NA).fill(true);
     this.phase = 0; this.time = 0; this.frame = 0; this.substepCount = 0;
     this.prepBlockCount = 0; this.lastMass = null;
     this.tapeSteps = 0;
@@ -1649,62 +1669,103 @@ export class Sim {
     this.device.queue.writeBuffer(this.buffers.vel, body * 32, new Float32Array([twist[0], twist[1], twist[2], 0, twist[3], twist[4], twist[5], 0]));
   }
 
+  _clearWarmStart() {
+    if (!((this.opts?.warmStart ?? 0) > 0) || !this.buffers?.warm || !(this.buffers.warm.size > 0)) return;
+    if (typeof this.device.createCommandEncoder === 'function') {
+      const enc = this.device.createCommandEncoder();
+      if (typeof enc?.clearBuffer === 'function') {
+        enc.clearBuffer(this.buffers.warm);
+        this.device.queue.submit([enc.finish()]);
+        return;
+      }
+    }
+    this.device.queue.writeBuffer(this.buffers.warm, 0, new Uint32Array(this.buffers.warm.size / 4));
+  }
+
+  _applyBodyActivity(updates) {
+    let changed = false;
+    const sleepNodes = new Set();
+    for (const [body, active] of updates) {
+      const want = !!active;
+      const o = (this.layout.SF.SF_BODY + body * 8) * 4;
+      const flagIdx = o + 31;
+      const oldFlags = Math.round(this.statF[flagIdx]) >>> 0;
+      const newFlags = want ? oldFlags & ~8 : oldFlags | 8;
+      if (this._bodyActive) this._bodyActive[body] = want;
+      if (newFlags === oldFlags) continue;
+      this.statF[flagIdx] = newFlags;
+      this.device.queue.writeBuffer(this.buffers.statF, flagIdx * 4, new Float32Array([newFlags]));
+      changed = true;
+      // Wake sleep state cleanly on activation/deactivation.
+      if (this.buffers.art && this.layout.A?.A_SLP !== undefined && this.C?.SLEEP === 1) {
+        const kind = this.bodyKind?.[body] ?? Math.round(this.statF[o + 1]);
+        const node = kind === 1 ? body : kind === 2 || kind === 3 ? this.NB + Math.round(this.statF[o + 2]) : -1;
+        if (node >= 0) sleepNodes.add(node);
+      }
+    }
+    if (!changed) return;
+    this.massEpoch++;
+    for (const node of sleepNodes) {
+      this.device.queue.writeBuffer(this.buffers.art, (this.layout.A.A_SLP + node * 4) * 4, new Float32Array([0, 0]));
+    }
+    // Clear warm-start table at most once per call so reactivated bodies do not inherit stale anchors/impulses.
+    this._clearWarmStart();
+  }
+
   // Runtime body/articulation activation (Newton PR #6127): toggle bit 3 (8) on body flags in statF
   // without rebuilding pipelines or resizing GPU buffers.
   setBodyActive(body, active) {
-    if (body < 0 || body >= this.NB) throw new Error(`body ${body} out of range [0, ${this.NB})`);
-    const want = !!active;
-    const flagIdx = (this.layout.SF.SF_BODY + body * 8) * 4 + 31;
-    const oldFlags = Math.round(this.statF[flagIdx]) >>> 0;
-    const newFlags = want ? oldFlags & ~8 : oldFlags | 8;
-    if (newFlags === oldFlags) return;
-    this.statF[flagIdx] = newFlags;
-    this.device.queue.writeBuffer(this.buffers.statF, flagIdx * 4, new Float32Array([newFlags]));
-    this.massEpoch++;
-    // Wake sleep state cleanly on activation/deactivation.
-    if (this.buffers.art && this.layout.A?.A_SLP !== undefined && this.C?.SLEEP === 1) {
-      const o = (this.layout.SF.SF_BODY + body * 8) * 4;
-      const kind = Math.round(this.statF[o + 1]);
-      const node = kind === 1 ? body : kind === 2 || kind === 3 ? this.NB + Math.round(this.statF[o + 2]) : -1;
-      if (node >= 0) {
-        this.device.queue.writeBuffer(this.buffers.art, (this.layout.A.A_SLP + node * 4) * 4, new Float32Array([0, 0]));
-      }
+    if (!Number.isInteger(body) || body < 0 || body >= this.NB) {
+      throw new RangeError(`body ${body} out of range [0, ${this.NB})`);
     }
-    // Clear warm-start table so reactivated bodies do not inherit stale anchors/impulses.
-    if (this.buffers.warm && this.buffers.warm.size > 0) {
-      const zeros = new Uint32Array(Math.min(this.buffers.warm.size / 4, 65536));
-      for (let off = 0; off < this.buffers.warm.size; off += zeros.byteLength) {
-        const len = Math.min(zeros.byteLength, this.buffers.warm.size - off);
-        this.device.queue.writeBuffer(this.buffers.warm, off, zeros.buffer, 0, len);
-      }
+    const o = (this.layout.SF.SF_BODY + body * 8) * 4;
+    const kind = this.bodyKind?.[body] ?? Math.round(this.statF[o + 1]);
+    if (kind === 4) {
+      throw new Error('setBodyActive is not supported on cable segments');
     }
+    if (kind === 2 || kind === 3) {
+      throw new Error('setBodyActive cannot target a single link of an articulation; use setArticulationActive instead');
+    }
+    this._applyBodyActivity([[body, !!active]]);
   }
 
   setArticulationActive(artIdx, active) {
-    if (this.NA === 0) {
-      this.setBodyActive(artIdx, active);
-      return;
+    if (!Number.isInteger(artIdx) || artIdx < 0 || artIdx >= this.NA) {
+      throw new RangeError(`articulation ${artIdx} out of range [0, ${this.NA})`);
     }
-    if (artIdx < 0 || artIdx >= this.NA) {
-      throw new Error(`articulation ${artIdx} out of range [0, ${this.NA})`);
-    }
+    const want = !!active;
+    if (this._artActive) this._artActive[artIdx] = want;
+    const updates = [];
     for (let b = 0; b < this.NB; b++) {
       const o = (this.layout.SF.SF_BODY + b * 8) * 4;
-      const kind = Math.round(this.statF[o + 1]);
+      const kind = this.bodyKind?.[b] ?? Math.round(this.statF[o + 1]);
       if ((kind === 2 || kind === 3) && Math.round(this.statF[o + 2]) === artIdx) {
-        this.setBodyActive(b, active);
+        updates.push([b, want]);
       }
     }
+    this._applyBodyActivity(updates);
   }
 
   setArticulationActivity(activeMask) {
-    const expected = this.NA > 0 ? this.NA : this.NB;
-    if (!activeMask || activeMask.length !== expected) {
-      throw new Error(`setArticulationActivity expects length ${expected}, got ${activeMask?.length}`);
+    if (!activeMask || activeMask.length !== this.NA) {
+      throw new RangeError(`setArticulationActivity expects length ${this.NA}, got ${activeMask?.length}`);
     }
-    for (let i = 0; i < expected; i++) {
-      this.setArticulationActive(i, !!activeMask[i]);
+    if (this.NA === 0) return;
+    for (let a = 0; a < this.NA; a++) {
+      if (this._artActive) this._artActive[a] = !!activeMask[a];
     }
+    const updates = [];
+    for (let b = 0; b < this.NB; b++) {
+      const o = (this.layout.SF.SF_BODY + b * 8) * 4;
+      const kind = this.bodyKind?.[b] ?? Math.round(this.statF[o + 1]);
+      if (kind === 2 || kind === 3) {
+        const a = Math.round(this.statF[o + 2]);
+        if (a >= 0 && a < this.NA) {
+          updates.push([b, !!activeMask[a]]);
+        }
+      }
+    }
+    this._applyBodyActivity(updates);
   }
 
   // Edit a body's mass, COM, and 3x3 inertia tensor between steps (PR #52 / 833d020).
