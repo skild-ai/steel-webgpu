@@ -852,7 +852,10 @@ export class Sim {
       ['S_RHT', RH], ['S_SHCNT', NBP * NBATCH], ['S_SHLIST', NBP], ['S_SHACC', NBP * 12],
       ['S_LINKHIT', NBP],
       ['S_UTORS', sparseTors ? MAXU : 1], ['S_TMEM', sparseTors ? MAXC : 1],
-      ['S_PINCH_OWNED', pinchActive ? MAXC : 1]]) {
+      ['S_PINCH_OWNED', pinchActive ? MAXC : 1],
+      ['S_UH_EXT', 1], ['S_WH_EXT', 2], ['S_WH_LIST', (MAXC + MAXDENSE) * 2],
+      ['S_AH_EXT', 2], ['S_AH_LIST', anchorBeta > 0 ? MAXU * 4 : 1],
+      ['S_PACT_CNT', 1], ['S_PACT_LIST', anchorBeta > 0 ? MAXU : 1]]) {
       Sd[k] = so; so += n;
     }
     const amort = resolveAmortizationSchedule(this.opts, SV, {
@@ -1342,6 +1345,7 @@ export class Sim {
     q.writeBuffer(this.buffers.vel, 0, this.initial.bodyVel);
     q.writeBuffer(this.buffers.art, 0, this.initial.art);
     q.writeBuffer(this.buffers.warm, 0, new Uint32Array(this.buffers.warm.size / 4));
+    q.writeBuffer(this.buffers.sched, 0, new Uint32Array(this.buffers.sched.size / 4));
     q.writeBuffer(this.buffers.counters, 0, new Uint32Array(16));
     q.writeBuffer(this.buffers.stats, 0, new Uint32Array(16));
     this.phase = 0; this.time = 0; this.frame = 0; this.substepCount = 0;

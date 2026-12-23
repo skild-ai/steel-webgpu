@@ -39,6 +39,10 @@ const SOLVE_DEFAULTS = {
   A_ROD_ACT: 0,
   PREP_AMORT: 0,
   A_VMEAN: 0,
+  S_WH_EXT: 0,
+  S_WH_LIST: 0,
+  S_AH_EXT: 0,
+  S_AH_LIST: 0,
 };
 
 function solveFlags(C) {
@@ -2834,7 +2838,9 @@ ${
   // (a value, not a row position), so the table repeats run to run.
   let nc = atomicLoad(&sched[S_USTART + ws.x]);
   let ndense = ${hasDense ? 'min(atomicLoad(&sched[S_META + 3u]), MAXDENSE)' : '0u'};
-  let wbase = (1u - P.parity) * WH;
+  let write_gen = 1u - P.parity;
+  let wbase = write_gen * WH;
+  let wh_cap = MAXC + MAXDENSE;
   // S_WWIN was cleared with this table in prepare.
   for (var i = tid; i < nc + ndense; i += WG) {
     let key = warm_row_key(i, nc);
@@ -2843,6 +2849,10 @@ ${
     var h = key % WH;
     for (var probe = 0u; probe < 32u; probe++) {
       let r = atomicCompareExchangeWeak(&warm[wbase + h], 0u, key);
+      if (r.exchanged) {
+        let widx = atomicAdd(&sched[S_WH_EXT + write_gen], 1u);
+        if (widx < wh_cap) { atomicStore(&sched[S_WH_LIST + write_gen * wh_cap + widx], h); }
+      }
       if (r.exchanged || r.old_value == key) { atomicMax(&sched[S_WWIN + h], warm_row_rank(i, nc)); atomicStore(&sched[S_WSLOT + i], h); break; }
       if (r.old_value == 0u) { continue; }
       h = (h + 1u) % WH;
@@ -3006,6 +3016,8 @@ ${hasVpass ? '    ta = snap_tw(a); tb = snap_tw(b);\n' : ''}    let vrel = (tb[0
     for (var probe = 0u; probe < 32u; probe++) {
       let res = atomicCompareExchangeWeak(&warm[ab + h], 0u, hk);
       if (res.exchanged) {
+        let aidx = atomicAdd(&sched[S_AH_EXT + (1u - P.parity)], 1u);
+        if (aidx < MAXU * 2u) { atomicStore(&sched[S_AH_LIST + (1u - P.parity) * (MAXU * 2u) + aidx], h); }
         let vo = AV + ((1u - P.parity) * AH + h) * AVN;
         let il = qinvrot(qa, lt); let nl_ = qinvrot(qa, n);
         atomicStore(&warm[vo + 11u], bitcast<u32>(nl_.x)); atomicStore(&warm[vo + 12u], bitcast<u32>(nl_.y)); atomicStore(&warm[vo + 13u], bitcast<u32>(nl_.z));
@@ -3116,7 +3128,9 @@ fn main(@builtin(local_invocation_index) tid: u32) {
   let ncol = min(atomicLoad(&sched[S_META + 1u]), NCOL);
   let nc = atomicLoad(&sched[S_USTART + nu]);
   let ndense = ${hasDense ? 'min(atomicLoad(&sched[S_META + 3u]), MAXDENSE)' : '0u'};
-  let wbase = (1u - P.parity) * WH;
+  let write_gen = 1u - P.parity;
+  let wbase = write_gen * WH;
+  let wh_cap = MAXC + MAXDENSE;
   for (var i = tid; i < nc + ndense; i += WG) {
     let key = warm_row_key(i, nc);
     atomicStore(&sched[S_WSLOT + i], 0xffffffffu);
@@ -3124,6 +3138,10 @@ fn main(@builtin(local_invocation_index) tid: u32) {
     var h = key % WH;
     for (var probe = 0u; probe < 32u; probe++) {
       let r = atomicCompareExchangeWeak(&warm[wbase + h], 0u, key);
+      if (r.exchanged) {
+        let widx = atomicAdd(&sched[S_WH_EXT + write_gen], 1u);
+        if (widx < wh_cap) { atomicStore(&sched[S_WH_LIST + write_gen * wh_cap + widx], h); }
+      }
       if (r.exchanged || r.old_value == key) { atomicMax(&sched[S_WWIN + h], warm_row_rank(i, nc)); atomicStore(&sched[S_WSLOT + i], h); break; }
       if (r.old_value == 0u) { continue; }
       h = (h + 1u) % WH;
@@ -3270,6 +3288,8 @@ ${
     for (var probe = 0u; probe < 32u; probe++) {
       let res = atomicCompareExchangeWeak(&warm[ab + h], 0u, hk);
       if (res.exchanged) {
+        let aidx = atomicAdd(&sched[S_AH_EXT + (1u - P.parity)], 1u);
+        if (aidx < MAXU * 2u) { atomicStore(&sched[S_AH_LIST + (1u - P.parity) * (MAXU * 2u) + aidx], h); }
         let vo = AV + ((1u - P.parity) * AH + h) * AVN;
         let il = qinvrot(qa, lt); let nl_ = qinvrot(qa, n);
         atomicStore(&warm[vo + 11u], bitcast<u32>(nl_.x)); atomicStore(&warm[vo + 12u], bitcast<u32>(nl_.y)); atomicStore(&warm[vo + 13u], bitcast<u32>(nl_.z));
