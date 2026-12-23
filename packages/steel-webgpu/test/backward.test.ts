@@ -1099,6 +1099,7 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
       velocityLimitFlag = 0,
       jointFrictionFlag = 0,
       patchFrictionFlag = 0,
+      selfContactFlag = 0,
     ) => {
       const outF = new Float32Array(layout.sizes.adjointFBytes / 4);
       outF[layout.constants.ADJ_OFF_OVERFLOW] = overflowActiveRows;
@@ -1108,6 +1109,7 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
       outF[layout.constants.ADJ_OFF_OVERFLOW + 4] = velocityLimitFlag;
       outF[layout.constants.ADJ_OFF_OVERFLOW + 5] = jointFrictionFlag;
       outF[layout.constants.ADJ_OFF_OVERFLOW + 6] = patchFrictionFlag;
+      outF[layout.constants.ADJ_OFF_OVERFLOW + 7] = selfContactFlag;
       return {
         differentiable: true,
         tapeLayout: layout,
@@ -1197,6 +1199,23 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     await expect(Sim.prototype.backward.call(simMimic, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/mimic joints/i);
     const simHertz = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0, HERTZ: 1 });
     await expect(Sim.prototype.backward.call(simHertz, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/contact_hertz/i);
+    for (const [flags, name] of [
+      [{ VELITERS: 2 }, /velocity_iterations/],
+      [{ HAS_CABLES: 1 }, /cables/],
+      [{ SLEEP: 1 }, /enable_sleeping/],
+      [{ FMODE: 1 }, /friction_mode/],
+      [{ TORS: 1 }, /torsion_radius/],
+      [{ PYRAMID: 1, ANG_ART: 1 }, /pyramidal/],
+    ] as const) {
+      const sim = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0, ...flags });
+      await expect(Sim.prototype.backward.call(sim, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(name);
+    }
+    const simCompliant = { ...makeMockSim(false, 0), solver: { contact_compliance: true } };
+    await expect(Sim.prototype.backward.call(simCompliant, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/contact_compliance/);
+    const simBounce = { ...makeMockSim(false, 0, 0, 0, 0, { REST: 1 }), scene: { json: { fps: 60, shapes: [{ restitution: 0.5 }] } } };
+    await expect(Sim.prototype.backward.call(simBounce, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/restitution/);
+    const simSelf = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0 }, 0, 0, 0, 1);
+    await expect(Sim.prototype.backward.call(simSelf, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/links of one articulation/);
     const simScaled = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0, DRIVE_SCALED: 1 });
     await expect(Sim.prototype.backward.call(simScaled, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/drive_mode="scaled"/i);
 

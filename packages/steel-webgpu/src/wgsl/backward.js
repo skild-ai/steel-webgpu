@@ -29,7 +29,10 @@ const FALLBACK_SCENE_CONSTS = {
   MAXPATH: 12,
   ROWS: 24,
   ANG_ART: 0,
+  NS: 0,
   SF_BODY: 0,
+  SF_SHAPE: 0,
+  P_SHAPE: 0,
   SF_LINK: 0,
   SF_DOF: 0,
   SU_ART: 0,
@@ -261,6 +264,27 @@ fn tape_capture_dofs(@builtin(global_invocation_id) gid: vec3u) {
   tapeF[off + 7u] = 0.0;
 }
 
+// Arm that turns with body b at a contact, relative to its COM. A corner or flat face carries the contact point
+// with it. A sphere or capsule carries only its center line: the contact slides over the surface as it turns.
+fn contact_material_arm(b: i32, r: vec3f, n: vec3f, phi: f32) -> vec3f {
+  if (b < 0) { return r; }
+  for (var s = 0u; s < NS; s++) {
+    let so = SF_SHAPE + s * 7u;
+    if (i32(statF[so].x) != b) { continue; }
+    let prim = statF[so + 3u];
+    if (prim.x != 1.0 && prim.x != 2.0) { continue; }
+    let sq = poses[P_SHAPE + s * 2u + 1u];
+    let c = qrot(qmul(sq, qconj(statF[so + 2u])), statF[so + 1u].xyz - body_com_local(b));
+    let axis = qrot(sq, vec3f(0.0, 0.0, 1.0));
+    let h = select(0.0, prim.z, prim.x == 2.0);
+    let center = c + clamp(dot(r - c, axis), -h, h) * axis;
+    let d = r - center;
+    let len = length(d);
+    if (abs(len - prim.y) <= abs(phi) + 1e-3 * prim.y + 1e-5 && abs(dot(d, n)) >= 0.999 * len) { return center; }
+  }
+  return r;
+}
+
 // Capture active contact rows (normal + 2 tangents) and classify sticking vs sliding.
 @compute @workgroup_size(64)
 fn tape_capture_rows(@builtin(global_invocation_id) gid: vec3u) {
@@ -272,7 +296,7 @@ fn tape_capture_rows(@builtin(global_invocation_id) gid: vec3u) {
     let ub = tape_step_ubase(tapeCtrl.step_index);
     // Record the unclamped row count so backward_solve_adjoint detects pre-clamp contact overflow.
     tapeU[ub + 0u] = activeContacts * TAPE_CONTACT_STRIDE;
-    tapeU[ub + 1u] = 0u;
+    tapeU[ub + 1u] = atomicLoad(&sched[S_META + 3u]);  // dense rows, which the tape does not hold
   }
   if (c >= nContacts) { return; }
 
@@ -363,6 +387,17 @@ fn tape_capture_rows(@builtin(global_invocation_id) gid: vec3u) {
   tapeU[un2 + 2u] = (TAPE_ROW_T2 & 0xffffu) | (tClass << 16u);
   tapeU[un2 + 3u] = rBase;
 
+  let armA = contact_material_arm(i32(bodyAPlus1) - 1, rA, nDir, imp.w);
+  let armB = contact_material_arm(i32(bodyBPlus1) - 1, rB, nDir, imp.w);
+  for (var j = 0u; j < 3u; j++) {
+    let fj = tape_row_foffset(tapeCtrl.step_index, rBase + j);
+    // A separate friction anchor (fa, fb) moves with the body like a flat contact.
+    let a = select(armA, armA + fa - rA, j > 0u);
+    let b = select(armB, armB + fb - rB, j > 0u);
+    tapeF[fj + 16u] = a.x; tapeF[fj + 17u] = a.y; tapeF[fj + 18u] = a.z;
+    tapeF[fj + 19u] = b.x; tapeF[fj + 20u] = b.y; tapeF[fj + 21u] = b.z;
+  }
+
   if (TAPE_CONTACT_STRIDE == 6u) {
     // Pure moment rows have no lever arm. Store the direction in the same
     // contact frame as the forward solve and flag the wrench as angular.
@@ -395,7 +430,7 @@ fn tape_capture_rows(@builtin(global_invocation_id) gid: vec3u) {
         let mag=select(select(roll,spin,j==0u),norm5,joint);
         cls=select(TAPE_CLASS_STICKING,TAPE_CLASS_SLIDING,mag>=threshold);
       }
-      for(var k=0u;k<16u;k++){tapeF[fo+k]=0.0;}
+      for(var k=0u;k<TAPE_ROW_FLOATS;k++){tapeF[fo+k]=0.0;}
       tapeF[fo]=axis.x; tapeF[fo+1u]=axis.y; tapeF[fo+2u]=axis.z;
       tapeF[fo+7u]=max(diag[j],1e-8);
       tapeF[fo+11u]=la[j]; tapeF[fo+12u]=coeff;
@@ -693,11 +728,13 @@ fn backward_solve_adjoint(@builtin(local_invocation_id) lid: vec3u) {
   //   ADJ_OFF_OVERFLOW + 3u: unsupported active/locked joint limit on articulated DOF
   //   ADJ_OFF_OVERFLOW + 4u: unsupported active velocity limit (joint or free-body)
   //   ADJ_OFF_OVERFLOW + 5u: unsupported joint friction row on articulated DOF
+  //   ADJ_OFF_OVERFLOW + 7u: contact inside one articulation (dense rows, not taped)
   //   ADJ_OFF_OVERFLOW + 6u: unsupported contact patch friction (pooled load, anchored across steps)
   if (tid == 0u) {
     if (rawRows > maxCapRows) {
       adjointF[ADJ_OFF_OVERFLOW + 2u] = max(adjointF[ADJ_OFF_OVERFLOW + 2u], f32(rawRows / TAPE_CONTACT_STRIDE));
     }
+    if (tapeU[ub + 1u] > 0u) { adjointF[ADJ_OFF_OVERFLOW + 7u] = 1.0; }
     if (VLIM_FREE == 1u) {
       let nBodies = min(tapeU[ub + 2u], min(NB, TAPE_MAX_BODIES));
       for (var b = 0u; b < nBodies; b = b + 1u) {

@@ -1892,6 +1892,20 @@ export class Sim {
     if (this._tapeHadInactive || (this.tapeSteps > 0 && this._bodyActive?.some((a) => !a))) {
       throw new Error('Sim.backward(): inactive bodies/articulations are not yet supported in GPU backward; refusing to return unconstrained gradients');
     }
+    // The tape does not record these, so the result would be wrong rather than incomplete.
+    const unsupported = [
+      [this.scene.json.shapes?.some((s) => s.restitution > 0) && (this.C?.REST ?? 0) === 1, 'restitution'],
+      [this.solver.contact_compliance, 'contact_compliance'],
+      [(this.C?.VELITERS ?? 0) > 0, 'velocity_iterations'],
+      [(this.C?.HAS_CABLES ?? 0) === 1, 'cables'],
+      [(this.C?.SLEEP ?? 0) === 1, 'enable_sleeping'],
+      [(this.C?.FMODE ?? 0) > 0, 'friction_mode other than "fixed_normal"'],
+      [(this.C?.TORS ?? 0) === 1, 'torsion_radius'],
+      [(this.C?.PYRAMID ?? 0) === 1 && (this.C?.ANG_ART ?? 0) === 1, 'pyramidal torsional and rolling friction'],
+    ].filter(([on]) => on);
+    if (unsupported.length) {
+      throw new Error(`Sim.backward(): ${unsupported.map(([, name]) => name).join(', ')} not yet supported in GPU backward; refusing to return wrong gradients`);
+    }
     const steps = Math.min(opts.steps ?? this.tapeSteps, this.tapeSteps);
     if (!Number.isInteger(steps) || steps < 0) throw new RangeError('backward steps must be a non-negative integer');
     const tl = this.tapeLayout.constants;
@@ -2004,6 +2018,9 @@ export class Sim {
     const jointFrictionFlag = outF[tl.ADJ_OFF_OVERFLOW + 5];
     if (jointFrictionFlag > 0) {
       throw new Error('Sim.backward(): joint friction is not yet supported in GPU backward; refusing to return unconstrained gradients');
+    }
+    if (outF[tl.ADJ_OFF_OVERFLOW + 7] > 0) {
+      throw new Error('Sim.backward(): contact between links of one articulation is not yet supported in GPU backward; refusing to return unconstrained gradients');
     }
     const patchFrictionFlag = outF[tl.ADJ_OFF_OVERFLOW + 6];
     if (patchFrictionFlag > 0) {

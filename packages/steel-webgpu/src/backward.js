@@ -1340,7 +1340,7 @@ export function tapeBufferLayout(
 
   const TAPE_BODY_FLOATS = 27;
   const TAPE_DOF_FLOATS = 9;
-  const TAPE_ROW_FLOATS = 16;
+  const TAPE_ROW_FLOATS = 22;
 
   const TAPE_OFF_BODIES = 0;
   const TAPE_OFF_DOFS = TAPE_OFF_BODIES + bodies * TAPE_BODY_FLOATS;

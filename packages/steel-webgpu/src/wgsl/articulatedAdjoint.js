@@ -113,7 +113,7 @@ fn backward_dynamics_body(@builtin(global_invocation_id) gid: vec3u) {
       if (tapeF[fi+15u]>0.5) { tauC+=f; continue; }
       tauC+=cross(r,f);
       let sb=adjointF[adj_row_offset(row)+1u];
-      rot+=cross(r,cross(f,impulseBar)+sb*cross(dir,w1));
+      rot+=cross(tf3(fi+16u+3u*side),cross(f,impulseBar)+sb*cross(dir,w1));
     }
     rot+=cross(R*(Iinv*(transpose(R)*tauC)),wb)+cross(impulseBar,tauC);
     put_bar(vo+3u,prev);
@@ -379,7 +379,7 @@ fn backward_tree_tangent(@builtin(global_invocation_id) gid: vec3u) {
       let fi = tape_row_foffset(step,row);
       let dir = select(-1.0,1.0,side==1u)*tf3(fi);
       let r = tf3(fi+4u+4u*side);
-      let dr = cross(rot,r);
+      let dr = cross(rot,tf3(fi+16u+3u*side));
       let sb = adjointF[adj_row_offset(row)+1u];
       if (tapeF[fi+15u]>0.5) {
         dq += dot(dir,tapeF[fi+11u]*u.dw.a + sb*u.dz.a);

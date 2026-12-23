@@ -133,6 +133,11 @@ export declare class Sim {
     body: number,
     props?: { mass?: number; com?: ArrayLike<number>; inertia?: ArrayLike<number> },
   ): ReturnType<typeof import('./builder.js').computePrincipalInertia>;
+  /**
+   * Gradients of a loss through the taped rollout, from its gradients at the final state. Contact normals are held
+   * fixed, so gradients miss how a normal turns with a moving face or between two round shapes. Unsupported
+   * features throw. Terminal gradients on links come back in the joint outputs; `dBodyQ` and `dBodyQd` are zero there.
+   */
   backward(
     terminalGrad?: { dBodyQ?: ArrayLike<number>; dBodyQd?: ArrayLike<number>; dJointQ?: ArrayLike<number>; dJointQd?: ArrayLike<number> },
     opts?: { steps?: number },
