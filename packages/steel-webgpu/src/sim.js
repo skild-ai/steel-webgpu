@@ -242,6 +242,8 @@ export class Sim {
     (S.mimics ?? []).forEach((m) => { if (m.enabled) addMimic(m.follower, m.leader, m.c0, m.c1); });
     this.NB = NB; this.NA = NA; this.NL = NL; this.ND = ND;
     this.bodyKind = bodyKind;
+    this._bodyActive = new Array(NB).fill(true);
+    this._artActive = new Array(NA).fill(true);
     // Bodies the mouse spring may pull: free bodies and the movable links of articulations without drives
     // (robots follow their targets), or of every articulation when the scene sets mouse_drag "all"; never
     // kinematic bodies, and nothing when the scene sets mouse_drag false.
@@ -790,6 +792,7 @@ export class Sim {
     this.tapeLayout = tapeLayout;
     this.tapeSteps = 0;
     this.tapeOverflowed = false;
+    this._tapeHadInactive = false;
     this.tapeMassSnaps = [];
     this.massEpoch = 0;
     this._lastMassSnapEpoch = -1;
@@ -1345,6 +1348,7 @@ export class Sim {
     this.prepBlockCount = 0; this.lastMass = null;
     this.tapeSteps = 0;
     this.tapeOverflowed = false;
+    this._tapeHadInactive = false;
     this.tapeMassSnaps = [];
     this.massEpoch = 0;
     this._lastMassSnapEpoch = -1;
@@ -1475,6 +1479,9 @@ export class Sim {
       let tapeTc = null;
       if (this.differentiable && this.diffPipes) {
         if (captureThisStep) {
+          if (this._bodyActive?.some((a) => !a)) {
+            this._tapeHadInactive = true;
+          }
           const maxTapeContacts = this.tapeLayout.constants.TAPE_MAX_CONTACTS;
           const ctrlAb = new ArrayBuffer(32);
           const cu = new Uint32Array(ctrlAb), cf = new Float32Array(ctrlAb);
@@ -1649,6 +1656,118 @@ export class Sim {
     this.device.queue.writeBuffer(this.buffers.vel, body * 32, new Float32Array([twist[0], twist[1], twist[2], 0, twist[3], twist[4], twist[5], 0]));
   }
 
+  _clearWarmStart() {
+    if (!((this.opts?.warmStart ?? 0) > 0) || !this.buffers?.warm || !(this.buffers.warm.size > 0)) return;
+    if (typeof this.device.createCommandEncoder === 'function') {
+      const enc = this.device.createCommandEncoder();
+      if (typeof enc?.clearBuffer === 'function') {
+        enc.clearBuffer(this.buffers.warm);
+        this.device.queue.submit([enc.finish()]);
+        return;
+      }
+    }
+    this.device.queue.writeBuffer(this.buffers.warm, 0, new Uint32Array(this.buffers.warm.size / 4));
+  }
+
+  _applyBodyActivity(updates) {
+    let changed = false;
+    const sleepNodes = new Set();
+    for (const [body, active] of updates) {
+      const want = !!active;
+      const o = (this.layout.SF.SF_BODY + body * 8) * 4;
+      const flagIdx = o + 31;
+      const oldFlags = Math.round(this.statF[flagIdx]) >>> 0;
+      const newFlags = want ? oldFlags & ~8 : oldFlags | 8;
+      if (this._bodyActive) this._bodyActive[body] = want;
+      if (newFlags === oldFlags) continue;
+      this.statF[flagIdx] = newFlags;
+      this.device.queue.writeBuffer(this.buffers.statF, flagIdx * 4, new Float32Array([newFlags]));
+      changed = true;
+      // Wake sleep state cleanly on activation/deactivation.
+      if (this.buffers.art && this.layout.A?.A_SLP !== undefined && this.C?.SLEEP === 1) {
+        const kind = this.bodyKind?.[body] ?? Math.round(this.statF[o + 1]);
+        const node = kind === 1 ? body : kind === 2 || kind === 3 ? this.NB + Math.round(this.statF[o + 2]) : -1;
+        if (node >= 0) sleepNodes.add(node);
+      }
+    }
+    if (!changed) return;
+    this.massEpoch++;
+    // Force contact reschedule on the next prepare when collisionInterval > 1 (#34).
+    if (this.buffers?.sched && this.layout?.Sd?.S_META !== undefined) {
+      this.device.queue.writeBuffer(this.buffers.sched, (this.layout.Sd.S_META + 8) * 4, new Uint32Array([1]));
+    }
+    for (const node of sleepNodes) {
+      this.device.queue.writeBuffer(this.buffers.art, (this.layout.A.A_SLP + node * 4) * 4, new Float32Array([0, 0]));
+    }
+    // Clear warm-start table at most once per call so reactivated bodies do not inherit stale anchors/impulses.
+    this._clearWarmStart();
+  }
+
+  _assertRuntimeActivitySupported(method) {
+    if ((this.C?.NLOOP ?? 0) > 0 || (this.C?.NCLOS ?? 0) > 0 || (this.C?.NMIMIC ?? 0) > 0) {
+      throw new Error(`${method} is not supported on models with loop closures or mimic joints`);
+    }
+  }
+
+  // Runtime body/articulation activation (Newton PR #6127): toggle bit 3 (8) on body flags in statF
+  // without rebuilding pipelines or resizing GPU buffers.
+  setBodyActive(body, active) {
+    this._assertRuntimeActivitySupported('setBodyActive');
+    if (!Number.isInteger(body) || body < 0 || body >= this.NB) {
+      throw new RangeError(`body ${body} out of range [0, ${this.NB})`);
+    }
+    const o = (this.layout.SF.SF_BODY + body * 8) * 4;
+    const kind = this.bodyKind?.[body] ?? Math.round(this.statF[o + 1]);
+    if (kind === 4) {
+      throw new Error('setBodyActive is not supported on cable segments');
+    }
+    if (kind === 2 || kind === 3) {
+      throw new Error('setBodyActive cannot target a single link of an articulation; use setArticulationActive instead');
+    }
+    this._applyBodyActivity([[body, !!active]]);
+  }
+
+  setArticulationActive(artIdx, active) {
+    this._assertRuntimeActivitySupported('setArticulationActive');
+    if (!Number.isInteger(artIdx) || artIdx < 0 || artIdx >= this.NA) {
+      throw new RangeError(`articulation ${artIdx} out of range [0, ${this.NA})`);
+    }
+    const want = !!active;
+    if (this._artActive) this._artActive[artIdx] = want;
+    const updates = [];
+    for (let b = 0; b < this.NB; b++) {
+      const o = (this.layout.SF.SF_BODY + b * 8) * 4;
+      const kind = this.bodyKind?.[b] ?? Math.round(this.statF[o + 1]);
+      if ((kind === 2 || kind === 3) && Math.round(this.statF[o + 2]) === artIdx) {
+        updates.push([b, want]);
+      }
+    }
+    this._applyBodyActivity(updates);
+  }
+
+  setArticulationActivity(activeMask) {
+    this._assertRuntimeActivitySupported('setArticulationActivity');
+    if (!activeMask || activeMask.length !== this.NA) {
+      throw new RangeError(`setArticulationActivity expects length ${this.NA}, got ${activeMask?.length}`);
+    }
+    if (this.NA === 0) return;
+    for (let a = 0; a < this.NA; a++) {
+      if (this._artActive) this._artActive[a] = !!activeMask[a];
+    }
+    const updates = [];
+    for (let b = 0; b < this.NB; b++) {
+      const o = (this.layout.SF.SF_BODY + b * 8) * 4;
+      const kind = this.bodyKind?.[b] ?? Math.round(this.statF[o + 1]);
+      if (kind === 2 || kind === 3) {
+        const a = Math.round(this.statF[o + 2]);
+        if (a >= 0 && a < this.NA) {
+          updates.push([b, !!activeMask[a]]);
+        }
+      }
+    }
+    this._applyBodyActivity(updates);
+  }
+
   // Edit a body's mass, COM, and 3x3 inertia tensor between steps (PR #52 / 833d020).
   setBodyMassProperties(body, { mass, com, inertia } = {}) {
     if (body < 0 || body >= this.NB) throw new Error(`body ${body} out of range [0, ${this.NB})`);
@@ -1759,6 +1878,9 @@ export class Sim {
     }
     if ((this.C?.DRIVE_SCALED ?? 0) === 1) {
       throw new Error('Sim.backward(): drive_mode="scaled" is not yet supported in GPU backward; refusing to return unconstrained gradients');
+    }
+    if (this._tapeHadInactive || (this.tapeSteps > 0 && this._bodyActive?.some((a) => !a))) {
+      throw new Error('Sim.backward(): inactive bodies/articulations are not yet supported in GPU backward; refusing to return unconstrained gradients');
     }
     const steps = Math.min(opts.steps ?? this.tapeSteps, this.tapeSteps);
     if (this.ND > 0) {
@@ -1945,5 +2067,89 @@ export class Sim {
       out.gpuFrameMs = Number(t[1] - t[0]) / 1e6;
     }
     return out;
+  }
+}
+
+// Pre-allocated slot pool for zero-allocation runtime spawning and recycling of
+// articulation or body slots at 60+ FPS (Newton PR #6127 TemplatePool).
+export class TemplatePool {
+  constructor(slots) {
+    const list = typeof slots === 'number' ? Array.from({ length: slots }, (_, i) => i) : Array.from(slots);
+    this.slots = list;
+    this._freeStack = Array.from({ length: list.length }, (_, i) => list.length - 1 - i);
+    this._active = new Array(list.length).fill(false);
+    this._lookup = new Map();
+    for (let i = 0; i < list.length; i++) {
+      if (this._lookup.has(list[i])) {
+        throw new Error(`TemplatePool: duplicate slot index ${list[i]}`);
+      }
+      this._lookup.set(list[i], i);
+    }
+    this._poses = new Array(list.length).fill(null);
+    this._twists = new Array(list.length).fill(null);
+    this._activeCount = 0;
+  }
+
+  get capacity() {
+    return this.slots.length;
+  }
+
+  get activeCount() {
+    return this._activeCount;
+  }
+
+  get availableCount() {
+    return this.slots.length - this._activeCount;
+  }
+
+  get activeMask() {
+    return this._active.slice();
+  }
+
+  isActive(slot) {
+    const local = this._lookup.get(slot);
+    return local !== undefined && this._active[local];
+  }
+
+  getPose(slot) {
+    const local = this._lookup.get(slot);
+    return local !== undefined ? this._poses[local] : null;
+  }
+
+  getTwist(slot) {
+    const local = this._lookup.get(slot);
+    return local !== undefined ? this._twists[local] : null;
+  }
+
+  acquire(pose = null, twist = null) {
+    if (this._freeStack.length === 0) return null;
+    const local = this._freeStack.pop();
+    this._active[local] = true;
+    this._poses[local] = pose;
+    this._twists[local] = twist;
+    this._activeCount++;
+    return this.slots[local];
+  }
+
+  release(slot) {
+    const local = this._lookup.get(slot);
+    if (local === undefined || !this._active[local]) return false;
+    this._active[local] = false;
+    this._poses[local] = null;
+    this._twists[local] = null;
+    this._activeCount--;
+    this._freeStack.push(local);
+    return true;
+  }
+
+  releaseAll() {
+    this._freeStack.length = 0;
+    for (let i = this.slots.length - 1; i >= 0; i--) {
+      this._active[i] = false;
+      this._poses[i] = null;
+      this._twists[i] = null;
+      this._freeStack.push(i);
+    }
+    this._activeCount = 0;
   }
 }

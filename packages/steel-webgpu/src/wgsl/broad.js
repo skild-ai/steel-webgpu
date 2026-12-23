@@ -79,6 +79,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let bi = i32(statF[SF_SHAPE + i * 7u].x);
   let bj = i32(statF[SF_SHAPE + j * 7u].x);
   if (bi == bj) { return; }
+  if (body_inactive(bi) || body_inactive(bj)) { return; }
   if (bi < 0 && bj < 0) { return; }
   // Bodies that no contact can move: static, immovable links and kinematic bodies.
   let fi = bi < 0 || body_kind(bi) == 3u || (body_flags(bi) & 1u) != 0u;

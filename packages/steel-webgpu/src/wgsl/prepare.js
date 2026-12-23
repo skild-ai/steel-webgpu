@@ -2122,6 +2122,7 @@ fn contact_pair(c: u32) -> u32 {
   return u32(i32(m.x) + 1) | (u32(i32(m.y) + 1) << 16u);
 }
 fn pair_asleep(a: i32, b: i32) -> bool {
+  if (body_inactive(a) || body_inactive(b)) { return true; }
 ${
   hasSleep
     ? `  let na = body_node(a); let nb = body_node(b);
