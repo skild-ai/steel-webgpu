@@ -364,7 +364,7 @@ describe('prepareWGSL & solveWGSL generation', () => {
   });
 
   it('only lets constant drives sleep when target history has been allocated', () => {
-    const C = legacyC({ SLEEP: 1, A_SLP_TGT: 5400 });
+    const C = legacyC({ SLEEP: 1, A_SLP_TGT: 5400, A_SLP_QD: 5410 });
     const prep = prepareWGSL(C);
     const sol = solveWGSL(C);
     assertCleanWGSL(prep);
@@ -373,8 +373,8 @@ describe('prepareWGSL & solveWGSL generation', () => {
     expect(prep).toContain('art[A_TGTV + d] != 0.0');
     expect(prep).toContain('art[A_JF + d] != 0.0');
     expect(sol).toContain('if (node_asleep(i32(NB + a))) { return; }');
-    // A creeping approach is not settled, and an applied joint force wakes any articulation.
-    expect(prep).toContain('left > 1e-3 * dr.y');
+    // A slow approach is not settled, and an applied joint force wakes any articulation.
+    expect(prep).toContain('!drives_settled(ai, art[A_SLP + n * 4u])');
     expect(prep).toContain('if (art[A_JF + d] != 0.0) { veto = true; }');
     const legacy = prepareWGSL(legacyC({ SLEEP: 1 }));
     expect(legacy).toContain('if (dr.y > 0.0 || dr.z > 0.0) { veto = true; }');

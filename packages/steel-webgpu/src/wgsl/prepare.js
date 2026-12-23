@@ -1054,7 +1054,50 @@ function prepareSleepWGSL(f) {
   const { hasArt, hasCables, hasDirectClos, hasSleep, sleepMotion } = f;
   if (!hasSleep) return '';
   return /* wgsl */ `
-fn uf_find(n: u32) -> u32 {
+${
+  f.stationaryDrives
+    ? `// Whether every position drive has at most 1e-3 (rad or m) of travel left. A slow approach stays below the speed
+// thresholds, so bound the travel by the drive's own oscillator, M a + c v + k x = 0. a is the mean acceleration
+// over the quiet window, M the inertia the joint moves with the joints below it locked.
+fn drives_settled(ai: vec4u, age: f32) -> bool {
+  let elapsed = max(age, P.dt);
+  let decide = age + 1.5 * P.dt >= F_SLEEP_TIME;
+  var inertia: array<f32, NDA>;
+  if (decide) {
+    for (var i = 0u; i < ai.y; i++) {
+      let b = link_body(ai.x + i);
+      let R = qmat(link_rot(ai.x + i));
+      let com = ld3(lo(ai.x + i) + L_COM);
+      var up = i32(ai.x + i);
+      while (up >= 0) {
+        let l = u32(up);
+        for (var j = 0u; j < link_ndof(l); j++) {
+          let s = mshift(ldS(l, j), com - ld3(lo(l) + L_COM));
+          let w = transpose(R) * s.a;
+          inertia[link_dof(l) + j - ai.z] += body_mass(b) * dot(s.l, s.l) + dot(w, body_inertia(b) * w);
+        }
+        up = link_parent(l);
+      }
+    }
+  }
+  var settled = true;
+  for (var d = ai.z; d < ai.z + ai.w; d++) {
+    let dr = dof_drive(d);
+    let v = art[A_QD + d];
+    if (decide && dr.y > 0.0) {
+      let k = dr.y + max(dof_spring(d).x, 0.0);
+      let m = inertia[d - ai.z] + dr.x;
+      let a = (v - art[A_SLP_QD + d]) / elapsed;
+      let travel = abs(v) * (dr.z + max(dof_passive(d).x, 0.0)) / k + length(vec2f(m * a / k, v * sqrt(m / k)));
+      if (!(travel <= 1e-3)) { settled = false; }
+    }
+    if (age == 0.0) { art[A_SLP_QD + d] = v; }
+  }
+  return settled;
+}
+`
+    : ''
+}fn uf_find(n: u32) -> u32 {
   var r = n;
   for (var k = 0u; k < NB + NA + ROD_NA; k++) {
     let p = atomicLoad(&sched[S_UF + r]);
@@ -1239,17 +1282,14 @@ ${
 ${
   f.stationaryDrives
     ? `      // A settled drive with a held position target acts as a passive spring. A changed target,
-      // a velocity target or a recorded path keeps it awake, and so does an approach that still has
-      // travel left: an overdamped drive creeps below the speed thresholds, with qd * kd / ke to go.
+      // a velocity target or a recorded path keeps it awake.
       for (var d = ai.z; d < ai.z + ai.w; d++) {
         let dr = dof_drive(d);
         let goal = art[A_TGT + d];
-        if (dr.y > 0.0 || dr.z > 0.0) {
-          let left = abs(art[A_QD + d]) * (dr.z + max(dof_passive(d).x, 0.0));
-          if (P.driven > 0u || goal != art[A_SLP_TGT + d] || art[A_TGTV + d] != 0.0 || (dr.y > 0.0 && left > 1e-3 * dr.y)) { veto = true; }
-        }
+        if ((dr.y > 0.0 || dr.z > 0.0) && (P.driven > 0u || goal != art[A_SLP_TGT + d] || art[A_TGTV + d] != 0.0)) { veto = true; }
         art[A_SLP_TGT + d] = goal;
-      }`
+      }
+      if (art[A_SLP + n * 4u + 1u] < 0.5 && !drives_settled(ai, art[A_SLP + n * 4u])) { veto = true; }`
     : '      for (var d = ai.z; d < ai.z + ai.w; d++) { let dr = dof_drive(d); if (dr.y > 0.0 || dr.z > 0.0) { veto = true; } }'
 }
       for (var d = ai.z; d < ai.z + ai.w; d++) { if (art[A_JF + d] != 0.0) { veto = true; } }

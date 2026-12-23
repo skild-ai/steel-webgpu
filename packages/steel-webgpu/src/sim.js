@@ -855,7 +855,7 @@ export class Sim {
     }
     // Track held targets in the checkpointed state. Built-in controllers
     // can rewrite commands after sleep evaluation and must remain awake.
-    if (SV.enable_sleeping && SV.sleep_stationary_drives && ND && !ctrlKind) aEntries.push(['A_SLP_TGT', ND]);
+    if (SV.enable_sleeping && SV.sleep_stationary_drives && ND && !ctrlKind) aEntries.push(['A_SLP_TGT', ND], ['A_SLP_QD', ND]);
     // A brake is a held control, distinct from passive joint friction.
     // Its value and wake history travel with the other articulation state.
     if (this.opts.jointBrakes && ND) {
