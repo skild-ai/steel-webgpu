@@ -234,6 +234,22 @@ fn inv_spd(D: ptr<function, array<f32, 36>>, n: u32) -> array<f32, 36> {
   return Di;
 }
 
+// Drive torque on a reused factorization, whose D holds this drive's gains only if it was unsaturated then (A_DRV).
+// Otherwise the implicit step's torque goes in explicitly. m is the dof's inertia without the drive.
+fn reused_drive_torque(d: u32, qi: u32, m: f32, dt: f32) -> f32 {
+  let dr = dof_drive(d);
+  let driveK = dt * dt * dr.y + dt * dr.z;
+  if (DRIVE_ROWS != 0u || !(dr.y > 0.0 || dr.z > 0.0) || driveK <= 0.0) { return 0.0; }
+  let qd = art[A_QD + d];
+  let err = art[A_TGT + d] - art[A_Q + qi];
+  let tv = art[A_TGTV + d];
+  let qdn = (max(m, 1e-9) * qd + dt * (dr.y * err + dr.z * tv)) / (max(m, 1e-9) + driveK);
+  let ti = dr.y * (err - dt * qdn) + dr.z * (tv - qdn);
+  if (dr.w > 0.0 && abs(ti) > dr.w) { return clamp(ti, -dr.w, dr.w); }
+  if (art[A_DRV + d] > 0.5) { return ti; }
+  return dr.y * (err - dt * qd) + dr.z * (tv - qd);
+}
+
 // Factor: articulated inertias, U, D^-1 (implicit drives in D) and the free velocity qd_hat.
 // When refresh_mass is false (massMatrixInterval > 1), reuses stored L_IA (I^a), L_U, and L_DI
 // and runs only the O(N) bias-force and unconstrained-acceleration passes.
@@ -337,19 +353,7 @@ fn art_factor(a: u32) {
       if (!refresh_mass) {
         let di0 = art[L + L_DI];
         let U0 = ldU(l, 0u);
-        if (DRIVE_ROWS == 0u && (dr.y > 0.0 || dr.z > 0.0)) {
-          let q = art[A_Q + link_qs(l)]; let qd = art[A_QD + d];
-          let err = art[A_TGT + d] - q;
-          let tv = art[A_TGTV + d];
-          let m = max(1.0 / max(di0, 1e-12) - art_dt * art_dt * dr.y - art_dt * dr.z, 1e-9);
-          let qdn = (m * qd + art_dt * (dr.y * err + dr.z * tv)) / (m + art_dt * dr.z + art_dt * art_dt * dr.y);
-          let ti = dr.y * (err - art_dt * qdn) + dr.z * (tv - qdn);
-          if (abs(ti) <= dr.w || dr.w <= 0.0) {
-            tau += dr.y * err - art_dt * dr.y * qd + dr.z * (tv - qd);
-          } else {
-            tau += clamp(ti, -dr.w, dr.w);
-          }
-        }
+        tau += reused_drive_torque(d, link_qs(l), sdot(S0, U0) + dr.x + art_dt * damp, art_dt);
         let u0 = tau - sdot(S0, pA);
         art[L + L_UU] = u0;
         if (par < 0) { continue; }
@@ -379,7 +383,9 @@ fn art_factor(a: u32) {
           let m = max(d0, 1e-9);
           let qdn = (m * qd + art_dt * (dr.y * err + dr.z * tv)) / (m + driveK);
           let ti = dr.y * (err - art_dt * qdn) + dr.z * (tv - qdn);
-          if (abs(ti) <= dr.w || dr.w <= 0.0) {
+          let saturated = dr.w > 0.0 && abs(ti) > dr.w;
+          art[A_DRV + d] = select(0.0, 1.0, saturated);
+          if (!saturated) {
             d0 += driveK;
             tau += dr.y * err - art_dt * dr.y * qd + dr.z * (tv - qd);
           } else {
@@ -413,23 +419,11 @@ fn art_factor(a: u32) {
       for (var r = 0u; r < n; r++) {
         let d = link_dof(l) + r;
         let dr = dof_drive(d);
-        let damp = dof_passive(d).x;
+        let damp = max(dof_passive(d).x, 0.0);
         var tau = -damp * art[A_QD + d] + art[A_JF + d];
         let sp = dof_spring(d);
         if (sp.x != 0.0) { tau += sp.x * (sp.y - art[A_Q + link_qs(l) + r]); }
-        if (DRIVE_ROWS == 0u && (dr.y > 0.0 || dr.z > 0.0)) {
-          let q = art[A_Q + link_qs(l) + r]; let qd = art[A_QD + d];
-          let err = art[A_TGT + d] - q;
-          let tv = art[A_TGTV + d];
-          let m = max(1.0 / max(ldDI(l, r, r), 1e-12) - art_dt * art_dt * dr.y - art_dt * dr.z, 1e-9);
-          let qdn = (m * qd + art_dt * (dr.y * err + dr.z * tv)) / (m + art_dt * dr.z + art_dt * art_dt * dr.y);
-          let ti = dr.y * (err - art_dt * qdn) + dr.z * (tv - qdn);
-          if (abs(ti) <= dr.w || dr.w <= 0.0) {
-            tau += dr.y * err - art_dt * dr.y * qd + dr.z * (tv - qd);
-          } else {
-            tau += clamp(ti, -dr.w, dr.w);
-          }
-        }
+        tau += reused_drive_torque(d, link_qs(l) + r, sdot(ldS(l, r), ldU(l, r)) + dr.x + art_dt * damp, art_dt);
         u[r] = tau - sdot(ldS(l, r), pA);
         art[L + L_UU + r] = u[r];
       }
@@ -484,7 +478,9 @@ fn art_factor(a: u32) {
           let m = max(D[r * JM + r], 1e-9);
           let qdn = (m * qd + art_dt * (dr.y * err + dr.z * tv)) / (m + driveK);
           let ti = dr.y * (err - art_dt * qdn) + dr.z * (tv - qdn);
-          if (abs(ti) <= dr.w || dr.w <= 0.0) {
+          let saturated = dr.w > 0.0 && abs(ti) > dr.w;
+          art[A_DRV + d] = select(0.0, 1.0, saturated);
+          if (!saturated) {
             D[r * JM + r] += driveK;
             tau += dr.y * err - art_dt * dr.y * qd + dr.z * (tv - qd);
           } else {

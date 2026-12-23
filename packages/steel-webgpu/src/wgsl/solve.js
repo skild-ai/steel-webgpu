@@ -2519,6 +2519,7 @@ ${
       hasPrepAmort
         ? `  let prep_frozen = (P.amort.x & 16u) != 0u;
   if (prep_frozen) {
+    workgroupBarrier();  // aqd is filled by every thread and read below
     for (var b = tid; b < NB; b += WG) {
       if (body_kind(i32(b)) == 1u) {
         tw[b * 2u] = vel[b * 2u];
@@ -2652,7 +2653,7 @@ ${hasImp ? '    imp[b * 2u] = vec4f(0.0); imp[b * 2u + 1u] = vec4f(0.0);\n' : ''
 ${
   hasArt
     ? `  for (var i = tid; i < 2u * ND; i += WG) { art[A_LIM + i] = 0.0; }
-  for (var i = tid; i < ND; i += WG) { art[A_FRIC + i] = 0.0; art[A_DRV + i] = 0.0; }
+  for (var i = tid; i < ND; i += WG) { art[A_FRIC + i] = 0.0; if (DRIVE_ROWS == 1u) { art[A_DRV + i] = 0.0; } }
 `
     : ''
 }  // Slot table: each scheduled row with its unit and bodies, one load per row in the sweeps.

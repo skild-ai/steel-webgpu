@@ -58,7 +58,7 @@ Three `Sim.create` options trade accuracy for speed. All default to 1, which doe
 | --- | --- |
 | `collisionInterval` | Detects contacts every this many substeps, or once per `'frame'`; contacts follow the bodies in between |
 | `prepareInterval` | Rebuilds the constraint rows every this many substeps, at most `collisionInterval` |
-| `massMatrixInterval` | Factors articulation mass matrices every this many prepare passes |
+| `massMatrixInterval` | Factors articulation mass matrices every this many substeps, or at the next `prepareInterval` rebuild after that |
 
 Between rebuilds the constraint rows keep their directions and lever arms, so tall or thin stacks need a small
 `prepareInterval`: the `card_house` scene stands at 2 and falls at 3.

@@ -734,13 +734,9 @@ export class Sim {
     if (fmode < 0) throw new Error(`friction_mode ${SV.friction_mode} is not supported`);
     const driveMode = SV.drive_mode ?? 'augmented';
     if (!['augmented', 'scaled', 'rows'].includes(driveMode)) throw new Error(`drive_mode ${SV.drive_mode} is not supported`);
-    if (driveMode === 'scaled' && (SV.update_mass_matrix_interval ?? 1) !== 1) {
-      throw new Error('drive_mode="scaled" requires update_mass_matrix_interval=1');
-    }
     if (!['contact', 'longest_first'].includes(SV.propagation_color_order ?? 'contact')) throw new Error(`propagation_color_order ${SV.propagation_color_order} is not supported`);
     // Steel options the port does not take, at anything but their defaults.
-    for (const [k, def] of [['enable_bilateral_preelimination', false],
-      ['update_mass_matrix_interval', 1], ['contact_surface_normal_velocity', false]]) {
+    for (const [k, def] of [['enable_bilateral_preelimination', false], ['contact_surface_normal_velocity', false]]) {
       if (SV[k] !== undefined && SV[k] !== def) throw new Error(`${k}=${SV[k]} is not supported`);
     }
     if (SV.propagation_same_articulation_rows !== undefined && SV.propagation_same_articulation_rows !== false && !hasCables) {
@@ -848,7 +844,7 @@ export class Sim {
     const Sd = {};
     let so = 0;
     for (const [k, n] of [['S_HKEY', UH], ['S_HCNT', UH], ['S_SLOT2U', UH], ['S_CSLOT', MAXC], ['S_CLOCAL', MAXC],
-      ['S_USIZE_TMP', MAXU], ['S_UKEY', MAXU], ['S_USIZE', MAXU], ['S_USTART', MAXU + 1], ['S_CSTART', ncolw * 32 + 2], ['S_META', 9], ['S_CORDER', MAXC], ['S_RK0', MAXC], ['S_RK1', MAXC], ['S_RK2', MAXC], ['S_KEPT', MAXC], ['S_OSTART', MAXU], ['S_LEAD', MAXC], ['S_SLOT', MAXC * 26], ['S_ROWOF', MAXC], ['S_RUNIT', MAXC], ['S_PCOL', MAXC], ['S_PORD', MAXC], ['S_UTC', MAXU], ['S_UTP', MAXU], ['S_UF', NB + NA + rodNa], ['S_UFF', NB + NA + rodNa],
+      ['S_USIZE_TMP', MAXU], ['S_UKEY', MAXU], ['S_USIZE', MAXU], ['S_USTART', MAXU + 1], ['S_CSTART', ncolw * 32 + 2], ['S_META', 10], ['S_CORDER', MAXC], ['S_RK0', MAXC], ['S_RK1', MAXC], ['S_RK2', MAXC], ['S_KEPT', MAXC], ['S_OSTART', MAXU], ['S_LEAD', MAXC], ['S_SLOT', MAXC * 26], ['S_ROWOF', MAXC], ['S_RUNIT', MAXC], ['S_PCOL', MAXC], ['S_PORD', MAXC], ['S_UTC', MAXU], ['S_UTP', MAXU], ['S_UF', NB + NA + rodNa], ['S_UFF', NB + NA + rodNa],
       ['S_RCON', MAXC], ['S_WWIN', WH], ['S_UWOFF', UH], ['S_WALK', MAXC], ['S_WSLOT', MAXC + MAXDENSE],
       ['S_RHT', RH], ['S_SHCNT', NBP * NBATCH], ['S_SHLIST', NBP], ['S_SHACC', NBP * 12],
       ['S_LINKHIT', NBP],
@@ -955,7 +951,7 @@ export class Sim {
       SLEEP_MOTION: sleepMotion > 0 ? 1 : 0, F_SLEEP_MOTION: sleepMotion > 0 ? sleepMotion : 0.005,
       CONV_EPS_ON: convEps > 0 ? 1 : 0, F_CONV_EPS: convEps,
       HERTZ: contactHertz > 0 ? 1 : 0, F_CONTACT_HERTZ: contactHertz, F_CONTACT_DAMPING: contactDampingRatio,
-      SAMPLE_SUBSTEPS: 1,
+      SAMPLE_SUBSTEPS: amort.collisionInterval,
       SPARSE_TORS: sparseTors ? 1 : 0, MAXTORS,
       HAS_HULL_ADJ: shapes.some((s) => s.hull && !s.plane && !(s.mesh && s.sdf) && !(s.prim?.kind > 0) && s.hull.nv > 32) ? 1 : 0,
       HAS_LARGE_HULL: shapes.some((s) => s.hull && !s.plane && !(s.mesh && s.sdf) && !(s.prim?.kind > 0) && s.hull.nv > 16) ? 1 : 0,
@@ -1346,7 +1342,7 @@ export class Sim {
     q.writeBuffer(this.buffers.counters, 0, new Uint32Array(16));
     q.writeBuffer(this.buffers.stats, 0, new Uint32Array(16));
     this.phase = 0; this.time = 0; this.frame = 0; this.substepCount = 0;
-    this.prepareCount = 0; this.prepBlockCount = 0; this._lastMassDt = -1;
+    this.prepBlockCount = 0; this.lastMass = null;
     this.tapeSteps = 0;
     this.tapeOverflowed = false;
     this.tapeMassSnaps = [];
@@ -1446,6 +1442,12 @@ export class Sim {
     this.phase += 1 / this.scene.json.fps;
   }
 
+  // Whether this prepare factors the mass matrix again: nMass substeps have passed, or its inputs changed.
+  massStale(nMass, dt) {
+    const m = this.lastMass;
+    return !m || this.substepCount - m.substep >= nMass || m.dt !== dt || m.epoch !== this.massEpoch;
+  }
+
   // Encode one 60 Hz frame (all substeps) into the encoder.
   encodeFrame(enc, timestamps = false) {
     const pass = enc.beginComputePass(timestamps && this.hasTimestamps
@@ -1464,13 +1466,10 @@ export class Sim {
       const prepFrozen = !prepFirst;
       const detectNext = s + 1 === substeps || (s + 1) % nCol === 0;
       const artDt = dt * blockLen;
-      const refreshMass = doPrepare && (this.prepareCount % nMass === 0 || this._lastMassDt !== artDt);
-      const prepFlags = (doCollision ? 1 : 0) | (refreshMass ? 2 : 0) | (prepFirst ? 4 : 0) | (prepLast ? 8 : 0) | (prepFrozen ? 16 : 0) | (detectNext ? 32 : 0);
+      const refreshMass = doPrepare && this.massStale(nMass, artDt);
+      const prepFlags = (doCollision ? 1 : 0) | (refreshMass ? 2 : 0) | (prepFirst ? 4 : 0) | (prepFrozen ? 16 : 0) | (detectNext ? 32 : 0);
       const parity = this.prepBlockCount % 2;
-      if (doPrepare) {
-        this.prepareCount++;
-        if (refreshMass) this._lastMassDt = artDt;
-      }
+      if (refreshMass) this.lastMass = { substep: this.substepCount, dt: artDt, epoch: this.massEpoch };
       const pg = this.nextSubstep(s, { prepFlags, blockLen, colInterval: nCol, parity });
       const captureThisStep = this.differentiable && this.diffPipes && this.tapeSteps < this.tapeLayout.constants.TAPE_MAX_STEPS;
       let tapeTc = null;

@@ -637,6 +637,25 @@ describe('prepareWGSL & solveWGSL generation', () => {
     expect(sStages[1].code).toContain('if (use_vmean)');
   });
 
+  it('factors the mass matrix every massMatrixInterval substeps, and when its inputs change', () => {
+    const stale = (substepCount: number, interval: number, dt = 1, massEpoch = 0, lastMass: object | null = { substep: 4, dt: 1, epoch: 0 }) =>
+      (Sim.prototype as any).massStale.call({ substepCount, massEpoch, lastMass }, interval, dt);
+    expect(stale(6, 4)).toBe(false);
+    expect(stale(8, 4)).toBe(true);
+    expect(stale(10, 4)).toBe(true);
+    expect(stale(6, 4, 2)).toBe(true);
+    expect(stale(6, 4, 1, 1)).toBe(true);
+    expect(stale(0, 4, 1, 0, null)).toBe(true);
+  });
+
+  it('adds loop and mimic rows to the contact rows of the last schedule, not to the last total', () => {
+    const stages = prepareSplitStages(legacyC({ S_LINKHIT: 27000, HAS_FREE_BODIES: 1, NMIMIC: 1, SF_MIMIC: 0 }));
+    const code = (name: string) => stages.find((st) => st.name === name)!.code;
+    expect(code('prepareSched')).toContain('atomicStore(&sched[S_META + 9u], wscan[WG - 1u] >> 16u)');
+    expect(code('prepareRows')).toContain('let ndc = atomicLoad(&sched[S_META + 9u]);');
+    expect(code('prepareRows')).not.toContain('atomicLoad(&sched[S_META + 3u])');
+  });
+
   it('keeps the prepareSched early return uniform when sleeping is on', () => {
     const sched = prepareSplitStages(legacyC({ S_LINKHIT: 27000, HAS_FREE_BODIES: 1, SLEEP: 1 })).find((st) => st.name === 'prepareSched')!.code;
     expect(sched).toContain('let sleep_changed = workgroupUniformLoad(&wsleep_changed) != 0u;');

@@ -1375,6 +1375,7 @@ ${
     let s = (atomicLoad(&sched[S_UFF + atomicLoad(&sched[S_UF + n])]) & 4u) == 0u;
     art[A_SLP + n * 4u + 1u] = select(0.0, 1.0, s);
     if (s) { atomicAdd(&sched[S_META + 5u], 1u); }
+    if (s != was_s) { atomicStore(&sched[S_META + 8u], 1u); }
 ${
   hasCables
     ? `    if (n >= NB + NA) {
@@ -2233,10 +2234,7 @@ fn main(@builtin(local_invocation_index) tid: u32) {
   }
   let wbase = (1u - P.parity) * WH;
   for (var i = tid; i < WH; i += WG) { atomicStore(&warm[wbase + i], 0u); atomicStore(&sched[S_WWIN + i], 0u); }
-${hasPatch ? '  for (var i = tid; i < AH; i += WG) { atomicStore(&warm[AK + (1u - P.parity) * AH + i], 0u); }\n' : ''}${
-      hasSleep ? '  let prev_asleep = atomicLoad(&sched[S_META + 5u]);\n' : ''
-    }  if (tid == 0u) {
-    if (reschedule) { atomicStore(&sched[S_META + 3u], 0u); }
+${hasPatch ? '  for (var i = tid; i < AH; i += WG) { atomicStore(&warm[AK + (1u - P.parity) * AH + i], 0u); }\n' : ''}  if (tid == 0u) {
     atomicStore(&sched[S_META + 5u], 0u);
     atomicStore(&sched[S_META + 6u], 0u);
     atomicStore(&sched[S_META + 8u], 0u);
@@ -2245,10 +2243,6 @@ ${
   hasSleep
     ? `  storageBarrier(); workgroupBarrier();
   sleep_islands(tid);
-  storageBarrier(); workgroupBarrier();
-  if (tid == 0u && atomicLoad(&sched[S_META + 5u]) != prev_asleep) {
-    atomicStore(&sched[S_META + 8u], 1u);
-  }
 `
     : ''
 }  storageBarrier(); workgroupBarrier();
@@ -2396,7 +2390,6 @@ ${hasSleep ? '  if (tid == 0u) { wsleep_changed = atomicLoad(&sched[S_META + 8u]
   if (!force_sched && sleep_changed) {
     for (var i = tid; i < UH; i += WG) { atomicStore(&sched[S_HKEY + i], 0u); atomicStore(&sched[S_HCNT + i], 0u); }
     for (var i = tid; i < NBP; i += WG) { atomicStore(&sched[S_LINKHIT + i], 0u); }
-    if (tid == 0u) { atomicStore(&sched[S_META + 3u], 0u); }
     storageBarrier(); workgroupBarrier();
   }
   for (var i = tid; i < NBP * NCOLW; i += WG) { wmask[i] = 0u; }
@@ -2437,7 +2430,7 @@ ${
 ${
   hasDense
     ? `  var dslot = (wscan[tid] >> 16u) - dn;
-  if (tid == 0u) { atomicStore(&sched[S_META + 3u], wscan[WG - 1u] >> 16u); }
+  if (tid == 0u) { atomicStore(&sched[S_META + 9u], wscan[WG - 1u] >> 16u); }
 `
     : ''
 }  var run0 = c_lo;
@@ -3108,7 +3101,8 @@ ${
 }  }
 ${
   hasDense
-    ? `  let ndc = atomicLoad(&sched[S_META + 3u]);
+    ? `  // Contact rows (S_META + 9) last until the next schedule; loop and mimic rows are added to them every prepare.
+  let ndc = atomicLoad(&sched[S_META + 9u]);
   var nloop_rows = 0u;
 ${hasLoops ? '  for (var k = 0u; k < NLOOP; k++) { nloop_rows += select(1u, 2u, statF[SF_LOOP + k * 5u].w > 0.5); }\n' : ''}  workgroupBarrier();
   if (tid == 0u) { atomicStore(&sched[S_META + 3u], ndc + nloop_rows + NMIMIC); }

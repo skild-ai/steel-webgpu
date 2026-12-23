@@ -40,7 +40,10 @@ export interface SimOptions {
    * Creating a Sim throws when the scene uses something an interval above 1 does not support.
    */
   collisionInterval?: number | 'frame';
-  /** Factor articulation mass matrices every this many prepare passes (default 1). */
+  /**
+   * Factor articulation mass matrices every this many substeps (default 1), or at the next `prepareInterval` rebuild
+   * after that. `setBodyMassProperties` always takes effect at the next rebuild.
+   */
   massMatrixInterval?: number;
   /**
    * Rebuild the constraint rows every this many substeps, at most `collisionInterval` (default 1). Substeps in between
