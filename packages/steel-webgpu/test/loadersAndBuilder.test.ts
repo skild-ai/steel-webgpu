@@ -150,6 +150,62 @@ describe('MJCF actuator gearing', () => {
   });
 });
 
+describe('MJCF actuator force limits', () => {
+  // Loads one hinge driven by one actuator, and returns the dof's effortLimit and the actuator's forceRange.
+  async function limits(defaults: string, actuator: string, { joint = '', compiler = '' } = {}) {
+    const b = new SceneBuilder();
+    const res = await loadMJCF(
+      b,
+      `<mujoco>
+        <compiler ${compiler}/>
+        <default>${defaults}</default>
+        <worldbody>
+          <body><joint name="j" type="hinge" axis="0 0 1" ${joint}/><geom type="sphere" size="0.1" mass="1"/></body>
+        </worldbody>
+        <actuator>${actuator}</actuator>
+      </mujoco>`,
+    );
+    const J = b.finalize().json.joints as Record<string, number[]>;
+    return { effort: J.effort[b.jointDof(res.joints.get('j')!)], forceRange: res.actuators?.[0]?.forceRange };
+  }
+  const servo = '<default class="servo"><position kp="10" forcerange="-3.35 3.35"/></default>';
+
+  test('reads forcerange from the default class, as from the actuator itself', async () => {
+    const limited = { effort: 3.35, forceRange: [-3.35, 3.35] };
+    expect(await limits(servo, '<position joint="j" class="servo"/>')).toEqual(limited);
+    expect(await limits('', '<position joint="j" kp="10" forcerange="-3.35 3.35"/>')).toEqual(limited);
+    // The main class, a parent class, and a default written by another actuator element.
+    expect(await limits('<position forcerange="-3.35 3.35"/>', '<position joint="j"/>')).toEqual(limited);
+    const nested = '<default class="a"><position forcerange="-3.35 3.35"/><default class="b"><position kp="5"/></default></default>';
+    expect(await limits(nested, '<position joint="j" class="b"/>')).toEqual(limited);
+    const general = '<default class="g"><general forcerange="-3.35 3.35"/></default>';
+    for (const tag of ['position', 'velocity', 'motor']) expect(await limits(general, `<${tag} joint="j" class="g"/>`)).toEqual(limited);
+  });
+
+  test('an actuator overrides its class, and gear scales the class range', async () => {
+    expect((await limits(servo, '<position joint="j" class="servo" forcerange="-3.5 1"/>')).effort).toBe(3.5);
+    expect((await limits(servo, '<position joint="j" class="servo" gear="-2"/>')).effort).toBeCloseTo(6.7, 12);
+  });
+
+  test('forcelimited and autolimits decide whether a class range applies', async () => {
+    const unlimited = { effort: 1e6, forceRange: null };
+    const off = '<default class="off"><position forcelimited="false" forcerange="-3 3"/></default>';
+    expect(await limits(servo, '<position joint="j" class="servo" forcelimited="false"/>')).toEqual(unlimited);
+    expect(await limits(off, '<position joint="j" class="off"/>')).toEqual(unlimited);
+    expect((await limits(off, '<position joint="j" class="off" forcelimited="true"/>')).effort).toBe(3);
+    const manual = { compiler: 'autolimits="false"' };
+    expect(await limits(servo, '<position joint="j" class="servo"/>', manual)).toEqual(unlimited);
+    expect((await limits(servo, '<position joint="j" class="servo" forcelimited="true"/>', manual)).effort).toBe(3.35);
+    expect(await limits('', '<position joint="j"/>')).toEqual(unlimited);
+  });
+
+  test('the tighter of forcerange and the joint actuatorfrcrange wins', async () => {
+    const position = '<position joint="j" class="servo"/>';
+    expect((await limits(servo, position, { joint: 'actuatorfrcrange="-2 2"' })).effort).toBe(2);
+    expect((await limits(servo, position, { joint: 'actuatorfrcrange="-9 9"' })).effort).toBe(3.35);
+  });
+});
+
 describe('MJCF inertiafromgeom="false" across welded bodies', () => {
   const inertiaTag = '<inertial pos="0 0 0" mass="5" diaginertia=".02 .03 .04"/>';
   const makeXml = (parentInertial: string, childInertial: string, joint = '') => `

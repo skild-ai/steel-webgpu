@@ -486,26 +486,28 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
   // An actuator element starts from its class's actuator. A shortcut (position, velocity, motor) reads its parameters
   // from the nearest class, its own first, whose actuator was written with the same shortcut or a fixed-gain general,
   // else from its documented defaults, as in MuJoCo's xml_shortcut.cc. A positive biasprm[2] is a dampratio.
+  // forcerange and forcelimited belong to every element alike, so they carry over whichever element wrote them.
   function writeActuator(slot, tag, a, cls) {
+    const force = { forcerange: a.forcerange ?? slot.forcerange, forcelimited: a.forcelimited ?? slot.forcelimited };
     if (tag === 'general') {
-      return { type: 'general', gaintype: a.gaintype ?? slot.gaintype, biastype: a.biastype ?? slot.biastype,
+      return { ...force, type: 'general', gaintype: a.gaintype ?? slot.gaintype, biastype: a.biastype ?? slot.biastype,
         gainprm: a.gainprm !== undefined ? nums(a.gainprm) : slot.gainprm, biasprm: a.biasprm !== undefined ? nums(a.biasprm) : slot.biasprm };
     }
-    if (tag === 'motor') return { ...MAIN_ACTUATOR, type: 'motor' };
+    if (tag === 'motor') return { ...MAIN_ACTUATOR, ...force, type: 'motor' };
     const reads = (x) => x.type === tag || (x.type === 'general' && x.gaintype === 'fixed');
     let src = reads(slot) ? slot : null;
     for (let c = classParent.get(cls); !src && c; c = classParent.get(c)) if (reads(actSlots.get(c))) src = actSlots.get(c);
     const g0 = src ? (src.gainprm[0] ?? 0) : 1, b2 = src ? (src.biasprm[2] ?? 0) : 0;
     if (tag === 'velocity') {
       const kv = a.kv !== undefined ? +a.kv : g0;
-      return { type: 'velocity', gaintype: 'fixed', biastype: 'affine', gainprm: [kv], biasprm: [0, 0, -kv] };
+      return { ...force, type: 'velocity', gaintype: 'fixed', biastype: 'affine', gainprm: [kv], biasprm: [0, 0, -kv] };
     }
     let kp = g0, kv = b2 < 0 ? -b2 : 0, dampratio = b2 > 0 ? b2 : 0, both = false;
     if (a.kp !== undefined) kp = +a.kp;
     if (a.kv !== undefined || a.dampratio !== undefined) {
       kv = +(a.kv ?? 0); dampratio = +(a.dampratio ?? 0); both = kv > 0 && dampratio > 0;
     }
-    return { type: 'position', gaintype: 'fixed', biastype: 'affine', gainprm: [kp], biasprm: [0, -kp, kv > 0 ? -kv : dampratio], both };
+    return { ...force, type: 'position', gaintype: 'fixed', biastype: 'affine', gainprm: [kp], biasprm: [0, -kp, kv > 0 ? -kv : dampratio], both };
   }
   for (const d of kids(doc, 'default')) readDefaults(d, classes.get('main'), null);
   const attrs = (el, cls) => {
@@ -627,7 +629,7 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
     for (const f of kids(el, 'frame')) await addGeoms(f, body, tmul(frame, pose(attrs(f, cls))), f.getAttribute('childclass') ?? cls, parts);
   };
 
-  const bodies = new Map(), joints = new Map(), dofOf = new Map(), jointRefs = new Map();
+  const bodies = new Map(), joints = new Map(), dofOf = new Map(), jointRefs = new Map(), jointEfforts = new Map();
   const MIN_VAL = 1e-15; // MuJoCo mjMINVAL
   // Returns whether this subtree supplies welded inertia to its parent (used when inertiafromgeom="false").
   const walk = async (el, parent, parentWorld, frame, cls) => {
@@ -665,7 +667,7 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
         }
         if (ja.stiffness !== undefined) cfg.springStiffness = +ja.stiffness;
         if (ja.springref !== undefined || ref !== 0) cfg.springRef = (linear ? +(ja.springref ?? 0) : ang(+(ja.springref ?? 0))) - ref;
-        if (ja.actuatorfrcrange) { const r = nums(ja.actuatorfrcrange); cfg.effortLimit = Math.max(Math.abs(r[0]), Math.abs(r[1])); }
+        if (ja.actuatorfrcrange) { const r = nums(ja.actuatorfrcrange); cfg.effortLimit = Math.max(Math.abs(r[0]), Math.abs(r[1])); if (ja.name) jointEfforts.set(ja.name, cfg.effortLimit); }
         return cfg;
       };
       let j;
@@ -730,10 +732,13 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
     if (!target) continue;
     const gear = nums(a.gear, [1])[0];
     const gainScale = gear * gear;
-    const fr = nums(a.forcerange, null);
-    const forceLimited = a.forcelimited === 'true' || (a.forcelimited !== 'false' && autoLimits && fr !== null);
+    const cls = a.class ?? 'main';
+    const s = writeActuator(actSlots.get(cls) ?? MAIN_ACTUATOR, act.tagName, a, cls);
+    const fr = nums(s.forcerange, null);
+    const forceLimited = s.forcelimited === 'true' || (s.forcelimited !== 'false' && autoLimits && fr !== null);
     const bound = forceLimited && fr ? Math.max(Math.abs(fr[0]), Math.abs(fr[1])) : null;
-    const jointBound = bound !== null && gear !== 0 ? Math.abs(gear) * bound : undefined;
+    // The joint's own actuatorfrcrange also holds, so the tighter of the two limits the drive.
+    const jointBound = bound !== null && gear !== 0 ? Math.min(Math.abs(gear) * bound, jointEfforts.get(a.joint) ?? Infinity) : undefined;
     const cr = nums(a.ctrlrange, null);
     const ctrlLimited = a.ctrllimited === 'true' || (a.ctrllimited !== 'false' && autoLimits && cr !== null);
     let controlRange = ctrlLimited && cr ? [cr[0], cr[1]] : null;
@@ -742,8 +747,6 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
       if (controlRange) controlRange = [controlRange[0] - gear * ref, controlRange[1] - gear * ref];
     }
 
-    const cls = a.class ?? 'main';
-    const s = writeActuator(actSlots.get(cls) ?? MAIN_ACTUATOR, act.tagName, a, cls);
     const kp = s.gainprm[0] ?? 0, b1 = s.biasprm[1] ?? 0, b2 = s.biasprm[2] ?? 0;
     if (s.both) console.warn(`MJCF position actuator on ${a.joint} sets both kv and dampratio; kv is used`);
     if (act.tagName === 'velocity') {
