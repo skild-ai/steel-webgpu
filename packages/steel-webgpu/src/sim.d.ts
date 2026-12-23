@@ -121,6 +121,12 @@ export declare class Sim {
   setBodyWrench(body: number, force: ArrayLike<number>, torque: ArrayLike<number>): void;
   setBodyPose(body: number, com: ArrayLike<number>, quat: ArrayLike<number>): void;
   setBodyTwist(body: number, twist: ArrayLike<number>): void;
+  /** Activate or deactivate a single body at runtime without rebuilding pipelines or resizing buffers. */
+  setBodyActive(body: number, active: boolean): void;
+  /** Activate or deactivate a single articulation (or free body when NA == 0) at runtime. */
+  setArticulationActive(artIdx: number, active: boolean): void;
+  /** Activate or deactivate all articulations (or free bodies when NA == 0) from a boolean/numeric mask. */
+  setArticulationActivity(activeMask: ArrayLike<boolean | number>): void;
   setBodyMassProperties(
     body: number,
     props?: { mass?: number; com?: ArrayLike<number>; inertia?: ArrayLike<number> },
@@ -142,4 +148,28 @@ export declare class Sim {
   /** Pose readback through a small staging-buffer pool; resolves with a copy. */
   readPosesPooled(): Promise<Float32Array>;
   stats(): Promise<SimStats>;
+}
+
+export interface TemplatePoolPose {
+  position: ArrayLike<number>;
+  rotation: ArrayLike<number>;
+}
+
+/**
+ * Pre-allocated slot pool for zero-allocation runtime spawning and recycling of
+ * articulation or body slots at 60+ FPS (Newton PR #6127 TemplatePool).
+ */
+export declare class TemplatePool {
+  constructor(slots: number | Iterable<number>);
+  readonly slots: readonly number[];
+  readonly capacity: number;
+  readonly activeCount: number;
+  readonly availableCount: number;
+  readonly activeMask: boolean[];
+  isActive(slot: number): boolean;
+  getPose(slot: number): TemplatePoolPose | ArrayLike<number> | null;
+  getTwist(slot: number): ArrayLike<number> | null;
+  acquire(pose?: TemplatePoolPose | ArrayLike<number> | null, twist?: ArrayLike<number> | null): number | null;
+  release(slot: number): boolean;
+  releaseAll(): void;
 }

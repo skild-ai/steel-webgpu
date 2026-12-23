@@ -1649,6 +1649,64 @@ export class Sim {
     this.device.queue.writeBuffer(this.buffers.vel, body * 32, new Float32Array([twist[0], twist[1], twist[2], 0, twist[3], twist[4], twist[5], 0]));
   }
 
+  // Runtime body/articulation activation (Newton PR #6127): toggle bit 3 (8) on body flags in statF
+  // without rebuilding pipelines or resizing GPU buffers.
+  setBodyActive(body, active) {
+    if (body < 0 || body >= this.NB) throw new Error(`body ${body} out of range [0, ${this.NB})`);
+    const want = !!active;
+    const flagIdx = (this.layout.SF.SF_BODY + body * 8) * 4 + 31;
+    const oldFlags = Math.round(this.statF[flagIdx]) >>> 0;
+    const newFlags = want ? oldFlags & ~8 : oldFlags | 8;
+    if (newFlags === oldFlags) return;
+    this.statF[flagIdx] = newFlags;
+    this.device.queue.writeBuffer(this.buffers.statF, flagIdx * 4, new Float32Array([newFlags]));
+    this.massEpoch++;
+    // Wake sleep state cleanly on activation/deactivation.
+    if (this.buffers.art && this.layout.A?.A_SLP !== undefined && this.C?.SLEEP === 1) {
+      const o = (this.layout.SF.SF_BODY + body * 8) * 4;
+      const kind = Math.round(this.statF[o + 1]);
+      const node = kind === 1 ? body : kind === 2 || kind === 3 ? this.NB + Math.round(this.statF[o + 2]) : -1;
+      if (node >= 0) {
+        this.device.queue.writeBuffer(this.buffers.art, (this.layout.A.A_SLP + node * 4) * 4, new Float32Array([0, 0]));
+      }
+    }
+    // Clear warm-start table so reactivated bodies do not inherit stale anchors/impulses.
+    if (this.buffers.warm && this.buffers.warm.size > 0) {
+      const zeros = new Uint32Array(Math.min(this.buffers.warm.size / 4, 65536));
+      for (let off = 0; off < this.buffers.warm.size; off += zeros.byteLength) {
+        const len = Math.min(zeros.byteLength, this.buffers.warm.size - off);
+        this.device.queue.writeBuffer(this.buffers.warm, off, zeros.buffer, 0, len);
+      }
+    }
+  }
+
+  setArticulationActive(artIdx, active) {
+    if (this.NA === 0) {
+      this.setBodyActive(artIdx, active);
+      return;
+    }
+    if (artIdx < 0 || artIdx >= this.NA) {
+      throw new Error(`articulation ${artIdx} out of range [0, ${this.NA})`);
+    }
+    for (let b = 0; b < this.NB; b++) {
+      const o = (this.layout.SF.SF_BODY + b * 8) * 4;
+      const kind = Math.round(this.statF[o + 1]);
+      if ((kind === 2 || kind === 3) && Math.round(this.statF[o + 2]) === artIdx) {
+        this.setBodyActive(b, active);
+      }
+    }
+  }
+
+  setArticulationActivity(activeMask) {
+    const expected = this.NA > 0 ? this.NA : this.NB;
+    if (!activeMask || activeMask.length !== expected) {
+      throw new Error(`setArticulationActivity expects length ${expected}, got ${activeMask?.length}`);
+    }
+    for (let i = 0; i < expected; i++) {
+      this.setArticulationActive(i, !!activeMask[i]);
+    }
+  }
+
   // Edit a body's mass, COM, and 3x3 inertia tensor between steps (PR #52 / 833d020).
   setBodyMassProperties(body, { mass, com, inertia } = {}) {
     if (body < 0 || body >= this.NB) throw new Error(`body ${body} out of range [0, ${this.NB})`);
@@ -1945,5 +2003,89 @@ export class Sim {
       out.gpuFrameMs = Number(t[1] - t[0]) / 1e6;
     }
     return out;
+  }
+}
+
+// Pre-allocated slot pool for zero-allocation runtime spawning and recycling of
+// articulation or body slots at 60+ FPS (Newton PR #6127 TemplatePool).
+export class TemplatePool {
+  constructor(slots) {
+    const list = typeof slots === 'number' ? Array.from({ length: slots }, (_, i) => i) : Array.from(slots);
+    this.slots = list;
+    this._freeStack = Array.from({ length: list.length }, (_, i) => list.length - 1 - i);
+    this._active = new Array(list.length).fill(false);
+    this._lookup = new Map();
+    for (let i = 0; i < list.length; i++) {
+      if (this._lookup.has(list[i])) {
+        throw new Error(`TemplatePool: duplicate slot index ${list[i]}`);
+      }
+      this._lookup.set(list[i], i);
+    }
+    this._poses = new Array(list.length).fill(null);
+    this._twists = new Array(list.length).fill(null);
+    this._activeCount = 0;
+  }
+
+  get capacity() {
+    return this.slots.length;
+  }
+
+  get activeCount() {
+    return this._activeCount;
+  }
+
+  get availableCount() {
+    return this.slots.length - this._activeCount;
+  }
+
+  get activeMask() {
+    return this._active.slice();
+  }
+
+  isActive(slot) {
+    const local = this._lookup.get(slot);
+    return local !== undefined && this._active[local];
+  }
+
+  getPose(slot) {
+    const local = this._lookup.get(slot);
+    return local !== undefined ? this._poses[local] : null;
+  }
+
+  getTwist(slot) {
+    const local = this._lookup.get(slot);
+    return local !== undefined ? this._twists[local] : null;
+  }
+
+  acquire(pose = null, twist = null) {
+    if (this._freeStack.length === 0) return null;
+    const local = this._freeStack.pop();
+    this._active[local] = true;
+    this._poses[local] = pose;
+    this._twists[local] = twist;
+    this._activeCount++;
+    return this.slots[local];
+  }
+
+  release(slot) {
+    const local = this._lookup.get(slot);
+    if (local === undefined || !this._active[local]) return false;
+    this._active[local] = false;
+    this._poses[local] = null;
+    this._twists[local] = null;
+    this._activeCount--;
+    this._freeStack.push(local);
+    return true;
+  }
+
+  releaseAll() {
+    this._freeStack.length = 0;
+    for (let i = this.slots.length - 1; i >= 0; i--) {
+      this._active[i] = false;
+      this._poses[i] = null;
+      this._twists[i] = null;
+      this._freeStack.push(i);
+    }
+    this._activeCount = 0;
   }
 }
