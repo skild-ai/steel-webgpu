@@ -1311,14 +1311,16 @@ export function backwardRolloutCPU(tapes, terminalGrad = {}, opts = {}) {
  * Per-step layout in `tapeF` (f32):
  *   - bodies: `maxBodies * 27` floats (pose, velocity, inverse mass or flags, wrench, pre-step orientation and spin)
  *   - dofs:   `maxDofs * 9` floats (q0, qd0, targetQ, kp, kd, targetQd, qw, flags, qd1)
- *   - rows:   `maxContacts * 3 * 16` floats per row (dir3, bias, rA3, diag, rB3, lambda, mu, reg, gap slope, pad)
+ *   - rows:   `maxRows * 22` floats (`maxRows = maxContacts * (angular ? 6 : 3)`, up to 6 rows per contact with
+ *             angular friction; per row: dir3, bias, rA3, diag, rB3, lambda, mu, reg, gap slope, flags, armA3, armB3)
  * Per-step layout in `tapeU` (u32):
  *   - header: 4 u32 (rowCount, activeCount, bodyCount, dofCount)
- *   - rowMeta: `maxContacts * 3 * 4` u32 (bodyA+1, bodyB+1, typeAndClass, parentAndPinch)
+ *   - rowMeta: `maxRows * 4` u32 (bodyA+1, bodyB+1, typeAndClass, parentAndPinch)
  * Adjoint workspace `adjointF` (f32):
  *   - per-DOF cotangents: `maxDofs * 6` (dq, dqd, dtau, dTargetQ, dTargetQd, scratch)
  *   - per-body wrench cotangents: `maxBodies * 6`
- *   - per-row cotangents & projection: `maxRows * 12` (z, speedBar, gLambda, scale, pImp0, pImp1, pSpd0, pSpd1, pLoad, reg, activeIdx, pad)
+ *   - per-row cotangents & projection: `maxRows * ADJ_ROW_STRIDE` (`12`, or `22` with angular friction:
+ *     z, speedBar, gLambda, scale, pImp0, pImp1, pSpd0, pSpd1, pLoad, reg, activeIdx, pad, plus angular terms)
  *   - row Jacobians and inverse-mass responses: two maxRows by maxDofs arrays
  *   - per-body pose cotangents and three per-step control gradients per DOF
  *   - dense active-set adjoint matrix workspace: `adjMaxActive * adjMaxActive` (up to 128x128)
