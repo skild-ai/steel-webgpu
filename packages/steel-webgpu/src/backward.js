@@ -1309,9 +1309,9 @@ export function backwardRolloutCPU(tapes, terminalGrad = {}, opts = {}) {
  * Compute GPU tape & adjoint buffer sizes and WGSL constants for `wgsl/backward.js`.
  *
  * Per-step layout in `tapeF` (f32):
- *   - bodies: `maxBodies * 14` floats (pose: pos3 + quat4 = 7, vel: lin3 + ang3 = 6, pad = 1)
- *   - dofs:   `maxDofs * 6` floats (q0, qd0, qd1, kp, kd, targetQ)
- *   - rows:   `maxContacts * 3 * 16` floats per row (dir3, bias, rA3, diag, rB3, lambda, mu, reg, speed, pad)
+ *   - bodies: `maxBodies * 27` floats (pose, velocity, inverse mass or flags, wrench, pre-step orientation and spin)
+ *   - dofs:   `maxDofs * 9` floats (q0, qd0, targetQ, kp, kd, targetQd, qw, flags, qd1)
+ *   - rows:   `maxContacts * 3 * 16` floats per row (dir3, bias, rA3, diag, rB3, lambda, mu, reg, gap slope, pad)
  * Per-step layout in `tapeU` (u32):
  *   - header: 4 u32 (rowCount, activeCount, bodyCount, dofCount)
  *   - rowMeta: `maxContacts * 3 * 4` u32 (bodyA+1, bodyB+1, typeAndClass, parentAndPinch)
@@ -1319,23 +1319,27 @@ export function backwardRolloutCPU(tapes, terminalGrad = {}, opts = {}) {
  *   - per-DOF cotangents: `maxDofs * 6` (dq, dqd, dtau, dTargetQ, dTargetQd, scratch)
  *   - per-body wrench cotangents: `maxBodies * 6`
  *   - per-row cotangents & projection: `maxRows * 12` (z, speedBar, gLambda, scale, pImp0, pImp1, pSpd0, pSpd1, pLoad, reg, activeIdx, pad)
- *   - dense active-set adjoint matrix workspace: `adjMaxActive * adjMaxActive` (default 64x64)
+ *   - row Jacobians and inverse-mass responses: two maxRows by maxDofs arrays
+ *   - per-body pose cotangents and three per-step control gradients per DOF
+ *   - dense active-set adjoint matrix workspace: `adjMaxActive * adjMaxActive` (up to 128x128)
  */
 export function tapeBufferLayout(
   maxSteps = 64,
   maxContacts = 256,
   maxDofs = 64,
   maxBodies = 64,
+  angular = false,
 ) {
   const steps = Math.max(1, maxSteps | 0);
   const contacts = Math.max(1, maxContacts | 0);
   const dofs = Math.max(1, maxDofs | 0);
   const bodies = Math.max(1, maxBodies | 0);
-  const maxRows = contacts * 3;
-  const adjMaxActive = Math.min(maxRows, 64);
+  const rowsPerContact = angular ? 6 : 3;
+  const maxRows = contacts * rowsPerContact;
+  const adjMaxActive = Math.min(maxRows, 128);
 
-  const TAPE_BODY_FLOATS = 14;
-  const TAPE_DOF_FLOATS = 8;
+  const TAPE_BODY_FLOATS = 27;
+  const TAPE_DOF_FLOATS = 9;
   const TAPE_ROW_FLOATS = 16;
 
   const TAPE_OFF_BODIES = 0;
@@ -1355,10 +1359,14 @@ export function tapeBufferLayout(
   const ADJ_OFF_SCRATCH = dofs * 5;
   const ADJ_OFF_WRENCH = dofs * 6;
   const ADJ_OFF_ROWS = ADJ_OFF_WRENCH + bodies * 6;
-  const ADJ_ROW_STRIDE = 12;
+  const ADJ_ROW_STRIDE = angular ? 22 : 12;
   const ADJ_OFF_MAT = ADJ_OFF_ROWS + maxRows * ADJ_ROW_STRIDE;
   const ADJ_OFF_OVERFLOW = ADJ_OFF_MAT + adjMaxActive * adjMaxActive + adjMaxActive * 4;
-  const ADJ_TOTAL_FLOATS = ADJ_OFF_OVERFLOW + 8;
+  const ADJ_OFF_J = ADJ_OFF_OVERFLOW + 8;
+  const ADJ_OFF_Y = ADJ_OFF_J + maxRows * dofs;
+  const ADJ_OFF_BODY_Q = ADJ_OFF_Y + maxRows * dofs;
+  const ADJ_OFF_HISTORY = ADJ_OFF_BODY_Q + bodies * 6;
+  const ADJ_TOTAL_FLOATS = ADJ_OFF_HISTORY + steps * dofs * 3;
 
   const tapeFCount = steps * TAPE_STEP_FLOATS;
   const tapeUCount = steps * TAPE_STEP_UINTS;
@@ -1372,6 +1380,7 @@ export function tapeBufferLayout(
     TAPE_MAX_STEPS: steps,
     TAPE_MAX_CONTACTS: contacts,
     TAPE_MAX_ROWS: maxRows,
+    TAPE_CONTACT_STRIDE: rowsPerContact,
     TAPE_MAX_DOFS: dofs,
     TAPE_MAX_BODIES: bodies,
     TAPE_BODY_FLOATS,
@@ -1396,6 +1405,7 @@ export function tapeBufferLayout(
     ADJ_ROW_STRIDE,
     ADJ_OFF_MAT,
     ADJ_OFF_OVERFLOW,
+    ADJ_OFF_J, ADJ_OFF_Y, ADJ_OFF_BODY_Q, ADJ_OFF_HISTORY,
     F_TAPE_SLIDE_EPS: BACKWARD_DEFAULTS.slideTol,
     F_TAPE_ACTIVE_EPS: BACKWARD_DEFAULTS.activeTol,
     F_TAPE_FALLBACK_REG: BACKWARD_DEFAULTS.fallbackReg,

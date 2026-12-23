@@ -1414,6 +1414,22 @@ describe('SceneBuilder cable compilation (world anchors, explicit frames, wake o
     expect(solveFull).toContain('if (kind == 2u)');
     const solveSplit = solveSplitStages(cfg, { rodHooks: hooks });
     expect(solveSplit[0].code).toContain('if (kind == 1u || kind == 2u)');
+
+    // A dynamic anchor takes the opposite impulse, sized with its own response, and stays awake.
+    expect(hooks).not.toContain('rod_s_react');
+    const reaction = { ...cfg, ROD_REACTION: 1, SLEEP: 1, A_ROD_CLOS_K: 1900 };
+    const reactionHooks = rodTreeSolveHooksWGSL(reaction);
+    expect(reactionHooks).toContain('resp = rod_s_clamp_matrix(');
+    expect(solveWGSL(reaction, { rodHooks: reactionHooks })).toContain('rod_s_react();');
+    const marked = 'if (anchor > 0u && body_kind(i32(anchor) - 1) == 2u)';
+    expect(prepareWGSL(reaction)).toContain(marked);
+    expect(
+      prepareSplitStages(reaction)
+        .map((stage) => stage.code)
+        .join(''),
+    ).toContain(marked);
+    expect(prepareWGSL(reaction)).toContain('Ropes with clamps never sleep');
+    expect(prepareWGSL(cfg)).not.toContain(marked);
   });
 
   test('compileRodTree preserves distinct shear/stretch stiffness, rest_q, and Dahl parameters', () => {

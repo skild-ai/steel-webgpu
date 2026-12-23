@@ -73,6 +73,16 @@ const PREPARE_DEFAULTS = {
   A_ROD_CHUNK: 0,
 };
 
+// A link that carries a cable clamp needs its response even without contacts.
+function markClampAnchors(C, slot) {
+  if (!C.ROD_REACTION) return '';
+  return `  for (var c = tid; c < ROD_NCLOS; c += WG) {
+    let anchor = statU[RU_CLOS + c * 4u + 3u];
+    if (anchor > 0u && body_kind(i32(anchor) - 1) == 2u) { atomicMax(&${slot}, 1u); }
+  }
+`;
+}
+
 function prepareFlags(C) {
   const hasArt = (C.NA ?? 1) > 0;
   const hasDirectClos = (C.DIRECT_CLOSURE ?? 0) === 1 && (C.NCLOS ?? 0) > 0;
@@ -1057,7 +1067,7 @@ ${
 }`;
 }
 
-function prepareSleepWGSL(f) {
+function prepareSleepWGSL(C, f) {
   const { hasArt, hasCables, hasDirectClos, hasSleep, sleepMotion } = f;
   if (!hasSleep) return '';
   return /* wgsl */ `
@@ -1317,7 +1327,19 @@ ${
   }
 `
     : ''
-}  storageBarrier(); workgroupBarrier();
+}${
+    C.ROD_REACTION
+      ? `  // Ropes with clamps never sleep, so neither may the bodies they pull on.
+  for (var c = tid; c < ROD_NCLOS; c += WG) {
+    let anchor = i32(statU[RU_CLOS + c * 4u + 3u]) - 1;
+    if (anchor < 0) { continue; }
+    let kind = body_kind(anchor);
+    if (kind == 1u) { atomicOr(&sched[S_UFF + atomicLoad(&sched[S_UF + u32(anchor)])], 2u); }
+    if (kind == 2u) { atomicOr(&sched[S_UFF + atomicLoad(&sched[S_UF + NB + u32(body_art(anchor))])], 2u); }
+  }
+`
+      : ''
+  }  storageBarrier(); workgroupBarrier();
   // Ages: reset in vetoed or unsupported islands; advance in quiet supported ones.
   for (var n = tid; n < NN; n += WG) {
     if (n < NB && body_kind(i32(n)) != 1u) { continue; }
@@ -2232,7 +2254,7 @@ fn uniform_atomic_load(tid: u32, p: ptr<workgroup, atomic<u32>>) -> u32 {
 }
 `
     : ''
-}${prepareSleepWGSL(f)}${prepareJumpRopeCtrlWGSL(f)}
+}${prepareSleepWGSL(C, f)}${prepareJumpRopeCtrlWGSL(f)}
 @compute @workgroup_size(PWG)
 fn main(@builtin(local_invocation_index) tid: u32) {
   let reschedule = (P.amort.x == 0u) || ((P.amort.x & 1u) != 0u);
@@ -2515,7 +2537,7 @@ ${
     if (a >= 0 && (body_kind(a) == 2u || (HAS_CABLES == 1u && body_kind(a) == 4u))) { atomicMax(&sched[S_LINKHIT + u32(a)], hit_val); }
     if (b >= 0 && (body_kind(b) == 2u || (HAS_CABLES == 1u && body_kind(b) == 4u))) { atomicMax(&sched[S_LINKHIT + u32(b)], hit_val); }
   }
-  storageBarrier(); workgroupBarrier();
+${markClampAnchors(C, 'sched[S_LINKHIT + anchor - 1u]')}  storageBarrier(); workgroupBarrier();
   let per = (uh_active + WG - 1u) / WG;
   var cnt = 0u; var csz = 0u;
   for (var k = 0u; k < per; k++) {
@@ -3486,7 +3508,7 @@ ${
 }
 `
         : ''
-    }${prepareSleepWGSL(f)}${
+    }${prepareSleepWGSL(C, f)}${
       hasLongestFirst
         ? `fn row_count(row: u32) -> u32 {
   let o = row * ROWS;
@@ -3751,7 +3773,7 @@ ${
     if (a >= 0 && (body_kind(a) == 2u || (HAS_CABLES == 1u && body_kind(a) == 4u))) { atomicMax(&wlinkhit[u32(a)], hit_val); }
     if (b >= 0 && (body_kind(b) == 2u || (HAS_CABLES == 1u && body_kind(b) == 4u))) { atomicMax(&wlinkhit[u32(b)], hit_val); }
   }
-  storageBarrier(); workgroupBarrier();
+${markClampAnchors(C, 'wlinkhit[anchor - 1u]')}  storageBarrier(); workgroupBarrier();
   // Phase 2: compact occupied slots into units.
   // One scan counts the units (low half) and their contacts (high half): each unit's offset in the
   // coloring walk (units in slot order, a unit's contacts together, as they arrive per pair).

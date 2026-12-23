@@ -775,7 +775,7 @@ export class Sim {
     const diffOn = !!this.opts.differentiable;
     const maxTapeSteps = this.opts.maxTapeSteps ?? 64;
     const maxTapeContacts = this.opts.maxTapeContacts ?? Math.min(MAXC, 1024);
-    const tapeLayout = diffOn ? tapeBufferLayout(maxTapeSteps, maxTapeContacts, Math.max(ND, 1), Math.max(NB, 1)) : null;
+    const tapeLayout = diffOn ? tapeBufferLayout(maxTapeSteps, maxTapeContacts, Math.max(ND, 1), Math.max(NB, 1), angOn) : null;
     if (tapeLayout) {
       const maxBind = this.device.limits.maxStorageBufferBindingSize;
       for (const [name, bytes] of [
@@ -899,7 +899,7 @@ export class Sim {
         ['A_ROD_ACC', rodTree.bodyCount * 48], ['A_ROD_TWIST', rodTree.bodyCount * 6], ['A_ROD_DAHL', rodTree.jointCount * 8],
         ['A_ROD_SLP', rodTree.articulationCount * 2], ['A_ROD_IMP', rodTree.bodyCount * 6],
         ['A_ROD_EXTRA', rodTree.bodyCount * 12], ['A_ROD_MAXJ', rodTree.articulationCount],
-        ['A_ROD_TOUCH', rodTree.articulationCount], ['A_ROD_CLOS', Math.max(rodTree.closures.length, 1) * 16],
+        ['A_ROD_TOUCH', rodTree.articulationCount], ['A_ROD_CLOS', Math.max(rodTree.closures.length, 1) * 16], ['A_ROD_CLOS_K', Math.max(rodTree.closures.length, 1) * 36],
         ['A_ROD_RESP', rodTree.bodyCount * 36], ['A_ROD_RESP_EXACT', rodTree.bodyCount * 36],
         ['A_ROD_ACT', rodTree.bodyCount], ['A_ROD_WGT', rodTree.bodyCount],
         ['A_ROD_CHUNK', Math.max(rodTree.chunkCount ?? 0, 1) * 36],
@@ -978,6 +978,7 @@ export class Sim {
       ...(tapeLayout ? tapeLayout.constants : {}),
       ...(rodTree ? {
         ROD_NA: rodTree.articulationCount, ROD_NJ: rodTree.jointCount, ROD_NB: rodTree.bodyCount,
+        ROD_REACTION: rodTree.closures.some((c) => c.anchorSceneBody >= 0 && [1, 2].includes(this.bodyKind[c.anchorSceneBody])) ? 1 : 0,
         ROD_ND: rodTree.dofCount, ROD_NC: rodTree.coordCount, ROD_NCLOS: rodTree.closures.length,
         ROD_NCHUNK: rodChunkCount, ROD_CHUNK_ON: rodChunkOn, ROD_CHUNK_LEVELS: rodChunkLevels, ROD_CHUNK_2LVL: rodChunk2Lvl, ROD_ALL_CHUNKED: rodChunkOn ? rodAllChunked : 0, ROD_PROP_INT: rodPropInt, ROD_SPLIT_SAME: rodSplitSame,
         ROD_ALL_SPATIAL: rodAllSpatial,
@@ -1315,6 +1316,11 @@ export class Sim {
         capBodies: mkPipe(capMod, capPL, 'tape_capture_bodies'),
         capDofs: mkPipe(capMod, capPL, 'tape_capture_dofs'),
         capRows: mkPipe(capMod, capPL, 'tape_capture_rows'),
+        prepareTree: mkPipe(adjMod, adjPL, 'backward_prepare_tree'),
+        rowsTree: mkPipe(adjMod, adjPL, 'backward_tree_rows'),
+        tangentTree: mkPipe(adjMod, adjPL, 'backward_tree_tangent'),
+        dynamicsBody: mkPipe(adjMod, adjPL, 'backward_dynamics_body'),
+        integrateBody: mkPipe(adjMod, adjPL, 'backward_integrate_body'),
         classify: mkPipe(adjMod, adjPL, 'backward_classify_rows'),
         solveAdj: mkPipe(adjMod, adjPL, 'backward_solve_adjoint'),
         pullDofs: mkPipe(adjMod, adjPL, 'backward_pullback_dofs'),
@@ -1528,13 +1534,13 @@ export class Sim {
         } else {
           this.dispatch(pass, 'prepare', pg);
         }
-        if (captureThisStep && this.ND > 0) {
+        if (captureThisStep) {
           const dp = this.diffPipes;
           pass.setBindGroup(0, dp.group0);
           pass.setBindGroup(1, pg);
           pass.setBindGroup(2, tapeTc.tapeGroup2);
           pass.setPipeline(dp.capDofs.pipeline);
-          pass.dispatchWorkgroups(Math.ceil(this.ND / 64));
+          pass.dispatchWorkgroups(Math.ceil(Math.max(1, this.NB, this.ND) / 64));
         }
         if (this.pipes.closureBuild) this.dispatch(pass, 'closureBuild', pg);
         if (this.pipes.closureSolve) this.dispatch(pass, 'closureSolve', pg);
@@ -1887,27 +1893,13 @@ export class Sim {
       throw new Error('Sim.backward(): inactive bodies/articulations are not yet supported in GPU backward; refusing to return unconstrained gradients');
     }
     const steps = Math.min(opts.steps ?? this.tapeSteps, this.tapeSteps);
-    if (this.ND > 0) {
-      const g = this.scene.json.gravity ?? [0, 0, 0];
-      if (Math.hypot(g[0] ?? 0, g[1] ?? 0, g[2] ?? 0) > 0) {
-        throw new Error('Sim.backward(): articulated GPU backward under non-zero gravity is not yet supported (missing pose-tangent gravity/inverse-dynamics adjoint terms)');
-      }
-      // The mass matrix is constant only for prismatic trees and for a lone revolute on a fixed base.
-      const links = this.links ?? [];
-      const rootOf = (i) => { while (links[i].parent >= 0) i = links[i].parent; return i; };
-      const moving = new Map();
-      links.forEach((l, i) => { if (l.type !== JT.FIXED) moving.set(rootOf(i), (moving.get(rootOf(i)) ?? 0) + 1); });
-      const rotational = links.map((l, i) => ({ l, i })).filter(({ l }) => l.type !== JT.PRISMATIC && l.type !== JT.FIXED);
-      if (rotational.some(({ l, i }) => l.type !== JT.REVOLUTE || moving.get(rootOf(i)) > 1)) {
-        throw new Error('Sim.backward(): articulated GPU backward with a pose-dependent mass matrix is not yet supported: a rotational joint must be the only moving joint on a fixed base (missing pose-tangent mass-matrix/Coriolis adjoint terms)');
-      }
-      if (steps > 1 && rotational.length > 0) {
-        throw new Error('Sim.backward(): multi-step articulated GPU backward with rotational joints is not yet supported');
-      }
-    }
+    if (!Number.isInteger(steps) || steps < 0) throw new RangeError('backward steps must be a non-negative integer');
     const tl = this.tapeLayout.constants;
     const adjFloats = this.tapeLayout.sizes.adjointFBytes / 4;
     const adjInit = new Float32Array(adjFloats);
+    if (terminalGrad.dBodyQ) {
+      for (let i = 0; i < this.NB * 6; i++) adjInit[tl.ADJ_OFF_BODY_Q + i] = terminalGrad.dBodyQ[i] ?? 0;
+    }
     if (terminalGrad.dBodyQd) {
       for (let b = 0; b < this.NB; b++) {
         const bo = tl.ADJ_OFF_WRENCH + b * 6;
@@ -1959,14 +1951,26 @@ export class Sim {
       pass.setBindGroup(0, dp.adjGroup0);
       pass.setBindGroup(1, pg);
       pass.setBindGroup(2, tc.adjGroup2);
+      pass.setPipeline(dp.integrateBody.pipeline);
+      pass.dispatchWorkgroups(Math.ceil(Math.max(1, this.NB) / 64));
+      if (this.NA > 0 && this.ND > 0) {
+        pass.setPipeline(dp.prepareTree.pipeline);
+        pass.dispatchWorkgroups(Math.ceil(this.NA / 32));
+        pass.setPipeline(dp.rowsTree.pipeline);
+        pass.dispatchWorkgroups(Math.ceil(tl.TAPE_MAX_ROWS / 32), this.NA);
+      }
       pass.setPipeline(dp.classify.pipeline);
       pass.dispatchWorkgroups(Math.ceil(tl.TAPE_MAX_ROWS / 64));
       pass.setPipeline(dp.solveAdj.pipeline);
       pass.dispatchWorkgroups(1);
       if (this.NA > 0 && this.ND > 0) {
         pass.setPipeline(dp.pullDofs.pipeline);
-        pass.dispatchWorkgroups(Math.ceil(this.NA / 64));
+        pass.dispatchWorkgroups(Math.ceil(this.NA / 32));
+        pass.setPipeline(dp.tangentTree.pipeline);
+        pass.dispatchWorkgroups(Math.ceil(this.ND / 32));
       }
+      pass.setPipeline(dp.dynamicsBody.pipeline);
+      pass.dispatchWorkgroups(Math.ceil(Math.max(1, this.NB) / 64));
       pass.end();
       this.device.queue.submit([enc.finish()]);
     }
@@ -1987,7 +1991,7 @@ export class Sim {
     }
     const artContactFlag = outF[tl.ADJ_OFF_OVERFLOW + 1];
     if (artContactFlag > 0) {
-      throw new Error('Sim.backward(): active contact rows on articulated bodies are not yet supported in GPU backward; refusing to return unconstrained gradients');
+      throw new Error('Sim.backward(): missing link map for contact on articulated bodies; refusing to return unconstrained gradients');
     }
     const jointLimitFlag = outF[tl.ADJ_OFF_OVERFLOW + 3];
     if (jointLimitFlag > 0) {
@@ -2000,6 +2004,10 @@ export class Sim {
     const jointFrictionFlag = outF[tl.ADJ_OFF_OVERFLOW + 5];
     if (jointFrictionFlag > 0) {
       throw new Error('Sim.backward(): joint friction is not yet supported in GPU backward; refusing to return unconstrained gradients');
+    }
+    const patchFrictionFlag = outF[tl.ADJ_OFF_OVERFLOW + 6];
+    if (patchFrictionFlag > 0) {
+      throw new Error('Sim.backward(): contact patch friction is not yet supported in GPU backward; set solver friction_anchor_beta to 0 for per-contact friction');
     }
     const overflowCount = outF[tl.ADJ_OFF_OVERFLOW];
     if (overflowCount > 0) {
@@ -2021,7 +2029,16 @@ export class Sim {
       dTargetQ[d] = outF[tl.ADJ_OFF_DTGTQ + d];
       dTargetQd[d] = outF[tl.ADJ_OFF_DTGTQD + d];
     }
-    return { steps, dBodyQd, dJointQ, dJointQd, dJointForce, dTargetQ, dTargetQd };
+    const dBodyQ = outF.slice(tl.ADJ_OFF_BODY_Q, tl.ADJ_OFF_BODY_Q + 6 * this.NB);
+    const controls = Array.from({ length: steps }, (_, s) => {
+      const i = tl.ADJ_OFF_HISTORY + 3 * s * this.ND;
+      return {
+        dJointForce: outF.slice(i, i + this.ND),
+        dTargetQ: outF.slice(i + this.ND, i + 2 * this.ND),
+        dTargetQd: outF.slice(i + 2 * this.ND, i + 3 * this.ND),
+      };
+    });
+    return { steps, dBodyQ, dBodyQd, dJointQ, dJointQd, dJointForce, dTargetQ, dTargetQd, controls };
   }
 
   // Staging buffers are pooled by size: stats and state are read several times a second.

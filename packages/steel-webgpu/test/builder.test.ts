@@ -17,3 +17,15 @@ test('a built scene reads its visual meshes back, so the scene graph can draw th
   const normals = [...buildGeometry(scene).values()].map((g) => [...g.normal]);
   expect(normals).toContainEqual([0, 0, 1, 0, 0, 1, 0, 0, 1]);
 });
+
+test('angular contact dimensions remain opt-in and survive scene packing', () => {
+  const b = new SceneBuilder();
+  for (const condim of [undefined, 4, 6] as const) {
+    b.addShapeSphere(b.addBody(), { radius: 0.05, ...(condim ? { condim } : {}), muTorsional: 0.002, muRolling: 0.0002 });
+  }
+  expect(b.finalize().json.shapes.map((s) => [s.condim, s.mu_torsional, s.mu_rolling])).toEqual([
+    [3, 0.002, 0.0002],
+    [4, 0.002, 0.0002],
+    [6, 0.002, 0.0002],
+  ]);
+});
