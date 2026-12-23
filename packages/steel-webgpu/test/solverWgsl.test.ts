@@ -375,6 +375,7 @@ describe('prepareWGSL & solveWGSL generation', () => {
     expect(sol).toContain('if (node_asleep(i32(NB + a))) { return; }');
     // A slow approach is not settled, and an applied joint force wakes any articulation.
     expect(prep).toContain('!drives_settled(ai, art[A_SLP + n * 4u])');
+    expect(prep).toContain('if (limited || !(travel <= 1e-3)) { settled = false; }');
     expect(prep).toContain('if (art[A_JF + d] != 0.0) { veto = true; }');
     const legacy = prepareWGSL(legacyC({ SLEEP: 1 }));
     expect(legacy).toContain('if (dr.y > 0.0 || dr.z > 0.0) { veto = true; }');

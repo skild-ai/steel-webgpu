@@ -1089,7 +1089,11 @@ fn drives_settled(ai: vec4u, age: f32) -> bool {
       let m = inertia[d - ai.z] + dr.x;
       let a = (v - art[A_SLP_QD + d]) / elapsed;
       let travel = abs(v) * (dr.z + max(dof_passive(d).x, 0.0)) / k + length(vec2f(m * a / k, v * sqrt(m / k)));
-      if (!(travel <= 1e-3)) { settled = false; }
+      // At its effort limit the drive pushes less than k x, which this bound assumes, so it may be far from its target.
+      let l = u32(dof_limit(d).w);
+      let q = art[A_Q + link_qs(l) + d - link_dof(l)];
+      let limited = dr.w > 0.0 && abs(dr.y * (art[A_TGT + d] - q) - dr.z * v) >= dr.w;
+      if (limited || !(travel <= 1e-3)) { settled = false; }
     }
     if (age == 0.0) { art[A_SLP_QD + d] = v; }
   }
