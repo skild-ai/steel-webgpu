@@ -173,6 +173,7 @@ function makeMockSim(
     vel: { name: 'vel', size: NB * 32 },
     art: { name: 'art', size: (NB + NA) * 16 },
     warm: { name: 'warm', size: warmSize },
+    sched: { name: 'sched', size: 64 },
     counters: { name: 'counters', size: 64 },
     stats: { name: 'stats', size: 64 },
   };
