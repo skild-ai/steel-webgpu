@@ -792,6 +792,7 @@ export class Sim {
     this.tapeLayout = tapeLayout;
     this.tapeSteps = 0;
     this.tapeOverflowed = false;
+    this._tapeHadInactive = false;
     this.tapeMassSnaps = [];
     this.massEpoch = 0;
     this._lastMassSnapEpoch = -1;
@@ -1343,28 +1344,11 @@ export class Sim {
     q.writeBuffer(this.buffers.warm, 0, new Uint32Array(this.buffers.warm.size / 4));
     q.writeBuffer(this.buffers.counters, 0, new Uint32Array(16));
     q.writeBuffer(this.buffers.stats, 0, new Uint32Array(16));
-    if (this.statF && this.layout?.SF?.SF_BODY !== undefined && this.buffers?.statF) {
-      let flagsChanged = false;
-      for (let b = 0; b < this.NB; b++) {
-        const flagIdx = (this.layout.SF.SF_BODY + b * 8) * 4 + 31;
-        const oldFlags = Math.round(this.statF[flagIdx]) >>> 0;
-        const newFlags = oldFlags & ~8;
-        if (newFlags !== oldFlags) {
-          this.statF[flagIdx] = newFlags;
-          flagsChanged = true;
-        }
-      }
-      if (flagsChanged) {
-        const bodyOff = this.layout.SF.SF_BODY * 4;
-        q.writeBuffer(this.buffers.statF, bodyOff * 4, this.statF.subarray(bodyOff, bodyOff + this.NB * 32));
-      }
-    }
-    this._bodyActive = new Array(this.NB).fill(true);
-    this._artActive = new Array(this.NA).fill(true);
     this.phase = 0; this.time = 0; this.frame = 0; this.substepCount = 0;
     this.prepBlockCount = 0; this.lastMass = null;
     this.tapeSteps = 0;
     this.tapeOverflowed = false;
+    this._tapeHadInactive = false;
     this.tapeMassSnaps = [];
     this.massEpoch = 0;
     this._lastMassSnapEpoch = -1;
@@ -1495,6 +1479,9 @@ export class Sim {
       let tapeTc = null;
       if (this.differentiable && this.diffPipes) {
         if (captureThisStep) {
+          if (this._bodyActive?.some((a) => !a)) {
+            this._tapeHadInactive = true;
+          }
           const maxTapeContacts = this.tapeLayout.constants.TAPE_MAX_CONTACTS;
           const ctrlAb = new ArrayBuffer(32);
           const cu = new Uint32Array(ctrlAb), cf = new Float32Array(ctrlAb);
@@ -1705,6 +1692,10 @@ export class Sim {
     }
     if (!changed) return;
     this.massEpoch++;
+    // Force contact reschedule on the next prepare when collisionInterval > 1 (#34).
+    if (this.buffers?.sched && this.layout?.Sd?.S_META !== undefined) {
+      this.device.queue.writeBuffer(this.buffers.sched, (this.layout.Sd.S_META + 8) * 4, new Uint32Array([1]));
+    }
     for (const node of sleepNodes) {
       this.device.queue.writeBuffer(this.buffers.art, (this.layout.A.A_SLP + node * 4) * 4, new Float32Array([0, 0]));
     }
@@ -1712,9 +1703,16 @@ export class Sim {
     this._clearWarmStart();
   }
 
+  _assertRuntimeActivitySupported(method) {
+    if ((this.C?.NLOOP ?? 0) > 0 || (this.C?.NCLOS ?? 0) > 0 || (this.C?.NMIMIC ?? 0) > 0) {
+      throw new Error(`${method} is not supported on models with loop closures or mimic joints`);
+    }
+  }
+
   // Runtime body/articulation activation (Newton PR #6127): toggle bit 3 (8) on body flags in statF
   // without rebuilding pipelines or resizing GPU buffers.
   setBodyActive(body, active) {
+    this._assertRuntimeActivitySupported('setBodyActive');
     if (!Number.isInteger(body) || body < 0 || body >= this.NB) {
       throw new RangeError(`body ${body} out of range [0, ${this.NB})`);
     }
@@ -1730,6 +1728,7 @@ export class Sim {
   }
 
   setArticulationActive(artIdx, active) {
+    this._assertRuntimeActivitySupported('setArticulationActive');
     if (!Number.isInteger(artIdx) || artIdx < 0 || artIdx >= this.NA) {
       throw new RangeError(`articulation ${artIdx} out of range [0, ${this.NA})`);
     }
@@ -1747,6 +1746,7 @@ export class Sim {
   }
 
   setArticulationActivity(activeMask) {
+    this._assertRuntimeActivitySupported('setArticulationActivity');
     if (!activeMask || activeMask.length !== this.NA) {
       throw new RangeError(`setArticulationActivity expects length ${this.NA}, got ${activeMask?.length}`);
     }
@@ -1878,6 +1878,9 @@ export class Sim {
     }
     if ((this.C?.DRIVE_SCALED ?? 0) === 1) {
       throw new Error('Sim.backward(): drive_mode="scaled" is not yet supported in GPU backward; refusing to return unconstrained gradients');
+    }
+    if (this._tapeHadInactive || (this.tapeSteps > 0 && this._bodyActive?.some((a) => !a))) {
+      throw new Error('Sim.backward(): inactive bodies/articulations are not yet supported in GPU backward; refusing to return unconstrained gradients');
     }
     const steps = Math.min(opts.steps ?? this.tapeSteps, this.tapeSteps);
     if (this.ND > 0) {

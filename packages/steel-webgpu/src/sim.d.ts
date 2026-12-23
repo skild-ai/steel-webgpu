@@ -111,7 +111,7 @@ export declare class Sim {
   readonly hasTimestamps: boolean;
   pick: DragState | null;
   destroy(): void;
-  /** Reset poses, velocities, articulation state, and restore all bodies and articulations to active. */
+  /** Reset poses, velocities, and articulation state. Preserves the current body and articulation activity masks (matching Newton and `steel-metal`). */
   reset(): void;
   /** Encodes and submits `frames` frames; `timestamps` records physics GPU time for `stats()`. */
   step(frames?: number, timestamps?: boolean): void;
@@ -124,9 +124,9 @@ export declare class Sim {
   setBodyTwist(body: number, twist: ArrayLike<number>): void;
   /** Activate or deactivate a single free body at runtime without rebuilding pipelines or resizing buffers. Throws on articulated links or cable segments. */
   setBodyActive(body: number, active: boolean): void;
-  /** Activate or deactivate a single articulation (`0 <= artIdx < NA`) at runtime. */
+  /** Activate or deactivate a single packed articulation (`0 <= artIdx < NA`, excluding standalone free bodies; use `setBodyActive` for standalone free bodies) at runtime. */
   setArticulationActive(artIdx: number, active: boolean): void;
-  /** Activate or deactivate all articulations from a boolean/numeric mask of length `NA`. */
+  /** Activate or deactivate all packed articulations from a boolean/numeric mask of length `NA` (excluding standalone free bodies; use `setBodyActive` for standalone free bodies). */
   setArticulationActivity(activeMask: ArrayLike<boolean | number>): void;
   setBodyMassProperties(
     body: number,

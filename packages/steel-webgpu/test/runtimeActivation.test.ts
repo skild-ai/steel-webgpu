@@ -149,6 +149,7 @@ function makeMockSim(
     warmStart?: number;
     warmSize?: number;
     supportsClearBuffer?: boolean;
+    C?: Record<string, number>;
   } = {},
 ) {
   const SF_BODY = 0;
@@ -181,10 +182,11 @@ function makeMockSim(
   sim.bodyKind = bodyKind;
   sim._bodyActive = new Array(NB).fill(true);
   sim._artActive = new Array(NA).fill(true);
+  sim._tapeHadInactive = false;
   sim.statF = statF;
   sim.massEpoch = 0;
-  sim.opts = { warmStart: opts.warmStart ?? 1 };
-  sim.C = { SLEEP: 1 };
+  sim.opts = { warmStart: opts.warmStart ?? 1, substeps: 1, regularization: 0 };
+  sim.C = { SLEEP: 1, ...(opts.C ?? {}) };
   sim.layout = { SF: { SF_BODY }, A: { A_SLP: 0 } };
   sim.buffers = buffers;
   sim.initial = {
@@ -373,10 +375,11 @@ describe('Sim runtime activation API', () => {
     expect(noWarm.writes.some((w) => w.buffer === 'warm')).toBe(false);
   });
 
-  it('reset() restores deactivated bodies and articulations back to active', () => {
+  it('reset() preserves body and articulation activity masks while clearing _tapeHadInactive', () => {
     const { sim, statF, writes } = makeMockSim(4, 1, [-1, -1, 0, 0]);
     sim.setBodyActive(0, false);
     sim.setArticulationActive(0, false);
+    sim._tapeHadInactive = true;
     expect(statF[31]).toBe(8);
     expect(statF[2 * 32 + 31]).toBe(8);
     expect(statF[3 * 32 + 31]).toBe(8);
@@ -385,12 +388,89 @@ describe('Sim runtime activation API', () => {
 
     writes.length = 0;
     sim.reset();
-    for (let b = 0; b < 4; b++) {
-      expect(statF[b * 32 + 31] & 8).toBe(0);
+    expect(statF[31] & 8).toBe(8);
+    expect(statF[1 * 32 + 31] & 8).toBe(0);
+    expect(statF[2 * 32 + 31] & 8).toBe(8);
+    expect(statF[3 * 32 + 31] & 8).toBe(8);
+    expect(sim._bodyActive).toEqual([false, true, false, false]);
+    expect(sim._artActive).toEqual([false]);
+    expect(sim._tapeHadInactive).toBe(false);
+    expect(writes.some((w) => w.buffer === 'statF')).toBe(false);
+  });
+
+  it('rejects runtime activity on models with loop closures or mimic joints', () => {
+    for (const [label, cOverride] of [
+      ['NLOOP', { NLOOP: 1 }],
+      ['NCLOS', { NCLOS: 1 }],
+      ['NMIMIC', { NMIMIC: 1 }],
+    ] as const) {
+      const { sim } = makeMockSim(3, 1, [-1, 0, 0], { C: cOverride });
+      expect(() => sim.setBodyActive(0, false), label).toThrow(/loop closures or mimic joints/);
+      expect(() => sim.setArticulationActive(0, false), label).toThrow(/loop closures or mimic joints/);
+      expect(() => sim.setArticulationActivity([false]), label).toThrow(/loop closures or mimic joints/);
     }
-    expect(sim._bodyActive).toEqual([true, true, true, true]);
-    expect(sim._artActive).toEqual([true]);
-    expect(writes.some((w) => w.buffer === 'statF' && w.offset === 0 && w.byteLength === 4 * 32 * 4)).toBe(true);
+  });
+
+  it('Sim.backward() throws when a rollout was taped with an inactive body', async () => {
+    const { sim } = makeMockSim(2, 0, [], { warmStart: 0 });
+    sim.ND = 0;
+    sim.differentiable = true;
+    sim.tapeSteps = 0;
+    sim.tapeOverflowed = false;
+    sim.tapeMassSnaps = [];
+    sim.frameSlot = 0;
+    sim.prepBlockCount = 0;
+    sim.amortization = { collisionInterval: 1, massMatrixInterval: 1, prepareInterval: 1 };
+    sim.massStale = () => true;
+    sim.scene = { json: { fps: 60 } };
+    sim.solver = { contact_compliance: 0 };
+    sim.tapeLayout = { constants: { TAPE_MAX_STEPS: 8, TAPE_MAX_CONTACTS: 16 } };
+    sim.tapeCtrlRing = [{ buf: { name: 'tapeCtrl' }, tapeGroup2: {} }];
+    sim.diffPipes = {
+      group0: {},
+      capDofs: { pipeline: {} },
+      capBodies: { pipeline: {} },
+      capRows: { pipeline: {} },
+    };
+    sim.pipes = { solve: {} };
+    sim.nextSubstep = () => ({});
+    sim.dispatch = () => {};
+    sim.advanceClock = () => {};
+    const noopEnc = {
+      beginComputePass() {
+        return {
+          setBindGroup() {},
+          setPipeline() {},
+          dispatchWorkgroups() {},
+          end() {},
+        };
+      },
+    };
+
+    // Deactivate body 0 and record a taped frame.
+    sim.setBodyActive(0, false);
+    sim.encodeFrame(noopEnc);
+    expect(sim.tapeSteps).toBe(1);
+    expect(sim._tapeHadInactive).toBe(true);
+    await expect(sim.backward()).rejects.toThrow(
+      'Sim.backward(): inactive bodies/articulations are not yet supported in GPU backward; refusing to return unconstrained gradients',
+    );
+
+    // Even if reactivated afterwards, the recorded tape still contained an inactive body.
+    sim.setBodyActive(0, true);
+    await expect(sim.backward()).rejects.toThrow(
+      'Sim.backward(): inactive bodies/articulations are not yet supported in GPU backward; refusing to return unconstrained gradients',
+    );
+
+    // Also rejects if taped while active and deactivated before calling backward().
+    sim.reset();
+    expect(sim._tapeHadInactive).toBe(false);
+    sim.encodeFrame(noopEnc);
+    expect(sim._tapeHadInactive).toBe(false);
+    sim.setBodyActive(0, false);
+    await expect(sim.backward()).rejects.toThrow(
+      'Sim.backward(): inactive bodies/articulations are not yet supported in GPU backward; refusing to return unconstrained gradients',
+    );
   });
 });
 
@@ -413,6 +493,9 @@ describe('WGSL active-mask guards', () => {
     expect(solve).toContain('if ((fl & 8u) != 0u)');
     expect(solve).toContain('if (body_inactive(i32(b))) { vel[b * 2u] = vec4f(0.0); vel[b * 2u + 1u] = vec4f(0.0); continue; }');
     expect(solve).toContain('if (art_inactive(a)) { return false; }');
+    const propStart = solve.indexOf('fn art_propagate(a: u32, vlim: bool, rows: bool)');
+    expect(propStart).toBeGreaterThan(-1);
+    expect(solve.slice(propStart, propStart + 160)).toContain('if (art_inactive(a)) { return; }');
 
     const split = solveSplitStages(C);
     const allSplitSrc = split.map((s: { code?: string; src?: string }) => s.code ?? s.src ?? JSON.stringify(s)).join('\n');

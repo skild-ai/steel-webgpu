@@ -1957,6 +1957,7 @@ fn art_dof_impulse(a: u32, l: u32, r: u32, dl: f32) {
 // rows: drive, joint friction and limit rows, over the dofs listed in prepare; vlim: velocity limits
 // (Steel solves them last).
 fn art_propagate(a: u32, vlim: bool, rows: bool) {
+  if (art_inactive(a)) { return; }
   let ai = art_info(a);
   if (rows) {
     let n = u32(art[A_RLN + a]);
