@@ -102,7 +102,7 @@ export declare class Sim {
   ): ReturnType<typeof import('./builder.js').computePrincipalInertia>;
   backward(
     terminalGrad?: { dBodyQd?: ArrayLike<number>; dJointQd?: ArrayLike<number> },
-    opts?: { steps?: number; regularization?: number },
+    opts?: { steps?: number },
   ): Promise<{
     steps: number;
     dBodyQd: Float32Array;

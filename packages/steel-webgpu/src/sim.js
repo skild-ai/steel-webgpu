@@ -1354,7 +1354,7 @@ export class Sim {
           cu[2] = this.NB;
           cu[3] = this.ND;
           cf[4] = dt;
-          cf[5] = this.solver.contact_compliance ? 0 : this.opts.regularization;
+          cf[5] = 0;
           cu[6] = 0;
           cu[7] = 0;
           tapeTc = this.tapeCtrlRing[(this.frameSlot * this.opts.substeps + s) % this.tapeCtrlRing.length];
@@ -1650,7 +1650,7 @@ export class Sim {
     }
     this.device.queue.writeBuffer(this.buffers.adjointF, 0, adjInit);
     const dt = 1 / this.scene.json.fps / this.opts.substeps;
-    const reg = opts.regularization ?? (this.solver.contact_compliance ? 0 : this.opts.regularization);
+    const reg = 0;
     const dp = this.diffPipes;
     const pg = this.params[0].group;
     // Snapshot live statF body masses and art buffer so backward uses each substep's recorded

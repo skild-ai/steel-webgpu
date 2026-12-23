@@ -1107,7 +1107,7 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
         NA: 1,
         ND: 4,
         scene: { json: { fps: 60 } },
-        opts: { substeps: 1, regularization: 1e-4 },
+        opts: { substeps: 1 },
         solver: { contact_compliance: false },
         params: [{ group: {} }],
         buffers: { adjointF: {} },

@@ -334,7 +334,7 @@ fn rod_build_split_response(tid: u32) {
   }
   storageBarrier(); workgroupBarrier();
 
-  let need_exact = (P.reg > 0.0) || (HERTZ == 1u) || (ROD_SPLIT_SAME == 0u);
+  let need_exact = (HERTZ == 1u) || (ROD_SPLIT_SAME == 0u);
 ${
   C.ROD_CHUNK_ON
     ? /* wgsl */ `
@@ -617,7 +617,7 @@ fn rod_build_split_response(tid: u32) {
   let r = sg_lane - slot * 6u;
   let bl = slot * 6u;
   let cables_per_wave = (WG >> 5u) * 5u;
-  let need_exact = (P.reg > 0.0) || (HERTZ == 1u) || (ROD_SPLIT_SAME == 0u);
+  let need_exact = (HERTZ == 1u) || (ROD_SPLIT_SAME == 0u);
   if (slot < 5u) {
     for (var a = sg_idx * 5u + slot; a < ROD_NA; a += cables_per_wave) {
       if (art[A_ROD_TOUCH + a] <= 0.5) { continue; }
@@ -770,7 +770,7 @@ fn rod_build_split_response(tid: u32) {
   let active60 = tid < 60u;
   let slot = tid / 6u;
   let r = tid % 6u;
-  let need_exact = (P.reg > 0.0) || (HERTZ == 1u) || (ROD_SPLIT_SAME == 0u);
+  let need_exact = (HERTZ == 1u) || (ROD_SPLIT_SAME == 0u);
   for (var a_base = 0u; a_base < ROD_NA; a_base += 10u) {
     let a = a_base + slot;
     var j_start = 0u;
@@ -1409,8 +1409,8 @@ ${
 function prepareHertzWGSL(f) {
   return /* wgsl */ `
 fn row_weight(phi: f32) -> f32 {
-  if (phi > 0.0 || P.reg <= 0.0) { return 1.0; }
-  return 1.0 / (1.0 + P.reg);
+  let _unused = phi;
+  return 1.0;
 }
 ${
   f.hertzOn

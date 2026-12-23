@@ -117,7 +117,6 @@ describe('validateCableDescriptor', () => {
       jointFriction: 0.1,
       solverOptions: {
         velocityIterations: 2,
-        contactRegularization: 1e-4,
         freeRigidTorsionalFriction: 0.05,
       },
     });
