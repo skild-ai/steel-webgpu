@@ -101,3 +101,65 @@ fn main() {
 `
   );
 }
+
+// Store body-local contact witness points after collision detection so intervening substeps
+// (when collisionInterval > 1) can refresh contact points & gaps without re-running detection.
+export function contactStoreWGSL(C) {
+  return (
+    HEADER(C, ['poses', 'counters', 'contacts']) +
+    /* wgsl */ `
+fn to_local(body: i32, p: vec3f) -> vec3f {
+  if (body < 0) { return p; }
+  let c = poses[P_BODY + u32(body) * 2u].xyz;
+  let q = poses[P_BODY + u32(body) * 2u + 1u];
+  return qinvrot(q, p - c);
+}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let c = gid.x;
+  let nc = min(atomicLoad(&counters[1]), MAXC);
+  if (c >= nc) { return; }
+  let p = contacts[c * 5u].xyz;
+  let phi = contacts[c * 5u].w;
+  let n = contacts[c * 5u + 1u].xyz;
+  let meta = contacts[c * 5u + 2u];
+  let a = i32(meta.x);
+  let b = i32(meta.y);
+  let loc_a = to_local(a, p - n * (0.5 * phi));
+  let loc_b = to_local(b, p + n * (0.5 * phi));
+  contacts[MAXC * 6u + c * 2u] = vec4f(loc_a, 0.0);
+  contacts[MAXC * 6u + c * 2u + 1u] = vec4f(loc_b, 0.0);
+}
+`
+  );
+}
+
+// Refresh contact world points and signed gaps from stored body-local witnesses and current poses.
+export function contactUpdateWGSL(C) {
+  return (
+    HEADER(C, ['poses', 'counters', 'contacts']) +
+    /* wgsl */ `
+fn to_world(body: i32, p: vec3f) -> vec3f {
+  if (body < 0) { return p; }
+  let c = poses[P_BODY + u32(body) * 2u].xyz;
+  let q = poses[P_BODY + u32(body) * 2u + 1u];
+  return c + qrot(q, p);
+}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let c = gid.x;
+  let nc = min(atomicLoad(&counters[1]), MAXC);
+  if (c >= nc) { return; }
+  let n = contacts[c * 5u + 1u].xyz;
+  let meta = contacts[c * 5u + 2u];
+  let a = i32(meta.x);
+  let b = i32(meta.y);
+  let wa = to_world(a, contacts[MAXC * 6u + c * 2u].xyz);
+  let wb = to_world(b, contacts[MAXC * 6u + c * 2u + 1u].xyz);
+  let p = 0.5 * (wa + wb);
+  let phi = dot(wb - wa, n);
+  contacts[c * 5u] = vec4f(p, phi);
+}
+`
+  );
+}

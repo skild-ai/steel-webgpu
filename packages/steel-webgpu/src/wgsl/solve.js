@@ -37,6 +37,8 @@ const SOLVE_DEFAULTS = {
   ROD_PROP_INT: 1,
   RU_SB: 0,
   A_ROD_ACT: 0,
+  PREP_AMORT: 0,
+  A_VMEAN: 0,
 };
 
 function solveFlags(C) {
@@ -87,6 +89,7 @@ function solveFlags(C) {
     hasCables,
     hasFree,
     hasImp,
+    hasPrepAmort: (C.PREP_AMORT ?? 0) === 1,
   };
 }
 
@@ -114,6 +117,7 @@ function solveCoreWGSL(C, hooks = {}, splitPost = false) {
     hasCables,
     hasFree,
     hasImp,
+    hasPrepAmort,
   } = f;
   const defs = defaultsWGSL(C, SOLVE_DEFAULTS);
   const baseSramBytes = (C.NBP2 ?? 2) * 32 + (C.NDP ?? 1) * 4 + ((C.NCOL ?? 64) + 2) * 12 + 1024 + (C.MAX_BLOCK_ROWS ?? 1) * 8 + 384;
@@ -2482,8 +2486,7 @@ ${hasDense ? '    wnd = min(atomicLoad(&sched[S_META + 3u]), MAXDENSE);\n' : ''}
   for (var i = tid; i < NCOL + 2u; i += WG) { wcs[i] = atomicLoad(&sched[S_CSTART + i]); }
 ${
   hasArt
-    ? `  for (var i = tid; i < ND; i += WG) { aqd[i] = art[A_QDH + i]; }
-${
+    ? `${hasPrepAmort ? '  let prep_frozen_a = (P.amort.x & 16u) != 0u;\n  for (var i = tid; i < ND; i += WG) { aqd[i] = select(art[A_QDH + i], art[A_QD + i], prep_frozen_a); }\n' : '  for (var i = tid; i < ND; i += WG) { aqd[i] = art[A_QDH + i]; }\n'}${
   hasSleep
     ? `  for (var a = tid; a < NA; a += WG) {
     if (!node_asleep(i32(NB + a))) { continue; }
@@ -2493,6 +2496,46 @@ ${
 `
     : ''
 }`
+    : ''
+}${
+  hasPrepAmort
+    ? `  let prep_frozen = (P.amort.x & 16u) != 0u;
+  if (prep_frozen) {
+    for (var b = tid; b < NB; b += WG) {
+      if (body_kind(i32(b)) == 1u) {
+        tw[b * 2u] = vel[b * 2u];
+        tw[b * 2u + 1u] = vel[b * 2u + 1u];
+      }
+    }
+${
+  hasArt
+    ? artPar
+      ? `    art_par_init(tid);
+    if (workgroupUniformLoad(&wLpOk) != 0u) { art_twists_wg(tid); } else if (tid < NA) { art_twists(tid); }
+`
+      : `    if (tid < NA) { art_twists(tid); }
+`
+    : ''
+}    storageBarrier(); workgroupBarrier();
+    // Linear gap advance inside the frozen-prepare micro-step (gap += dt * (J * v)) before applying next micro-step load.
+    let nc_adv = min(atomicLoad(&sched[S_USTART + wn.x]), MAXC);
+    for (var idx = tid; idx < nc_adv; idx += WG) {
+      let o = idx * ROWS;
+      if (rows[o].w <= 0.0) { continue; }
+      let n = rows[o].xyz;
+      let ra = rows[o + 3u].xyz; let rb = rows[o + 4u].xyz;
+      let ukey = atomicLoad(&sched[S_UKEY + atomicLoad(&sched[S_RUNIT + idx])]);
+      let a = i32(ukey & 0xffffu) - 1; let b = i32(ukey >> 16u) - 1;
+      let ta = load_tw(a); let tb = load_tw(b);
+      let vrel_n = dot(n, (tb[0] + cross(tb[1], rb)) - (ta[0] + cross(ta[1], ra)));
+      let phi = rows[o + 6u].w + P.dt * vrel_n;
+      rows[o + 6u].w = phi;
+      let bias = select(max(P.beta * phi / P.dt, -min(P.max_depen, depen_cap(a, b))), F_SPEC * phi / P.dt, phi > 0.0);
+      rows[o + 1u].w = bias;
+    }
+    storageBarrier(); workgroupBarrier();
+  }
+`
     : ''
 }  for (var b = tid; b < NB; b += WG) {
     let kind = body_kind(i32(b));
@@ -2679,7 +2722,34 @@ ${hasVpass ? '  vpass = false;\n' : pinchBlocks ? '  solve_pinch_blocks(tid, P.i
       vel[b * 2u + 1u] = tw[b * 2u + 1u];
     }
 ${hasPatch && !hasVpass ? '    st3(A_SNAP + b * 8u, tw[b * 2u].xyz); st3(A_SNAP + b * 8u + 4u, tw[b * 2u + 1u].xyz);\n' : ''}  }
-${hasArt ? '  for (var i = tid; i < ND; i += WG) { art[A_QD + i] = aqd[i]; }\n' : ''}${convOn ? '  if (tid == 0u) { atomicStore(&stats[9], pos_sweeps); }\n' : ''}}
+${hasArt ? '  for (var i = tid; i < ND; i += WG) { art[A_QD + i] = aqd[i]; }\n' : ''}${
+  hasPrepAmort
+    ? `  let prep_first_acc = (P.amort.x == 0u) || ((P.amort.x & 4u) != 0u);
+  let block_len_acc = max(P.amort.y, 1u);
+  if (block_len_acc > 1u) {
+    let inv_k = 1.0 / f32(block_len_acc);
+    for (var b = tid; b < NB; b += WG) {
+      let vo = A_VMEAN + b * 8u;
+      ${hasVpass ? 'let sb = snap_tw(i32(b)); let v = sb[0] * inv_k; let w = sb[1] * inv_k;' : 'let v = tw[b * 2u].xyz * inv_k; let w = tw[b * 2u + 1u].xyz * inv_k;'}
+      if (prep_first_acc) {
+        st3(vo, v); st3(vo + 4u, w);
+      } else {
+        st3(vo, ld3(vo) + v); st3(vo + 4u, ld3(vo + 4u) + w);
+      }
+    }
+${
+  hasArt
+    ? `    for (var i = tid; i < ND; i += WG) {
+      let qdo = A_VMEAN + NB * 8u + i;
+      let term = ${hasVpass ? 'art[A_SNAP + NB * 8u + i]' : 'aqd[i]'} * inv_k;
+      art[qdo] = select(art[qdo] + term, term, prep_first_acc);
+    }
+`
+    : ''
+}  }
+`
+    : ''
+}${convOn ? '  if (tid == 0u) { atomicStore(&stats[9], pos_sweeps); }\n' : ''}}
 `
         : `  // Store impulses for the next substep's warm start. Rows sharing a key keep the largest normal impulse
   // (a value, not a row position), so the table repeats run to run.
@@ -2886,7 +2956,7 @@ ${convOn ? '    atomicStore(&stats[9], pos_sweeps);\n' : ''}    atomicStore(&cou
 }
 
 function solvePostWGSL(C) {
-  const { hasArt, hasDense, hasPatch, hasVpass, hasCables } = solveFlags(C);
+  const { hasArt, hasDense, hasPatch, hasVpass, hasCables, hasPrepAmort } = solveFlags(C);
   const defs = defaultsWGSL(C, SOLVE_DEFAULTS);
   const uses = ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'warm', 'art', 'stats'];
   return (
@@ -3017,15 +3087,17 @@ ${
   storageBarrier(); workgroupBarrier();
 `
         : ''
-    }  for (var b = tid; b < NB; b += WG) {
+    }  let dt_int = ${hasPrepAmort ? 'P.dt * f32(max(P.amort.y, 1u))' : 'P.dt'};
+  let use_vmean = ${hasPrepAmort ? 'max(P.amort.y, 1u) > 1u' : 'false'};
+  for (var b = tid; b < NB; b += WG) {
     if (body_kind(i32(b)) != 1u) { continue; }
     var v = vel[b * 2u].xyz; var w = vel[b * 2u + 1u].xyz;
-    let damp = select(1.0 - body_limits(i32(b)).x * P.dt, 1.0, (body_flags(i32(b)) & 1u) != 0u);
+    let damp = select(1.0 - body_limits(i32(b)).x * dt_int, 1.0, (body_flags(i32(b)) & 1u) != 0u);
     vel[b * 2u] = vec4f(v, 0.0); vel[b * 2u + 1u] = vec4f(w * damp, 0.0);
-${hasVpass ? '    let s = snap_tw(i32(b)); v = s[0]; w = s[1];\n' : ''}    if (node_asleep(i32(b))) { vel[b * 2u] = vec4f(0.0); vel[b * 2u + 1u] = vec4f(0.0); continue; }
-    let c = poses[P_BODY + b * 2u].xyz + v * P.dt;
+${hasVpass ? '    let s = snap_tw(i32(b)); v = s[0]; w = s[1];\n' : ''}${hasPrepAmort ? '    if (use_vmean) { v = ld3(A_VMEAN + b * 8u); w = ld3(A_VMEAN + b * 8u + 4u); }\n' : ''}    if (node_asleep(i32(b))) { vel[b * 2u] = vec4f(0.0); vel[b * 2u + 1u] = vec4f(0.0); continue; }
+    let c = poses[P_BODY + b * 2u].xyz + v * dt_int;
     var q = poses[P_BODY + b * 2u + 1u];
-    q = normalize(q + 0.5 * P.dt * qmul(vec4f(w, 0.0), q));
+    q = normalize(q + 0.5 * dt_int * qmul(vec4f(w, 0.0), q));
     poses[P_BODY + b * 2u] = vec4f(c, 0.0);
     poses[P_BODY + b * 2u + 1u] = q;
   }
@@ -3033,25 +3105,25 @@ ${
   hasArt
     ? `  if (tid < NA) {
     let ai = art_info(tid);
-    let qd_base = ${hasVpass ? 'A_SNAP + NB * 8u' : 'A_QD'};
+    let qd_base = ${hasPrepAmort ? `select(${hasVpass ? 'A_SNAP + NB * 8u' : 'A_QD'}, A_VMEAN + NB * 8u, use_vmean)` : hasVpass ? 'A_SNAP + NB * 8u' : 'A_QD'};
     for (var k = 0u; k < ai.y; k++) {
       let l = ai.x + k;
       let qs = link_qs(l); let d = link_dof(l);
       let t = link_type(l);
       if (t == JT_REVOLUTE || t == JT_PRISMATIC || t == JT_D6) {
-        for (var r = 0u; r < link_ndof(l); r++) { art[A_Q + qs + r] += art[qd_base + d + r] * P.dt; }
+        for (var r = 0u; r < link_ndof(l); r++) { art[A_Q + qs + r] += art[qd_base + d + r] * dt_int; }
       }
       if (t == JT_BALL) {
         let w = vec3f(art[qd_base + d], art[qd_base + d + 1u], art[qd_base + d + 2u]);
         var q = vec4f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u], art[A_Q + qs + 3u]);
-        q = normalize(q + 0.5 * P.dt * qmul(vec4f(w, 0.0), q));
+        q = normalize(q + 0.5 * dt_int * qmul(vec4f(w, 0.0), q));
         art[A_Q + qs] = q.x; art[A_Q + qs + 1u] = q.y; art[A_Q + qs + 2u] = q.z; art[A_Q + qs + 3u] = q.w;
       }
       if (t == JT_FREE) {
-        for (var c = 0u; c < 3u; c++) { art[A_Q + qs + c] += art[qd_base + d + c] * P.dt; }
+        for (var c = 0u; c < 3u; c++) { art[A_Q + qs + c] += art[qd_base + d + c] * dt_int; }
         let w = vec3f(art[qd_base + d + 3u], art[qd_base + d + 4u], art[qd_base + d + 5u]);
         var q = vec4f(art[A_Q + qs + 3u], art[A_Q + qs + 4u], art[A_Q + qs + 5u], art[A_Q + qs + 6u]);
-        q = normalize(q + 0.5 * P.dt * qmul(vec4f(w, 0.0), q));
+        q = normalize(q + 0.5 * dt_int * qmul(vec4f(w, 0.0), q));
         art[A_Q + qs + 3u] = q.x; art[A_Q + qs + 4u] = q.y; art[A_Q + qs + 5u] = q.z; art[A_Q + qs + 6u] = q.w;
       }
     }
@@ -3067,7 +3139,7 @@ ${
   // Floating-base roots: Steel's angular damping on the stored angular velocity.
   for (var l = tid; l < NL; l += WG) {
     if (link_type(l) != JT_FREE || link_parent(l) >= 0) { continue; }
-    let k = 1.0 - body_limits(link_body(l)).x * P.dt;
+    let k = 1.0 - body_limits(link_body(l)).x * dt_int;
     let d = link_dof(l);
     art[A_QD + d + 3u] *= k; art[A_QD + d + 4u] *= k; art[A_QD + d + 5u] *= k;
   }

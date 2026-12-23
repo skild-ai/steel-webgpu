@@ -1314,7 +1314,7 @@ ${
     let r = atomicLoad(&sched[S_UF + n]);
     let f = atomicLoad(&sched[S_UFF + r]);
     var age = art[A_SLP + n * 4u];
-    if ((f & 2u) != 0u || (f & 1u) == 0u) { age = 0.0; } else { age = min(age + P.dt, F_SLEEP_TIME); }
+    if ((f & 2u) != 0u || (f & 1u) == 0u) { age = 0.0; } else { age = min(age + P.dt * f32(max(P.amort.y, 1u)), F_SLEEP_TIME); }
     art[A_SLP + n * 4u] = age;
 ${
   sleepMotion
@@ -2226,16 +2226,34 @@ fn uniform_atomic_load(tid: u32, p: ptr<workgroup, atomic<u32>>) -> u32 {
 }${prepareSleepWGSL(f)}${prepareJumpRopeCtrlWGSL(f)}
 @compute @workgroup_size(PWG)
 fn main(@builtin(local_invocation_index) tid: u32) {
-  for (var i = tid; i < UH; i += WG) { atomicStore(&sched[S_HKEY + i], 0u); atomicStore(&sched[S_HCNT + i], 0u); }
+  let reschedule = (P.amort.x == 0u) || ((P.amort.x & 1u) != 0u);
+  if (reschedule) {
+    for (var i = tid; i < UH; i += WG) { atomicStore(&sched[S_HKEY + i], 0u); atomicStore(&sched[S_HCNT + i], 0u); }
+    for (var i = tid; i < NBP; i += WG) { atomicStore(&sched[S_LINKHIT + i], 0u); }
+  }
   let wbase = (1u - P.parity) * WH;
   for (var i = tid; i < WH; i += WG) { atomicStore(&warm[wbase + i], 0u); atomicStore(&sched[S_WWIN + i], 0u); }
-${hasPatch ? '  for (var i = tid; i < AH; i += WG) { atomicStore(&warm[AK + (1u - P.parity) * AH + i], 0u); }\n' : ''}  for (var i = tid; i < NBP; i += WG) { atomicStore(&sched[S_LINKHIT + i], 0u); }
-  if (tid == 0u) {
-    atomicStore(&sched[S_META + 3u], 0u);
+${hasPatch ? '  for (var i = tid; i < AH; i += WG) { atomicStore(&warm[AK + (1u - P.parity) * AH + i], 0u); }\n' : ''}${
+  hasSleep
+    ? '  let prev_asleep = atomicLoad(&sched[S_META + 5u]);\n'
+    : ''
+}  if (tid == 0u) {
+    if (reschedule) { atomicStore(&sched[S_META + 3u], 0u); }
     atomicStore(&sched[S_META + 5u], 0u);
     atomicStore(&sched[S_META + 6u], 0u);
+    atomicStore(&sched[S_META + 8u], 0u);
   }
-${hasSleep ? '  sleep_islands(tid);\n' : ''}  storageBarrier(); workgroupBarrier();
+${
+  hasSleep
+    ? `  storageBarrier(); workgroupBarrier();
+  sleep_islands(tid);
+  storageBarrier(); workgroupBarrier();
+  if (tid == 0u && atomicLoad(&sched[S_META + 5u]) != prev_asleep) {
+    atomicStore(&sched[S_META + 8u], 1u);
+  }
+`
+    : ''
+}  storageBarrier(); workgroupBarrier();
 ${
   hasArt
     ? `  if (tid < P.driven) {
@@ -2372,6 +2390,15 @@ ${
     /* wgsl */ `
 @compute @workgroup_size(PWG)
 fn main(@builtin(local_invocation_index) tid: u32) {
+  let force_sched = (P.amort.x == 0u) || ((P.amort.x & 1u) != 0u);
+  let sleep_changed = ${hasSleep ? 'atomicLoad(&sched[S_META + 8u]) != 0u' : 'false'};
+  if (!force_sched && !sleep_changed) { return; }
+  if (!force_sched && sleep_changed) {
+    for (var i = tid; i < UH; i += WG) { atomicStore(&sched[S_HKEY + i], 0u); atomicStore(&sched[S_HCNT + i], 0u); }
+    for (var i = tid; i < NBP; i += WG) { atomicStore(&sched[S_LINKHIT + i], 0u); }
+    if (tid == 0u) { atomicStore(&sched[S_META + 3u], 0u); }
+    storageBarrier(); workgroupBarrier();
+  }
   for (var i = tid; i < NBP * NCOLW; i += WG) { wmask[i] = 0u; }
   for (var i = tid; i < NCOL + 2u; i += WG) { atomicStore(&wcount[i], 0u); }
   let nc = min(atomicLoad(&counters[1]), MAXC);

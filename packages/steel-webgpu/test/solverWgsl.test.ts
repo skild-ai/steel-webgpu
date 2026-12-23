@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vite-plus/test';
 import { ART, ART_ACCESS, ART_PREPARE_DENSE, ART_PREPARE_PRE, ART_PREPARE_RESP, ART_SOLVE } from '../src/artwgsl.js';
+import { resolveAmortizationSchedule } from '../src/sim.js';
 import { prepareSplitStages, prepareWGSL } from '../src/wgsl/prepare.js';
 import { solveSplitStages, solveWGSL } from '../src/wgsl/solve.js';
+import { contactStoreWGSL, contactUpdateWGSL } from '../src/wgsl/sort.js';
 
 /** Minimal legacy `C` dictionary matching existing `sim.js` callers (no new feature flags). */
 function legacyC(overrides: Record<string, number> = {}): Record<string, number> {
@@ -514,5 +516,76 @@ describe('prepareWGSL & solveWGSL generation', () => {
     expect(ART_PREPARE_RESP).toContain('fn link_response(');
     expect(ART_PREPARE_DENSE).toContain('fn art_solve_gen(');
     expect(ART_SOLVE).toContain('fn art_fk(');
+  });
+
+  it('resolves unified 3-level amortization cadence (N_col, N_mass, N_prep) with guardrails', () => {
+    const basic = resolveAmortizationSchedule({ substeps: 8, collisionInterval: 'frame', massMatrixInterval: 4, prepareInterval: 2 });
+    expect(basic).toEqual({ collisionInterval: 8, massMatrixInterval: 4, prepareInterval: 2, fallbacks: [] });
+
+    const autoLift = resolveAmortizationSchedule({ substeps: 8, prepareInterval: 4 });
+    expect(autoLift.collisionInterval).toBe(4);
+    expect(autoLift.prepareInterval).toBe(4);
+
+    const clampPrep = resolveAmortizationSchedule({ substeps: 8, collisionInterval: 2, prepareInterval: 4 });
+    expect(clampPrep.collisionInterval).toBe(2);
+    expect(clampPrep.prepareInterval).toBe(2);
+
+    const diffGuard = resolveAmortizationSchedule(
+      { substeps: 8, collisionInterval: 4, massMatrixInterval: 4, prepareInterval: 2 },
+      {},
+      { differentiable: true },
+    );
+    expect(diffGuard.collisionInterval).toBe(1);
+    expect(diffGuard.massMatrixInterval).toBe(1);
+    expect(diffGuard.prepareInterval).toBe(1);
+    expect(diffGuard.fallbacks).toContain('differentiable');
+
+    const complGuard = resolveAmortizationSchedule(
+      { substeps: 8, collisionInterval: 4, massMatrixInterval: 2, prepareInterval: 2 },
+      {},
+      { hasCompliance: true },
+    );
+    expect(complGuard.collisionInterval).toBe(1);
+    expect(complGuard.prepareInterval).toBe(1);
+    expect(complGuard.massMatrixInterval).toBe(2);
+    expect(complGuard.fallbacks).toContain('contact_compliance');
+
+    const scaledGuard = resolveAmortizationSchedule(
+      { substeps: 8, collisionInterval: 4, massMatrixInterval: 4 },
+      {},
+      { driveModeScaled: true },
+    );
+    expect(scaledGuard.collisionInterval).toBe(4);
+    expect(scaledGuard.massMatrixInterval).toBe(1);
+    expect(scaledGuard.fallbacks).toContain('drive_mode_scaled');
+
+    const cableGuard = resolveAmortizationSchedule(
+      { substeps: 8, collisionInterval: 4, massMatrixInterval: 2, prepareInterval: 2 },
+      {},
+      { hasCables: true },
+    );
+    expect(cableGuard.collisionInterval).toBe(4);
+    expect(cableGuard.massMatrixInterval).toBe(2);
+    expect(cableGuard.prepareInterval).toBe(1);
+  });
+
+  it('emits clean WGSL for contactStore/contactUpdate, mass-factor reuse, and PREP_AMORT micro-stepping', () => {
+    const C = legacyC({ S_LINKHIT: 27000, HAS_FREE_BODIES: 1, PREP_AMORT: 1, A_VMEAN: 50000, SLEEP: 1 });
+    assertCleanWGSL(contactStoreWGSL(C));
+    assertCleanWGSL(contactUpdateWGSL(C));
+
+    const pStages = prepareSplitStages(C);
+    for (const st of pStages) assertCleanWGSL(st.code);
+    expect(pStages[0].code).toContain('let refresh_mass =');
+    expect(pStages[0].code).toContain('let art_dt = P.dt * f32(max(P.amort.y, 1u));');
+    expect(pStages[1].code).toContain('if (!force_sched && !sleep_changed) { return; }');
+
+    const sStages = solveSplitStages(C);
+    for (const st of sStages) assertCleanWGSL(st.code);
+    expect(sStages[0].code).toContain('let prep_frozen = (P.amort.x & 16u) != 0u;');
+    expect(sStages[0].code).toContain('let phi = rows[o + 6u].w + P.dt * vrel_n;');
+    expect(sStages[0].code).toContain('A_VMEAN');
+    expect(sStages[1].code).toContain('let dt_int = P.dt * f32(max(P.amort.y, 1u));');
+    expect(sStages[1].code).toContain('if (use_vmean)');
   });
 });

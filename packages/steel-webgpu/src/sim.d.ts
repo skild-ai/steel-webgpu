@@ -9,6 +9,19 @@ export { JOINT_CABLE, validateCableDescriptor, compileRodTree, createRodTreeStat
 
 export declare const KERNELS: readonly ['shapes', 'broad', 'args', 'narrow', 'csort', 'prepare', 'solve'];
 
+export interface AmortizationSchedule {
+  collisionInterval: number;
+  massMatrixInterval: number;
+  prepareInterval: number;
+  fallbacks: string[];
+}
+
+export declare function resolveAmortizationSchedule(
+  opts?: SimOptions,
+  solver?: Record<string, unknown>,
+  caps?: Record<string, boolean>,
+): AmortizationSchedule;
+
 export declare function loadScene(base: string): Promise<LoadedScene>;
 
 /** Newton's SolverSteel options; unset fields keep the scene's own values. */
@@ -24,6 +37,12 @@ export interface SimOptions {
   differentiable?: boolean;
   /** Maximum substeps stored in the GPU tape when `differentiable` is true (default 64). */
   maxTapeSteps?: number;
+  /** Collision / contact-schedule / coloring refresh cadence (`N_col`): integer >= 1 or `'frame'` (default 1). */
+  collisionInterval?: number | 'frame';
+  /** Articulation mass-matrix / ABA inertia factorization cadence (`N_mass`): integer >= 1 (default 1). */
+  massMatrixInterval?: number;
+  /** Relinearization / `prepare` cadence (`N_prep`): integer >= 1 (default 1). Freezes prepare across micro-steps with linear gap advance and mean-velocity integration. */
+  prepareInterval?: number;
 }
 
 /** A body being pulled toward a world point by the mouse spring. */
@@ -65,6 +84,7 @@ export declare class Sim {
   readonly device: GPUDevice;
   readonly scene: LoadedScene;
   readonly opts: Required<Pick<SimOptions, 'substeps' | 'iterations' | 'regularization'>> & SimOptions;
+  readonly amortization: AmortizationSchedule;
   readonly solver: Record<string, unknown> & { enable_sleeping?: boolean };
   /** Simulated seconds since the last reset. */
   readonly time: number;
