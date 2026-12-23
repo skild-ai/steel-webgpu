@@ -166,7 +166,7 @@ fn tape_capture_bodies(@builtin(global_invocation_id) gid: vec3u) {
     // Reject any active joint friction row even at zero impulse (static friction deadzone at rest).
     let pv = statF[SF_DOF + idx * 5u + 2u];
     let loadCoef = statF[SF_DOF + idx * 5u + 3u].w;
-    if (pv.y > 0.0 || (JFL == 1u && loadCoef > 0.0) || abs(art[A_FRIC + idx]) > 0.0) {
+    if (pv.y > 0.0 || (JFL == 1u && loadCoef > 0.0) || abs(art[A_FRIC + idx]) > 0.0${C.A_BRAKE === undefined ? '' : ' || art[A_BRAKE + idx] > 0.0'}) {
       flags |= 8u;
     }
     tapeF[tape_dof_offset(tapeCtrl.step_index, idx) + 7u] = f32(flags);

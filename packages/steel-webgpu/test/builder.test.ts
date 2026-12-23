@@ -17,3 +17,16 @@ test('a built scene reads its visual meshes back, so the scene graph can draw th
   const normals = [...buildGeometry(scene).values()].map((g) => [...g.normal]);
   expect(normals).toContainEqual([0, 0, 1, 0, 0, 1, 0, 0, 1]);
 });
+
+test('sliding priority is per shape, opt-in and finite', () => {
+  const b = new SceneBuilder();
+  const body = b.addBody();
+  b.addShapeSphere(body, { radius: 0.05, mu: 0.7 });
+  b.addShapeSphere(body, { radius: 0.01, mu: 0.19, muPriority: 1 });
+  const [leg, foot] = b.finalize().json.shapes;
+  expect(leg).not.toHaveProperty('mu_priority');
+  expect(foot).toMatchObject({ mu: 0.19, mu_priority: 1 });
+  const invalid = new SceneBuilder();
+  invalid.addShapeSphere(invalid.addBody(), { radius: 0.01, muPriority: Infinity });
+  expect(() => invalid.finalize()).toThrow('muPriority must be finite');
+});

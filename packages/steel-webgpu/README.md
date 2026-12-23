@@ -52,6 +52,16 @@ try {
 
 `@skild-ai/steel-webgpu/device` holds the viewer helpers (`metric`, `binCount` and the query-flag readers).
 
+### Joint brakes
+
+Pass `{ jointBrakes: true }` to `Sim.create` to enable `sim.setJointBrake(dof, effort)` on scalar articulation DOFs.
+Use the velocity index from `builder.jointDof(joint)` after finalizing the scene. Specify a nonnegative torque in N·m
+for a rotary shaft or force in N for a slider. A zero command releases the brake. Reset clears all brake commands.
+
+The control adds to the joint's dry friction limit. The solver opposes relative motion up to that limit and can hold
+at rest. A change wakes the island. A constant setting allows normal sleep rules to apply. As with passive joint
+friction, an active brake row is unsupported in the backward pass.
+
 ### Importing robots
 
 Meshes collide as convex hulls; STL and OBJ load.

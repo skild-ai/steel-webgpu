@@ -8,6 +8,8 @@ export interface ShapeOptions {
   mass?: number;
   density?: number;
   mu?: number;
+  /** Higher priority owns sliding friction. Equal priorities use the scene combine rule. */
+  muPriority?: number;
   restitution?: number;
   muTorsional?: number;
   muRolling?: number;
