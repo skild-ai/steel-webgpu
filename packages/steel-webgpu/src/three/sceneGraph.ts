@@ -65,7 +65,7 @@ function pieceGeometry(scene: LoadedScene, source: GeometrySource, built: BuiltG
   return g;
 }
 
-const materialKey = (color: Vec3, texture?: string) => `${color.join(',')}|${texture ?? ''}`;
+const materialKey = (color: Vec3, texture?: string, opacity?: number) => `${color.join(',')}|${texture ?? ''}|${opacity ?? 1}`;
 const WHITE: Vec3 = [1, 1, 1];
 
 // 1 m checker tiles (a 2 m texture period) out to where the fog has taken over.
@@ -275,15 +275,17 @@ export class SceneGraph {
     }
     // Fixed decomposition cells have independent world transforms and colors. Keep
     // the whole assembly in one batch, including repeated instances of a shared hull.
-    if (!pickable && layout.statics.length > 1) {
+    const opaqueStatics = layout.statics.filter((p) => p.opacity === undefined || p.opacity >= 1);
+    const translucentStatics = layout.statics.filter((p) => p.opacity !== undefined && p.opacity < 1);
+    if (!pickable && opaqueStatics.length > 1) {
       const material = this.own(bodyMaterial(WHITE, null));
       const { mesh, instances } = pieceBatch(
-        layout.statics.map((piece) => this.geometryOf(piece.source)),
+        opaqueStatics.map((piece) => this.geometryOf(piece.source)),
         material,
       );
       const transform = new Group(),
         color = new Color();
-      layout.statics.forEach((piece, i) => {
+      opaqueStatics.forEach((piece, i) => {
         place(transform, piece.xf);
         transform.updateMatrix();
         mesh.setMatrixAt(instances[i], transform.matrix);
@@ -292,12 +294,36 @@ export class SceneGraph {
       mesh.castShadow = mesh.receiveShadow = true;
       this.batched.push(mesh);
       parent.add(mesh);
+      for (const piece of translucentStatics) {
+        const tm = this.cached(this.staticMaterials, materialKey(piece.color, piece.texture, piece.opacity), () => {
+          const m = bodyMaterial(piece.color, this.texture(piece.texture));
+          m.transparent = true;
+          m.opacity = piece.opacity!;
+          m.depthWrite = false;
+          return m;
+        });
+        const tmesh = new Mesh(this.geometryOf(piece.source), tm);
+        tmesh.renderOrder = 2;
+        place(tmesh, piece.xf);
+        parent.add(tmesh);
+      }
       return;
     }
     for (const piece of layout.statics) {
-      const material = this.cached(this.staticMaterials, materialKey(piece.color, piece.texture), () => bodyMaterial(piece.color, this.texture(piece.texture)));
+      const isTranslucent = piece.opacity !== undefined && piece.opacity < 1;
+      const material = this.cached(this.staticMaterials, materialKey(piece.color, piece.texture, piece.opacity), () => {
+        const m = bodyMaterial(piece.color, this.texture(piece.texture));
+        if (isTranslucent) {
+          m.transparent = true;
+          m.opacity = piece.opacity!;
+          m.depthWrite = false;
+        }
+        return m;
+      });
       const mesh = new Mesh(this.geometryOf(piece.source), material);
-      mesh.castShadow = mesh.receiveShadow = true;
+      mesh.castShadow = !isTranslucent;
+      mesh.receiveShadow = !isTranslucent;
+      if (isTranslucent) mesh.renderOrder = 2;
       place(mesh, piece.xf);
       parent.add(mesh);
     }

@@ -54,17 +54,88 @@ export interface VisualJson {
   hull?: HullRef;
   color: Vec3;
   xf: Transform;
+  opacity?: number;
+}
+
+export interface CollisionMeshRef {
+  v: BinRange;
+  i: BinRange;
+  nv: number;
+  nt: number;
+}
+
+export interface PreCookedSdfJson {
+  center: Vec3;
+  size: Vec3;
+  origin: Vec3;
+  cell_size: Vec3;
+  voxel_size: number;
+  dims: [number, number, number];
+  floats: BinRange;
+  table: BinRange;
+  edges: BinRange;
+  edge_count: number;
 }
 
 export interface ShapeJson {
+  sid?: number;
   type?: number;
   group?: number;
   body: number;
   xf: Transform;
   color: Vec3;
+  mu?: number;
+  gap?: number;
+  restitution?: number;
+  mu_torsional?: number;
+  mu_rolling?: number;
+  condim?: number;
+  ke?: number;
+  kd?: number;
+  torsion_radius?: number;
+  world?: number;
   hull?: HullRef;
+  mesh?: CollisionMeshRef;
+  sdf?: boolean;
+  sdf_resolution?: number;
+  sdf_margin?: number;
+  sdf_cooked?: PreCookedSdfJson;
+  prim?: { kind: number; r: number; h: number };
   plane?: unknown;
   visible?: boolean;
+}
+
+export interface CableJointJson {
+  parent: number;
+  child: number;
+  X_p?: Transform;
+  X_c?: Transform;
+  extensible: boolean;
+  rest_length: number;
+  shear_stiffness?: number;
+  shear_damping?: number;
+  stretch_stiffness: number;
+  stretch_damping: number;
+  bend_stiffness: number;
+  bend_damping: number;
+  twist_stiffness: number;
+  twist_damping: number;
+  rest_q?: number[];
+  rest_rotation?: [number, number, number, number];
+  dahl_eps_max?: number;
+  dahl_tau?: number;
+  label?: string;
+}
+
+export interface ActuatorJson {
+  name: string;
+  joint: number;
+  dofIndex: number;
+  jointName: string;
+  kind: string;
+  gear: number;
+  controlRange: [number, number] | null;
+  forceRange: [number, number] | null;
 }
 
 export interface CompareJson {
@@ -80,12 +151,19 @@ export interface SceneInfoJson {
 }
 
 export interface SceneJson {
-  geo_type_names?: { MESH: number; CONVEX_MESH: number };
+  geo_type_names?: { MESH: number; CONVEX_MESH: number; [name: string]: number };
+  joint_type_names?: Record<string, number>;
   demo: string;
   fps: number;
-  bodies: { count: number; com: Vec3[]; q: Transform[] };
+  bodies: { count: number; mass?: number[]; inertia?: number[][]; com: Vec3[]; q: Transform[]; label?: string[] };
+  joints?: Record<string, unknown>;
   visuals: VisualJson[];
   shapes: ShapeJson[];
+  filters?: [number, number][];
+  cables?: CableJointJson[];
+  rod_anchors?: Record<string, unknown>[];
+  rod_clamps?: Record<string, unknown>[];
+  actuators?: ActuatorJson[];
   info: SceneInfoJson;
   /** False when the mouse spring may pull nothing in this scene; `'all'` when it may also pull the links of driven articulations. */
   mouse_drag?: boolean | 'all';

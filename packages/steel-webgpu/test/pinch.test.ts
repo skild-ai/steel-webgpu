@@ -1,0 +1,516 @@
+import { describe, expect, test } from 'vite-plus/test';
+import {
+  PINCH_DEFAULTS,
+  detectPinchBlocksCPU,
+  estimateLipschitzCPU,
+  frankWolfeHullDistance,
+  pinchBufferLayout,
+  solvePinchBlockAPGCPU,
+  validatePinchBlockConfig,
+} from '../src/pinch.js';
+import { pinchDetectWGSL, pinchSolveWGSL } from '../src/wgsl/pinch.js';
+
+// Helper: minimal valid steel-webgpu C constants object for WGSL generation tests.
+function mockConstants(overrides: Record<string, number> = {}) {
+  const layout = pinchBufferLayout(4, 16, 256);
+  return {
+    NB: 8,
+    NBP: 8,
+    NBP2: 16,
+    NA: 2,
+    NAP: 2,
+    NL: 4,
+    NLP: 4,
+    ND: 8,
+    NDP: 8,
+    MAXC: 256,
+    MAXU: 128,
+    MAXPATH: 4,
+    JM: 3,
+    WH: 256,
+    AH: 256,
+    ROWS: 23,
+    PO: 19,
+    CO: 19,
+    EXTRA: 1,
+    PATCH: 1,
+    COMPL: 0,
+    SLEEP: 0,
+    DRIVE_ROWS: 0,
+    FUSE_VLIM: 1,
+    F_ANCHOR_BETA: 0.2,
+    JT_REVOLUTE: 1,
+    JT_PRISMATIC: 0,
+    JT_BALL: 2,
+    JT_FREE: 4,
+    JT_D6: 6,
+    SF_BODY: 0,
+    SF_LINK: 64,
+    SF_DOF: 128,
+    SU_ART: 0,
+    SU_ACON: 16,
+    P_BODY: 0,
+    S_META: 0,
+    S_USTART: 8,
+    S_UKEY: 140,
+    S_RUNIT: 272,
+    A_Q: 0,
+    A_QD: 8,
+    A_SLP: 16,
+    A_LINK: 64,
+    A_ULOAD: 1200,
+    SG: 1,
+    SG32: 1,
+    ...layout.constants,
+    ...overrides,
+  };
+}
+
+// Helper: simple uncoupled PGS baseline for convergence comparison against APG.
+function solveUncoupledPGS(G: Float64Array, b: Float64Array, mu: number, nContacts: number, iterations: number) {
+  const n = 3 * nContacts;
+  const x = new Float64Array(n);
+  for (let it = 0; it < iterations; it++) {
+    for (let c = 0; c < nContacts; c++) {
+      const a = 3 * c;
+      // Normal update
+      let un = b[a];
+      for (let j = 0; j < n; j++) un += G[a * n + j] * x[j];
+      const gnn = G[a * n + a];
+      if (gnn > 1e-20) {
+        x[a] = Math.max(0, x[a] - un / gnn);
+      }
+      // Tangent updates + disk projection
+      let ut1 = b[a + 1];
+      let ut2 = b[a + 2];
+      for (let j = 0; j < n; j++) {
+        ut1 += G[(a + 1) * n + j] * x[j];
+        ut2 += G[(a + 2) * n + j] * x[j];
+      }
+      const gt1 = G[(a + 1) * n + (a + 1)];
+      const gt2 = G[(a + 2) * n + (a + 2)];
+      let t1 = gt1 > 1e-20 ? x[a + 1] - ut1 / gt1 : 0;
+      let t2 = gt2 > 1e-20 ? x[a + 2] - ut2 / gt2 : 0;
+      const lim = mu * x[a];
+      const mag = Math.hypot(t1, t2);
+      if (mag > lim && mag > 1e-20) {
+        t1 *= lim / mag;
+        t2 *= lim / mag;
+      }
+      x[a + 1] = t1;
+      x[a + 2] = t2;
+    }
+  }
+  return x;
+}
+
+describe('validatePinchBlockConfig (dda8723 no-silent-downgrade)', () => {
+  test('returns inactive without throwing when pinchBlocks is disabled', () => {
+    const res = validatePinchBlockConfig({
+      pinchBlocks: false,
+      contact_compliance: true,
+      friction_mode: 'coulomb_newton',
+    });
+    expect(res.active).toBe(false);
+    expect(res.disabledReason).toContain('false');
+    expect(res.downgrades).toEqual([]);
+  });
+
+  test('accepts valid decoupled Coulomb-disk configuration', () => {
+    const res = validatePinchBlockConfig({
+      pinchBlocks: true,
+      friction_mode: 'fixed_normal',
+      contact_compliance: false,
+      enable_torsional_rolling_friction: false,
+      contact_adhesion: false,
+      worldDofs: 64,
+      articulationCount: 2,
+      hasNonFreeArticulation: true,
+    });
+    expect(res).toEqual({
+      active: true,
+      disabledReason: null,
+      downgrades: [],
+    });
+  });
+
+  test('throws on contact_compliance instead of silently disabling', () => {
+    expect(() => validatePinchBlockConfig({ pinchBlocks: true, contact_compliance: true })).toThrow(/contact_compliance/i);
+    expect(() => validatePinchBlockConfig({ pinch_blocks: true, contactCompliance: true })).toThrow(/contact_compliance/i);
+  });
+
+  test('throws on coupled friction modes instead of silently disabling', () => {
+    for (const mode of ['bisection', 'bisection_desaxce', 'coulomb_newton']) {
+      expect(() => validatePinchBlockConfig({ pinchBlocks: true, friction_mode: mode })).toThrow(/decoupled friction/i);
+    }
+  });
+
+  test('throws on contact adhesion instead of silently disabling', () => {
+    expect(() => validatePinchBlockConfig({ pinchBlocks: true, contact_adhesion: true })).toThrow(/adhesion/i);
+  });
+
+  test('throws on angular/torsional friction instead of silently disabling', () => {
+    expect(() =>
+      validatePinchBlockConfig({
+        pinchBlocks: true,
+        enable_torsional_rolling_friction: true,
+      }),
+    ).toThrow(/angular or torsional/i);
+  });
+
+  test('throws on articulated contact torsion instead of silently disabling', () => {
+    expect(() => validatePinchBlockConfig({ pinchBlocks: true, torsion: true })).toThrow(/torsion/i);
+  });
+
+  test('throws when worldDofs exceeds 1024', () => {
+    expect(() => validatePinchBlockConfig({ pinchBlocks: true, worldDofs: 2048 })).toThrow(/1024/);
+  });
+
+  test('reports explicit topology downgrade when articulation count is insufficient', () => {
+    const res = validatePinchBlockConfig({
+      pinchBlocks: true,
+      articulationCount: 0,
+    });
+    expect(res.active).toBe(false);
+    expect(res.downgrades).toHaveLength(1);
+    expect(res.downgrades[0]).toContain('pinchBlocks');
+  });
+});
+
+describe('pinchBufferLayout', () => {
+  test('computes aligned GPU buffer sizes and WGSL constants', () => {
+    const layout = pinchBufferLayout(4, 16, 512);
+    expect(layout.constants.PINCH_MAX_BLOCKS).toBe(4);
+    expect(layout.constants.PINCH_KG).toBe(16);
+    expect(layout.constants.PINCH_NB).toBe(48);
+    expect(layout.constants.PINCH_GCAP).toBe(4 * 48 * 48);
+    expect(layout.buffers.pinchU.binding).toBe(15);
+    expect(layout.buffers.pinchF.binding).toBe(16);
+    expect(layout.sizes.pinchUBytes % 16).toBe(0);
+    expect(layout.sizes.pinchFBytes % 16).toBe(0);
+    expect(layout.sizes.totalBytes).toBe(layout.sizes.pinchUBytes + layout.sizes.pinchFBytes);
+    expect(layout.sizes.delassusGBytes).toBe(4 * 48 * 48 * 4);
+  });
+
+  test('rejects invalid non-positive dimensions', () => {
+    expect(() => pinchBufferLayout(0, 16)).toThrow();
+    expect(() => pinchBufferLayout(4, 0)).toThrow();
+  });
+});
+
+describe('detectPinchBlocksCPU', () => {
+  test('Frank-Wolfe hull distance distinguishes opposed vs non-opposed normals', () => {
+    expect(
+      frankWolfeHullDistance([
+        [1, 0, 0],
+        [-1, 0, 0],
+      ]),
+    ).toBeLessThan(1e-5);
+    // 60-degree angle: midpoint has length cos(30 deg) ~= 0.866 > 0.5
+    expect(
+      frankWolfeHullDistance([
+        [1, 0, 0],
+        [0.5, Math.sqrt(3) / 2, 0],
+      ]),
+    ).toBeGreaterThan(0.8);
+    // 3-finger tripod at 120 deg intervals: origin is inside convex hull
+    expect(
+      frankWolfeHullDistance([
+        [1, 0, 0],
+        [-0.5, Math.sqrt(3) / 2, 0],
+        [-0.5, -Math.sqrt(3) / 2, 0],
+      ]),
+    ).toBeLessThan(0.1);
+  });
+
+  test('detects 1 pinch block for a 2-finger opposed grasp of a light cube', () => {
+    const bodies = [
+      // 0: light cube (0.05 kg)
+      { mass: 0.05, invInertia: 120, com: [0, 0.5, 0], kind: 1, isFree: true },
+      // 1: heavy left jaw (2.0 kg, 40:1 mass ratio)
+      { mass: 2.0, invInertia: 2.0, com: [-0.15, 0.5, 0], kind: 2, isFree: false },
+      // 2: heavy right jaw (2.0 kg)
+      { mass: 2.0, invInertia: 2.0, com: [0.15, 0.5, 0], kind: 2, isFree: false },
+    ];
+    const contacts = [
+      {
+        bodyA: 1,
+        bodyB: 0,
+        normal: [1, 0, 0], // points from left jaw to cube
+        point: [-0.05, 0.5, 0],
+        mu: 0.8,
+      },
+      {
+        bodyA: 2,
+        bodyB: 0,
+        normal: [-1, 0, 0], // points from right jaw to cube
+        point: [0.05, 0.5, 0],
+        mu: 0.8,
+      },
+    ];
+
+    const res = detectPinchBlocksCPU(contacts, bodies);
+    expect(res.blocks).toHaveLength(1);
+    expect(res.blocks[0].contactIndices).toEqual([0, 1]);
+    expect(res.blocks[0].pinchedBodies).toEqual([0]);
+    expect(res.blocks[0].rowCount).toBe(6);
+    expect(Array.from(res.ownedContacts)).toEqual([1, 1]);
+  });
+
+  test('detects 0 pinch blocks for a cube resting on a static floor', () => {
+    const bodies = [
+      { mass: 0.5, invInertia: 10, com: [0, 0.05, 0], kind: 1, isFree: true },
+      { isStatic: true, kind: 0, invMass: 0, invInertia: 0, com: [0, 0, 0] },
+    ];
+    const contacts = [
+      { bodyA: 1, bodyB: 0, normal: [0, 1, 0], point: [-0.05, 0, -0.05], mu: 0.6 },
+      { bodyA: 1, bodyB: 0, normal: [0, 1, 0], point: [0.05, 0, -0.05], mu: 0.6 },
+      { bodyA: 1, bodyB: 0, normal: [0, 1, 0], point: [-0.05, 0, 0.05], mu: 0.6 },
+      { bodyA: 1, bodyB: 0, normal: [0, 1, 0], point: [0.05, 0, 0.05], mu: 0.6 },
+    ];
+
+    const res = detectPinchBlocksCPU(contacts, bodies);
+    expect(res.blocks).toHaveLength(0);
+    expect(Array.from(res.ownedContacts)).toEqual([0, 0, 0, 0]);
+  });
+
+  test('detects 0 pinch blocks for non-opposed moving contacts (< 120 deg)', () => {
+    const bodies = [
+      { mass: 0.05, invInertia: 120, com: [0, 0.5, 0], kind: 1, isFree: true },
+      { mass: 2.0, invInertia: 2.0, com: [-0.15, 0.5, 0], kind: 2, isFree: false },
+      { mass: 2.0, invInertia: 2.0, com: [-0.1, 0.65, 0], kind: 2, isFree: false },
+    ];
+    const contacts = [
+      { bodyA: 1, bodyB: 0, normal: [1, 0, 0], point: [-0.05, 0.5, 0], mu: 0.8 },
+      {
+        bodyA: 2,
+        bodyB: 0,
+        normal: [0.5, -Math.sqrt(3) / 2, 0],
+        point: [-0.025, 0.55, 0],
+        mu: 0.8,
+      },
+    ];
+
+    const res = detectPinchBlocksCPU(contacts, bodies);
+    expect(res.blocks).toHaveLength(0);
+    expect(Array.from(res.ownedContacts)).toEqual([0, 0]);
+  });
+
+  test('attaches static floor contact when a pinched free body also touches the ground', () => {
+    const bodies = [
+      { mass: 0.05, invInertia: 120, com: [0, 0.05, 0], kind: 1, isFree: true },
+      { mass: 2.0, invInertia: 2.0, com: [-0.15, 0.05, 0], kind: 2, isFree: false },
+      { mass: 2.0, invInertia: 2.0, com: [0.15, 0.05, 0], kind: 2, isFree: false },
+      { isStatic: true, kind: 0, invMass: 0, invInertia: 0, com: [0, 0, 0] },
+    ];
+    const contacts = [
+      { bodyA: 1, bodyB: 0, normal: [1, 0, 0], point: [-0.05, 0.05, 0], mu: 0.8 },
+      { bodyA: 2, bodyB: 0, normal: [-1, 0, 0], point: [0.05, 0.05, 0], mu: 0.8 },
+      { bodyA: 3, bodyB: 0, normal: [0, 1, 0], point: [0, 0, 0], mu: 0.6 },
+    ];
+
+    const res = detectPinchBlocksCPU(contacts, bodies);
+    expect(res.blocks).toHaveLength(1);
+    expect(res.blocks[0].contactIndices).toEqual([0, 1, 2]);
+    expect(Array.from(res.ownedContacts)).toEqual([1, 1, 1]);
+  });
+});
+
+describe('solvePinchBlockAPGCPU', () => {
+  // Build exact 6x6 Delassus matrix for a 2-finger opposed pinch grasp of a light cube
+  // (cube invMass = invMc, jaws invMass = invMj, symmetric contact arms at +-halfWidth in x).
+  function buildOpposedPinchDelassus(invMc: number, invMj: number) {
+    // Contact 0 (left jaw -> cube): n0 = (+1, 0, 0), t1_0 = (0, 1, 0), t2_0 = (0, 0, 1)
+    // Contact 1 (right jaw -> cube): n1 = (-1, 0, 0), t1_1 = (0, 1, 0), t2_1 = (0, 0, 1)
+    // Both share the cube (linear translation along x, y, z) with no net torque when arms are symmetric.
+    // G_nn: diag = invMc + invMj; off-diag = -invMc (opposite normals!)
+    // G_t1t1: diag = invMc + invMj; off-diag = +invMc (same tangent y!)
+    // G_t2t2: diag = invMc + invMj; off-diag = +invMc (same tangent z!)
+    const G = new Float64Array(36);
+    const diag = invMc + invMj;
+    // Contact 0 rows (0, 1, 2) and Contact 1 rows (3, 4, 5)
+    G[0 * 6 + 0] = diag;
+    G[3 * 6 + 3] = diag;
+    G[0 * 6 + 3] = -invMc;
+    G[3 * 6 + 0] = -invMc;
+
+    G[1 * 6 + 1] = diag;
+    G[4 * 6 + 4] = diag;
+    G[1 * 6 + 4] = invMc;
+    G[4 * 6 + 1] = invMc;
+
+    G[2 * 6 + 2] = diag;
+    G[5 * 6 + 5] = diag;
+    G[2 * 6 + 5] = invMc;
+    G[5 * 6 + 2] = invMc;
+    return G;
+  }
+
+  test('solves 40:1 opposed 2-contact pinch grasp under gravity to exact equilibrium and outperforms PGS', () => {
+    const mCube = 0.05;
+    const mJaw = 2.0;
+    const invMc = 1 / mCube; // 20
+    const invMj = 1 / mJaw; // 0.5
+    const G = buildOpposedPinchDelassus(invMc, invMj);
+
+    // Jaws squeeze inward at 0.2 m/s each (b_n0 = -0.2, b_n1 = -0.2);
+    // Gravity pulls cube down along -y during dt = 1/60s: v_y = -g * dt ~= -0.1635 m/s.
+    const dt = 1 / 60;
+    const vyFree = -9.81 * dt;
+    const b = new Float64Array([-0.2, vyFree, 0, -0.2, vyFree, 0]);
+    const mu = 0.8;
+
+    const apg = solvePinchBlockAPGCPU(G, b, mu, 2, {
+      maxIter: 200,
+      tol: PINCH_DEFAULTS.TOL,
+    });
+
+    expect(apg.converged).toBe(true);
+    expect(apg.lipschitz).toBeGreaterThan(0);
+
+    // Compute post-impulse velocities u = G * lambda + b
+    const u = new Float64Array(6);
+    for (let i = 0; i < 6; i++) {
+      let s = b[i];
+      for (let j = 0; j < 6; j++) s += G[i * 6 + j] * apg.lambda[j];
+      u[i] = s;
+    }
+
+    // 1. Exact equilibrium: both normals and vertical tangents have ~0 post-impulse velocity.
+    for (let i = 0; i < 6; i++) {
+      expect(Math.abs(u[i])).toBeLessThan(1e-4);
+    }
+
+    // 2. Coulomb friction cone & complementarity for each contact.
+    for (let c = 0; c < 2; c++) {
+      const ln = apg.lambda[3 * c];
+      const lt = Math.hypot(apg.lambda[3 * c + 1], apg.lambda[3 * c + 2]);
+      expect(ln).toBeGreaterThan(0);
+      expect(lt).toBeLessThanOrEqual(mu * ln + 1e-6);
+      expect(Math.abs(ln * u[3 * c])).toBeLessThan(1e-4);
+    }
+
+    // 3. Exact normal impulse analytical check:
+    //    (invMc + invMj) * ln - invMc * ln = 0.2 => invMj * ln = 0.2 => ln = 0.2 * mJaw = 0.4 N*s!
+    expect(apg.lambda[0]).toBeCloseTo(0.4, 3);
+    expect(apg.lambda[3]).toBeCloseTo(0.4, 3);
+
+    // 4. Exact vertical friction impulse: 2 * lt1 * (invMc + 0.5*invMj) = -vyFree => cube weight supported!
+    const expectedLt1 = -vyFree / (2 * invMc + invMj);
+    expect(apg.lambda[1]).toBeCloseTo(expectedLt1, 3);
+    expect(apg.lambda[4]).toBeCloseTo(expectedLt1, 3);
+
+    // 5. Fast convergence vs uncoupled PGS at the same iteration count:
+    const pgsLam = solveUncoupledPGS(G, b, mu, 2, apg.iterations);
+    let apgErr = 0;
+    let pgsErr = 0;
+    for (let i = 0; i < 6; i++) {
+      let ua = b[i];
+      let up = b[i];
+      for (let j = 0; j < 6; j++) {
+        ua += G[i * 6 + j] * apg.lambda[j];
+        up += G[i * 6 + j] * pgsLam[j];
+      }
+      apgErr = Math.max(apgErr, Math.abs(ua));
+      pgsErr = Math.max(pgsErr, Math.abs(up));
+    }
+    expect(apgErr).toBeLessThan(1e-4);
+    expect(apgErr).toBeLessThan(pgsErr * 0.1);
+  });
+
+  test('saturates on Coulomb cone boundary during sliding', () => {
+    const G = buildOpposedPinchDelassus(20, 0.5);
+    // Gentle squeeze (ln = 0.04 N*s), low mu = 0.1 (max friction = 0.004 N*s), strong downward velocity.
+    const b = new Float64Array([-0.02, -0.5, 0, -0.02, -0.5, 0]);
+    const mu = 0.1;
+
+    const res = solvePinchBlockAPGCPU(G, b, mu, 2, {
+      maxIter: 512,
+      tol: PINCH_DEFAULTS.TOL,
+    });
+    expect(res.converged).toBe(true);
+    for (let c = 0; c < 2; c++) {
+      const ln = res.lambda[3 * c];
+      const lt = Math.hypot(res.lambda[3 * c + 1], res.lambda[3 * c + 2]);
+      expect(ln).toBeGreaterThan(0);
+      expect(lt).toBeCloseTo(mu * ln, 4);
+      // Friction opposes downward (-y) velocity, so lambda_t1 > 0
+      expect(res.lambda[3 * c + 1]).toBeGreaterThan(0);
+    }
+  });
+
+  test('returns zero impulses for separating contacts', () => {
+    const G = buildOpposedPinchDelassus(20, 0.5);
+    const b = new Float64Array([1.0, 0.5, 0, 1.0, 0.5, 0]);
+    const res = solvePinchBlockAPGCPU(G, b, 0.8, 2);
+    expect(res.converged).toBe(true);
+    for (let i = 0; i < 6; i++) {
+      expect(res.lambda[i]).toBe(0);
+    }
+  });
+
+  test('estimateLipschitzCPU bounds spectral norm and is capped by Gershgorin', () => {
+    const G = buildOpposedPinchDelassus(20, 0.5);
+    const L = estimateLipschitzCPU(G, 6);
+    // Max eigenvalue of G is (invMc + invMj) + invMc = 40.5; Gershgorin bound is also 40.5.
+    expect(L).toBeGreaterThanOrEqual(40.0);
+    expect(L).toBeLessThanOrEqual(40.5 + 1e-6);
+  });
+});
+
+describe('WGSL generation (pinchDetectWGSL & pinchSolveWGSL)', () => {
+  test('generates valid SG32=1 WGSL with subgroups, 4-subgroup G assembly, and stride-33 SRAM', () => {
+    const C = mockConstants({ SG: 1, SG32: 1 });
+    const detectCode = pinchDetectWGSL(C);
+    const solveCode = pinchSolveWGSL(C);
+
+    for (const code of [detectCode, solveCode]) {
+      expect(code).not.toContain('undefined');
+      expect(code).not.toContain('NaN');
+      expect(code).toContain('enable subgroups;');
+      expect(code).toContain('@group(0) @binding(15)');
+      expect(code).toContain('@group(0) @binding(16)');
+    }
+
+    expect(detectCode).toContain('@workgroup_size(128)');
+    expect(detectCode).toContain('const PINCH_NSG: u32 = 4u;');
+    expect(detectCode).toContain('fn pinch_detect(');
+    expect(detectCode).toContain('PINCH_U_OWNED');
+    expect(detectCode).toContain('subgroupExclusiveAdd');
+
+    expect(solveCode).toContain('@workgroup_size(32)');
+    expect(solveCode).toContain('fn pinch_solve(');
+    expect(solveCode).toContain('subgroupShuffle');
+    expect(solveCode).toContain('33u');
+    expect(solveCode).toContain('pinch_art_apply');
+  });
+
+  test('generates valid SG32=0 scalar/workgroup fallback WGSL without subgroup builtins', () => {
+    const C = mockConstants({ SG: 0, SG32: 0 });
+    const detectCode = pinchDetectWGSL(C);
+    const solveCode = pinchSolveWGSL(C);
+
+    for (const code of [detectCode, solveCode]) {
+      expect(code).not.toContain('undefined');
+      expect(code).not.toContain('NaN');
+      expect(code).not.toContain('enable subgroups');
+      expect(code).not.toContain('subgroupShuffle');
+      expect(code).not.toContain('subgroupAdd');
+      expect(code).not.toContain('subgroupExclusiveAdd');
+      expect(code).toContain('@group(0) @binding(15)');
+      expect(code).toContain('@group(0) @binding(16)');
+    }
+
+    expect(detectCode).toContain('@workgroup_size(32)');
+    expect(detectCode).toContain('const PINCH_NSG: u32 = 1u;');
+    expect(detectCode).toContain('fn pinch_detect(');
+
+    expect(solveCode).toContain('@workgroup_size(32)');
+    expect(solveCode).toContain('fn pinch_solve(');
+    expect(solveCode).toContain('33u');
+    expect(solveCode).toContain('sDy');
+    // Articulated pinch impulse must update A_QDH (consumed by solve) as well as A_QD.
+    expect(solveCode).toContain('art[A_QDH + link_dof(l) + r] += dq[r];');
+    expect(solveCode).toContain('art[A_QD + link_dof(l) + r] += dq[r];');
+  });
+});

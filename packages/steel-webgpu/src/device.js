@@ -23,6 +23,7 @@ export async function initDevice() {
   });
   device.lost.then((i) => { if (i.reason !== 'destroyed') console.error('device lost', i.message); });
   device.addEventListener('uncapturederror', (e) => console.error('webgpu error:', e.error.message));
+  if (adapter.info) device._steelAdapterInfo = adapter.info;
   return device;
 }
 

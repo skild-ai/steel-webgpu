@@ -10,7 +10,7 @@
 // Transforms are [px, py, pz, qx, qy, qz, qw]. Joints follow Newton: the child's pose comes from the
 // parent's, parentXform, the joint coordinate and childXform; a body without a parent joint is free.
 
-const JT = { PRISMATIC: 0, REVOLUTE: 1, BALL: 2, FIXED: 3, FREE: 4, DISTANCE: 5, D6: 6 };
+const JT = { PRISMATIC: 0, REVOLUTE: 1, BALL: 2, FIXED: 3, FREE: 4, DISTANCE: 5, D6: 6, CABLE: 7 };
 const GT = { NONE: 0, PLANE: 1, HFIELD: 2, SPHERE: 3, CAPSULE: 4, ELLIPSOID: 5, CYLINDER: 6, BOX: 7, MESH: 8, CONE: 9, CONVEX_MESH: 10, GAUSSIAN: 11 };
 const UNLIMITED = 1e10;
 const IDENTITY = [0, 0, 0, 0, 0, 0, 1];
@@ -20,7 +20,7 @@ const SHAPE_DEFAULTS = { density: 1000, mu: 1.0, restitution: 0, muTorsional: 0.
   ke: 2.5e3, kd: 100, collisionGroup: 1, world: -1, color: [0.7, 0.7, 0.7] };
 // Newton's JointDofConfig defaults.
 const DOF_DEFAULTS = { limitLower: -UNLIMITED, limitUpper: UNLIMITED, targetPos: 0, targetVel: 0, targetKe: 0, targetKd: 0,
-  damping: 0, armature: 0, effortLimit: 1e6, velocityLimit: 1e6, friction: 0 };
+  damping: 0, armature: 0, effortLimit: 1e6, velocityLimit: 1e6, friction: 0, springStiffness: 0, springRef: 0 };
 
 // --- small rigid-transform math -------------------------------------------------------------
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
@@ -53,6 +53,124 @@ function qmat(q) {
   return [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
     2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
     2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)];
+}
+function matToQuat(m) {
+  const [a, b, c, d, e, f, g, h, i] = m;
+  const tr = a + e + i;
+  let q;
+  if (tr > 0) { const s = Math.sqrt(tr + 1) * 2; q = [(h - f) / s, (c - g) / s, (d - b) / s, 0.25 * s]; }
+  else if (a > e && a > i) { const s = Math.sqrt(1 + a - e - i) * 2; q = [0.25 * s, (b + d) / s, (c + g) / s, (h - f) / s]; }
+  else if (e > i) { const s = Math.sqrt(1 + e - a - i) * 2; q = [(b + d) / s, 0.25 * s, (f + h) / s, (c - g) / s]; }
+  else { const s = Math.sqrt(1 + i - a - e) * 2; q = [(c + g) / s, (f + h) / s, 0.25 * s, (d - b) / s]; }
+  const n = Math.hypot(q[0], q[1], q[2], q[3]) || 1;
+  return [q[0] / n, q[1] / n, q[2] / n, q[3] / n];
+}
+
+// --- principal inertia diagonalization -------------------------------------------------------
+// Principal axes of a symmetric 3x3 inertia tensor: I = R diag(moments) R^T, with R a proper
+// rotation (det +1) whose columns are the principal axes in the original frame.
+const PERMS3 = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+function principalAxes(m) {
+  if (m[1] === 0 && m[2] === 0 && m[3] === 0 && m[5] === 0 && m[6] === 0 && m[7] === 0) {
+    return { moments: [m[0], m[4], m[8]], rotation: [1, 0, 0, 0, 1, 0, 0, 0, 1], quat: [0, 0, 0, 1], isIdentity: true };
+  }
+  const a = [
+    [m[0], 0.5 * (m[1] + m[3]), 0.5 * (m[2] + m[6])],
+    [0.5 * (m[1] + m[3]), m[4], 0.5 * (m[5] + m[7])],
+    [0.5 * (m[2] + m[6]), 0.5 * (m[5] + m[7]), m[8]],
+  ];
+  const v = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  // Cyclic Jacobi rotations; 3x3 converges quadratically in a handful of sweeps.
+  const pairs = [[0, 1], [0, 2], [1, 2]];
+  for (let sweep = 0; sweep < 64; sweep++) {
+    const off = a[0][1] * a[0][1] + a[0][2] * a[0][2] + a[1][2] * a[1][2];
+    const scl = a[0][0] * a[0][0] + a[1][1] * a[1][1] + a[2][2] * a[2][2];
+    if (off <= 1e-30 * Math.max(scl, 1e-300)) break;
+    for (const [p, q] of pairs) {
+      if (a[p][q] === 0) continue;
+      const theta = (a[q][q] - a[p][p]) / (2 * a[p][q]);
+      const t = (theta >= 0 ? 1 : -1) / (Math.abs(theta) + Math.sqrt(theta * theta + 1));
+      const c = 1 / Math.sqrt(t * t + 1);
+      const s = t * c;
+      for (let k = 0; k < 3; k++) {
+        const akp = a[k][p], akq = a[k][q];
+        a[k][p] = c * akp - s * akq;
+        a[k][q] = s * akp + c * akq;
+      }
+      for (let k = 0; k < 3; k++) {
+        const apk = a[p][k], aqk = a[q][k];
+        a[p][k] = c * apk - s * aqk;
+        a[q][k] = s * apk + c * aqk;
+      }
+      for (let k = 0; k < 3; k++) {
+        const vkp = v[k][p], vkq = v[k][q];
+        v[k][p] = c * vkp - s * vkq;
+        v[k][q] = s * vkp + c * vkq;
+      }
+    }
+  }
+  let cols = [0, 1, 2].map((c) => [v[0][c], v[1][c], v[2][c]]);
+  let vals = [a[0][0], a[1][1], a[2][2]];
+  // Keep each axis as close as possible to the original basis vector of the same index.
+  let order = [0, 1, 2], bestScore = -Infinity;
+  for (const perm of PERMS3) {
+    const score = Math.abs(cols[perm[0]][0]) + Math.abs(cols[perm[1]][1]) + Math.abs(cols[perm[2]][2]);
+    if (score > bestScore) { bestScore = score; order = perm; }
+  }
+  cols = order.map((k) => cols[k]);
+  vals = order.map((k) => vals[k]);
+  for (let i = 0; i < 3; i++) if (cols[i][i] < 0) cols[i] = [-cols[i][0], -cols[i][1], -cols[i][2]];
+  const det = dot(cols[0], cross(cols[1], cols[2]));
+  if (det < 0) cols[2] = [-cols[2][0], -cols[2][1], -cols[2][2]];
+  const rotation = [cols[0][0], cols[1][0], cols[2][0], cols[0][1], cols[1][1], cols[2][1], cols[0][2], cols[1][2], cols[2][2]];
+  return { moments: vals, rotation, quat: matToQuat(rotation), isIdentity: false };
+}
+
+function reconstructSym3(R, d) {
+  const out = new Array(9).fill(0);
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
+    out[r * 3 + c] = R[r * 3] * d[0] * R[c * 3] + R[r * 3 + 1] * d[1] * R[c * 3 + 1] + R[r * 3 + 2] * d[2] * R[c * 3 + 2];
+  }
+  return out;
+}
+
+// Compute principal-axis diagonalization and inverse mass properties for runtime mass/inertia edits
+// (e.g. Sim.setBodyMassProperties). Accepts a 3-element diagonal or 9-element row-major 3x3 tensor.
+export function computePrincipalInertia(mass, com = [0, 0, 0], inertia3x3 = [0, 0, 0, 0, 0, 0, 0, 0, 0]) {
+  if (typeof mass !== 'number' || !Number.isFinite(mass) || mass < 0) throw new Error(`invalid mass: ${mass}`);
+  if (!com || com.length !== 3 || !Number.isFinite(com[0]) || !Number.isFinite(com[1]) || !Number.isFinite(com[2])) {
+    throw new Error('com must be a finite 3-element vector');
+  }
+  let I;
+  if (inertia3x3.length === 3) {
+    I = [inertia3x3[0], 0, 0, 0, inertia3x3[1], 0, 0, 0, inertia3x3[2]];
+  } else if (inertia3x3.length === 9) {
+    const m = inertia3x3;
+    I = [m[0], 0.5 * (m[1] + m[3]), 0.5 * (m[2] + m[6]),
+      0.5 * (m[1] + m[3]), m[4], 0.5 * (m[5] + m[7]),
+      0.5 * (m[2] + m[6]), 0.5 * (m[5] + m[7]), m[8]];
+  } else {
+    throw new Error(`inertia3x3 must have 3 or 9 elements, got ${inertia3x3.length}`);
+  }
+  for (let k = 0; k < 9; k++) if (!Number.isFinite(I[k])) throw new Error('inertia3x3 contains non-finite values');
+  const { moments, rotation, quat, isIdentity } = principalAxes(I);
+  const invMass = mass > 0 ? 1 / mass : 0;
+  const invPrincipalInertia = moments.map((v) => (v > 0 ? 1 / v : 0));
+  const invInertia = isIdentity
+    ? [invPrincipalInertia[0], 0, 0, 0, invPrincipalInertia[1], 0, 0, 0, invPrincipalInertia[2]]
+    : reconstructSym3(rotation, invPrincipalInertia);
+  return {
+    mass,
+    invMass,
+    com: [com[0], com[1], com[2]],
+    inertia: I,
+    invInertia,
+    principalInertia: moments,
+    invPrincipalInertia,
+    principalAxes: rotation,
+    principalQuat: quat,
+    isIdentity,
+  };
 }
 
 // --- convex hulls ------------------------------------------------------------------------------
@@ -163,7 +281,10 @@ export function convexHull(points) {
       h.pop();
       return h;
     };
-    return { n: p.n, d: p.d, ids: [...half(pts), ...half([...pts].reverse())].map((q) => q.i) };
+    const hullIds = [...half(pts), ...half([...pts].reverse())].map((q) => q.i);
+    // Place the face plane on its outermost vertex so every vertex lies on or behind it.
+    const d = hullIds.reduce((mx, i) => Math.max(mx, dot(p.n, P[i])), -Infinity);
+    return { n: p.n, d, ids: hullIds };
   }).filter((l) => l.ids.length >= 3);
   const used = [...new Set(loops.flatMap((l) => l.ids))].sort((a, b) => a - b);
   const remap = new Map(used.map((v, i) => [v, i]));
@@ -195,8 +316,52 @@ function shapePoints(type, s) {
   return pts.map((p) => p.map((v) => Math.round(v * 1e9) / 1e9));
 }
 
+// Preserve complete authored indexed convex faces; return null if missing or incomplete.
+function authoredHull(pts, { faces, facePlanes, faceStart, faceVertices }) {
+  const nv = pts.length;
+  if (nv < 4) return null;
+  if (Array.isArray(faces) && faces.length >= 4) {
+    const out = [];
+    for (const f of faces) {
+      if (!f || !Array.isArray(f.v) || f.v.length < 3) return null;
+      for (const idx of f.v) if (!Number.isInteger(idx) || idx < 0 || idx >= nv) return null;
+      let n = f.n;
+      if (!n || n.length !== 3) {
+        const a = pts[f.v[0]], b = pts[f.v[1]], c = pts[f.v[2]];
+        const cr = cross(sub(b, a), sub(c, a));
+        const ln = norm(cr);
+        if (ln <= 1e-12) return null;
+        n = scale(cr, 1 / ln);
+      }
+      const d = typeof f.d === 'number' && Number.isFinite(f.d) ? f.d : f.v.reduce((mx, i) => Math.max(mx, dot(n, pts[i])), -Infinity);
+      out.push({ n: [n[0], n[1], n[2]], d, v: [...f.v] });
+    }
+    return { verts: pts.map((p) => [p[0], p[1], p[2]]), faces: out };
+  }
+  if (faceStart && faceVertices && facePlanes) {
+    const nf = faceStart.length - 1;
+    if (nf < 4 || faceStart[0] !== 0 || faceStart[nf] !== faceVertices.length || facePlanes.length !== nf * 4) return null;
+    const out = [];
+    for (let f = 0; f < nf; f++) {
+      const s0 = faceStart[f], s1 = faceStart[f + 1];
+      if (s1 - s0 < 3) return null;
+      const v = [];
+      for (let k = s0; k < s1; k++) {
+        const idx = faceVertices[k];
+        if (idx < 0 || idx >= nv) return null;
+        v.push(idx);
+      }
+      const n = [facePlanes[f * 4], facePlanes[f * 4 + 1], facePlanes[f * 4 + 2]];
+      const d = facePlanes[f * 4 + 3];
+      out.push({ n, d, v });
+    }
+    return { verts: pts.map((p) => [p[0], p[1], p[2]]), faces: out };
+  }
+  return null;
+}
+
 // Mass, center of mass and inertia about it (shape frame) of a solid shape of unit density.
-function massProps(type, s, hull) {
+function massProps(type, s, hull, mesh) {
   const diag = (m, a, b, c) => ({ m, c: [0, 0, 0], I: [a, 0, 0, 0, b, 0, 0, 0, c] });
   if (type === GT.BOX) {
     const m = 8 * s[0] * s[1] * s[2];
@@ -214,6 +379,36 @@ function massProps(type, s, hull) {
     const t = mc * (L * L / 12 + r * r / 4) + ms * (0.4 * r * r + L * L / 4 + 3 * L * r / 8);
     return diag(mc + ms, t, t, 0.5 * mc * r * r + 0.4 * ms * r * r);
   }
+  if (type === GT.MESH && mesh && !hull) {
+    const v = mesh.vertices, idx = mesh.indices;
+    const nv = v.length / 3;
+    if (nv < 4 || idx.length < 12) return diag(0, 0, 0, 0);
+    const o = [0, 0, 0];
+    for (let i = 0; i < nv; i++) { o[0] += v[i * 3]; o[1] += v[i * 3 + 1]; o[2] += v[i * 3 + 2]; }
+    o[0] /= nv; o[1] /= nv; o[2] /= nv;
+    let m = 0, c = [0, 0, 0];
+    const C = new Array(9).fill(0);
+    const pt = (k) => [v[k * 3] - o[0], v[k * 3 + 1] - o[1], v[k * 3 + 2] - o[2]];
+    for (let t = 0; t + 2 < idx.length; t += 3) {
+      const a = pt(idx[t]), b = pt(idx[t + 1]), d = pt(idx[t + 2]);
+      const vol = dot(a, cross(b, d)) / 6;
+      m += vol;
+      c = add(c, scale(add(add(a, b), d), vol / 4));
+      for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) {
+        C[i * 3 + j] += (vol / 20) * (2 * (a[i] * a[j] + b[i] * b[j] + d[i] * d[j]) + a[i] * b[j] + a[j] * b[i] + a[i] * d[j] + a[j] * d[i] + b[i] * d[j] + b[j] * d[i]);
+      }
+    }
+    if (Math.abs(m) <= 1e-15) return diag(0, 0, 0, 0);
+    const sg = m < 0 ? -1 : 1;
+    m *= sg;
+    c = scale(c, sg / m);
+    for (let k = 0; k < 9; k++) C[k] *= sg;
+    const tr = C[0] + C[4] + C[8];
+    const I = [0, 1, 2].flatMap((i) => [0, 1, 2].map((j) => (i === j ? tr : 0) - C[i * 3 + j]));
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) I[i * 3 + j] -= m * ((i === j ? dot(c, c) : 0) - c[i] * c[j]);
+    return { m, c: add(c, o), I };
+  }
+  if (!hull) return diag(0, 0, 0, 0);
   // Convex hull: tetrahedra from an interior point over each face fan.
   const o = scale(hull.verts.reduce((a, v) => add(a, v), [0, 0, 0]), 1 / hull.verts.length);
   let m = 0, c = [0, 0, 0];
@@ -239,14 +434,26 @@ function massProps(type, s, hull) {
 
 // --- builder ---------------------------------------------------------------------------------
 export class SceneBuilder {
-  constructor({ gravity = [0, 0, -9.81], fps = 60 } = {}) {
+  constructor({ gravity = [0, 0, -9.81], fps = 60, boundMass = 0, boundInertia = 0 } = {}) {
     this.gravity = gravity;
     this.fps = fps;
+    this.boundMass = boundMass;
+    this.boundInertia = boundInertia;
     this.bodies = [];
     this.shapes = [];
     this.joints = [];
+    this.cables = [];
+    this.actuators = [];
     this.filters = [];
     this.visuals = [];
+  }
+
+  // Lower bounds on body mass and principal inertia moments (MuJoCo compiler boundmass/boundinertia).
+  setMassBounds(boundMass = 0, boundInertia = 0) {
+    if (boundMass < 0 || !Number.isFinite(boundMass)) throw new Error(`boundMass must be non-negative: ${boundMass}`);
+    if (boundInertia < 0 || !Number.isFinite(boundInertia)) throw new Error(`boundInertia must be non-negative: ${boundInertia}`);
+    this.boundMass = boundMass;
+    this.boundInertia = boundInertia;
   }
 
   // A rigid body. mass/com/inertia (3x3 row-major, about the COM) override the shapes' densities.
@@ -272,9 +479,38 @@ export class SceneBuilder {
   addShapeCapsule(body, { radius = 0.05, halfHeight = 0.5, ...o } = {}) { return this.addShape(body, GT.CAPSULE, [radius, halfHeight, 0], o); }
   addShapeCylinder(body, { radius = 0.05, halfHeight = 0.5, ...o } = {}) { return this.addShape(body, GT.CYLINDER, [radius, halfHeight, 0], o); }
   // Convex hull of `vertices` ([[x, y, z], ...] or a flat array), in the shape frame.
-  addShapeConvexHull(body, { vertices, ...o }) {
+  // When complete authored face tables (`faces` or `faceStart`/`faceVertices`/`facePlanes`) are given,
+  // they are preserved directly instead of rebuilding the hull.
+  addShapeConvexHull(body, { vertices, faces, facePlanes, faceStart, faceVertices, ...o }) {
     const pts = Array.isArray(vertices[0]) ? vertices : Array.from({ length: vertices.length / 3 }, (_, i) => [vertices[3 * i], vertices[3 * i + 1], vertices[3 * i + 2]]);
+    const preserved = authoredHull(pts, { faces, facePlanes, faceStart, faceVertices });
+    if (preserved) {
+      const cfg = { ...SHAPE_DEFAULTS, ...o };
+      this.shapes.push({ body, type: GT.CONVEX_MESH, size: [1, 1, 1], xform: [...(cfg.xform ?? IDENTITY)], hull: preserved, o: cfg });
+      return this.shapes.length - 1;
+    }
     return this.addShape(body, GT.CONVEX_MESH, [1, 1, 1], o, pts);
+  }
+  // Triangle mesh collision shape (preserves vertices + indices for MeshSDF when `sdf` is true).
+  addShapeMesh(body, { vertices, indices, sdf = true, sdfResolution, sdfMargin, scale: scl = [1, 1, 1], ...o }) {
+    const flat = Float32Array.from(Array.isArray(vertices[0]) ? vertices.flat() : vertices);
+    if (scl[0] !== 1 || scl[1] !== 1 || scl[2] !== 1) {
+      for (let i = 0; i < flat.length; i++) flat[i] *= scl[i % 3];
+    }
+    const idx = Uint32Array.from(indices);
+    if (flat.length < 9 || flat.length % 3 !== 0) throw new Error('addShapeMesh: vertices must contain at least 3 3D points');
+    if (idx.length < 3 || idx.length % 3 !== 0) throw new Error('addShapeMesh: indices must contain at least one triangle');
+    const cfg = { ...SHAPE_DEFAULTS, ...o };
+    let hull = null;
+    if (!sdf && flat.length >= 12) {
+      const pts = Array.from({ length: flat.length / 3 }, (_, i) => [flat[3 * i], flat[3 * i + 1], flat[3 * i + 2]]);
+      try { hull = convexHull(pts); } catch { hull = null; }
+    }
+    this.shapes.push({
+      body, type: GT.MESH, size: [scl[0], scl[1], scl[2]], xform: [...(cfg.xform ?? IDENTITY)],
+      hull, mesh: { vertices: flat, indices: idx }, sdf: Boolean(sdf), sdfResolution, sdfMargin, o: cfg,
+    });
+    return this.shapes.length - 1;
   }
   // Static infinite plane, normal along the shape's z.
   addGroundPlane({ height = 0, ...o } = {}) { return this.addShape(-1, GT.PLANE, [0, 0, 0], { xform: [0, 0, height, 0, 0, 0, 1], ...o }); }
@@ -285,13 +521,13 @@ export class SceneBuilder {
   // Keep two shapes from colliding.
   addCollisionFilter(shapeA, shapeB) { this.filters.push([shapeA, shapeB]); }
 
-  addJoint(type, parent, child, { parentXform = IDENTITY, childXform = IDENTITY, axes = [], linear = 0, q, label, collisionFilterParent = true, dofs, ...dof } = {}) {
-    this.joints.push({ type, parent, child, Xp: [...parentXform], Xc: [...childXform], axes, linear, q, label, filter: collisionFilterParent,
+  addJoint(type, parent, child, { parentXform = IDENTITY, childXform = IDENTITY, axes = [], linear = 0, q, label, collisionFilterParent = true, isLoop = false, dofs, ...dof } = {}) {
+    this.joints.push({ type, parent, child, Xp: [...parentXform], Xc: [...childXform], axes, linear, q, label, filter: collisionFilterParent, isLoop,
       dofs: dofs ?? axes.map(() => ({ ...DOF_DEFAULTS, ...dof })), mimic: null });
     return this.joints.length - 1;
   }
   // Scalar joints take Newton's dof settings: limitLower/Upper, targetPos/Vel, targetKe/Kd, damping,
-  // armature, effortLimit, velocityLimit, friction, and the initial coordinate q.
+  // armature, effortLimit, velocityLimit, friction, springStiffness, springRef, and initial coordinate q.
   addJointRevolute(parent, child, { axis = [1, 0, 0], ...o } = {}) { return this.addJoint(JT.REVOLUTE, parent, child, { axes: [axis], ...o }); }
   addJointPrismatic(parent, child, { axis = [1, 0, 0], ...o } = {}) { return this.addJoint(JT.PRISMATIC, parent, child, { axes: [axis], linear: 1, ...o }); }
   addJointBall(parent, child, o = {}) { return this.addJoint(JT.BALL, parent, child, { axes: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], ...o }); }
@@ -304,6 +540,43 @@ export class SceneBuilder {
     return this.addJoint(JT.D6, parent, child, { parentXform, childXform, q, label, collisionFilterParent,
       axes: entries.map((e) => e.axis), linear: linearAxes.length,
       dofs: entries.map(({ axis, ...cfg }) => ({ ...DOF_DEFAULTS, ...shared, ...cfg })) });
+  }
+  // Cable joint connecting `parent` (-1 for world) and `child` (extensible or inextensible).
+  addJointCable(parent, child, {
+    parentXform = IDENTITY, childXform = IDENTITY, extensible, restLength,
+    stretchStiffness = 0, stretchDamping = 0, bendStiffness = 0, bendDamping = 0,
+    twistStiffness = 0, twistDamping = 0, collisionFilterParent = true, label,
+  } = {}) {
+    const isExtensible = extensible !== undefined ? Boolean(extensible) : (Number.isFinite(stretchStiffness) && stretchStiffness > 0);
+    this.cables.push({
+      parent, child, Xp: [...parentXform], Xc: [...childXform],
+      extensible: isExtensible,
+      restLength: restLength ?? null,
+      stretchStiffness: isExtensible ? stretchStiffness : 0,
+      stretchDamping: isExtensible ? stretchDamping : 0,
+      bendStiffness, bendDamping, twistStiffness, twistDamping,
+      filter: collisionFilterParent,
+      label: label ?? `cable_${this.cables.length}`,
+    });
+    return this.cables.length - 1;
+  }
+  // Explicit loop closure (spherical/ball, revolute, or fixed) placed outside the spanning tree.
+  addLoopClosure({ type = 'spherical', parent = -1, child, parentXform = IDENTITY, childXform = IDENTITY, axis = [1, 0, 0], label, collisionFilterParent = false } = {}) {
+    if (type === 'spherical' || type === 'ball') {
+      return this.addJoint(JT.BALL, parent, child, { parentXform, childXform, axes: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], label: label ?? `loop_${this.joints.length}`, collisionFilterParent, isLoop: true });
+    }
+    if (type === 'revolute') {
+      return this.addJoint(JT.REVOLUTE, parent, child, { parentXform, childXform, axes: [axis], label: label ?? `loop_${this.joints.length}`, collisionFilterParent, isLoop: true });
+    }
+    if (type === 'fixed') {
+      return this.addJoint(JT.FIXED, parent, child, { parentXform, childXform, axes: [], label: label ?? `loop_${this.joints.length}`, collisionFilterParent, isLoop: true });
+    }
+    throw new Error(`unsupported loop closure type: ${type}`);
+  }
+  // Record an actuator descriptor (e.g. from MJCF) in the scene JSON.
+  addActuator(actuator) {
+    this.actuators.push({ ...actuator });
+    return this.actuators.length - 1;
   }
   // Change dof settings of an existing joint (e.g. drive gains from an actuator).
   setJointDofConfig(joint, axisIndex, cfg) { Object.assign(this.joints[joint].dofs[axisIndex], cfg); }
@@ -411,7 +684,7 @@ export class SceneBuilder {
     const loop = new Set();
     this.joints.forEach((j, i) => {
       if (j.child < 0 || j.child >= NB) throw new Error(`joint ${i}: bad child body ${j.child}`);
-      if (parentJoint[j.child] >= 0) loop.add(i); else parentJoint[j.child] = i;
+      if (j.isLoop || parentJoint[j.child] >= 0) loop.add(i); else parentJoint[j.child] = i;
     });
     // Final joint order: per root body, its (possibly implicit free) joint, then the user's tree joints
     // in insertion order; loop closures last. Parents must be added before their children.
@@ -442,6 +715,7 @@ export class SceneBuilder {
     // Joint arrays and initial coordinates.
     const J = { type: [], parent: [], child: [], X_p: [], X_c: [], axis: [], dof_dim: [], q_start: [0], qd_start: [0], articulation: art,
       q: [], qd: [], armature: [], ke: [], kd: [], effort: [], lower: [], upper: [], vel_limit: [], friction: [], passive_damping: [],
+      spring_stiffness: [], spring_ref: [],
       target_q: [], target_qd: [], mimic_joint: [], mimic_coeffs: [], friction_load_coefficient: [], label: [] };
     this.dofOf = [];
     order.forEach((k, idx) => {
@@ -464,6 +738,7 @@ export class SceneBuilder {
         J.axis.push(ax); J.armature.push(d.armature); J.ke.push(d.targetKe); J.kd.push(d.targetKd);
         J.effort.push(d.effortLimit); J.lower.push(d.limitLower); J.upper.push(d.limitUpper);
         J.vel_limit.push(d.velocityLimit); J.friction.push(d.friction); J.passive_damping.push(d.damping);
+        J.spring_stiffness.push(d.springStiffness ?? 0); J.spring_ref.push(d.springRef ?? 0);
         J.target_qd.push(d.targetVel);
       });
       J.qd_start.push(J.axis.length);
@@ -507,7 +782,8 @@ export class SceneBuilder {
       const parts = [];
       for (const s of this.shapes) {
         if (s.body !== i || s.type === GT.PLANE || !(s.o.mass > 0 || s.o.density > 0)) continue;
-        const p = massProps(s.type, s.size, s.hull);
+        const p = massProps(s.type, s.size, s.hull, s.mesh);
+        if (p.m <= 0) continue;
         const rho = s.o.mass > 0 ? s.o.mass / p.m : s.o.density;
         const pm = p.m * rho;
         const pc = add(s.xform.slice(0, 3), qrot(s.xform.slice(3), p.c));
@@ -524,15 +800,25 @@ export class SceneBuilder {
           I[r * 3 + s] += v + p.m * ((r === s ? dot(d, d) : 0) - d[r] * d[s]);
         }
       }
-      bodies.mass.push(b.mass ?? m);
+      let finalMass = b.mass ?? m;
+      let finalI = b.inertia ?? (b.mass !== undefined && m > 0 ? I.map((v) => (v * b.mass) / m) : I);
+      if (this.boundMass > 0 && finalMass < this.boundMass) finalMass = this.boundMass;
+      if (this.boundInertia > 0) {
+        const ax = principalAxes(finalI);
+        const clamped = ax.moments.map((v) => Math.max(v, this.boundInertia));
+        if (clamped[0] !== ax.moments[0] || clamped[1] !== ax.moments[1] || clamped[2] !== ax.moments[2]) {
+          finalI = ax.isIdentity ? [clamped[0], 0, 0, 0, clamped[1], 0, 0, 0, clamped[2]] : reconstructSym3(ax.rotation, clamped);
+        }
+      }
+      bodies.mass.push(finalMass);
       bodies.com.push(b.com ?? c);
-      bodies.inertia.push(b.inertia ?? (b.mass !== undefined && m > 0 ? I.map((v) => (v * b.mass) / m) : I));
+      bodies.inertia.push(finalI);
       bodies.twist.push(b.twist); bodies.label.push(b.label);
       bodies.kinematic.push(b.kinematic); bodies.no_gravity.push(!b.gravity);
     });
     this.resolveDampratio(order, art, jointAt, parentJoint, J, pose, bodies);
 
-    // Binary blob: hull geometry and visual meshes.
+    // Binary blob: hull geometry, triangle collision meshes, and visual meshes.
     const chunks = [];
     let size = 0;
     const put = (arr) => { const off = size; chunks.push(arr); size += arr.byteLength; return { off, n: arr.length }; };
@@ -545,10 +831,18 @@ export class SceneBuilder {
         torsion_radius: 0, world: o.world };
       if (s.type === GT.PLANE) entry.plane = true;
       else {
-        const fv = [], fstart = [], fn = [];
-        for (const f of s.hull.faces) { fstart.push(fv.length); fv.push(...f.v); fn.push(...f.n, f.d); }
-        entry.hull = { verts: put(Float32Array.from(s.hull.verts.flat())), face_planes: put(Float32Array.from(fn)),
-          face_start: put(Uint32Array.from([...fstart, fv.length])), face_verts: put(Uint32Array.from(fv)), nv: s.hull.verts.length, nf: s.hull.faces.length };
+        if (s.hull) {
+          const fv = [], fstart = [], fn = [];
+          for (const f of s.hull.faces) { fstart.push(fv.length); fv.push(...f.v); fn.push(...f.n, f.d); }
+          entry.hull = { verts: put(Float32Array.from(s.hull.verts.flat())), face_planes: put(Float32Array.from(fn)),
+            face_start: put(Uint32Array.from([...fstart, fv.length])), face_verts: put(Uint32Array.from(fv)), nv: s.hull.verts.length, nf: s.hull.faces.length };
+        }
+        if (s.mesh) {
+          entry.mesh = { v: put(s.mesh.vertices), i: put(s.mesh.indices), nv: s.mesh.vertices.length / 3, nt: s.mesh.indices.length / 3 };
+          entry.sdf = s.sdf;
+          if (s.sdfResolution != null) entry.sdf_resolution = s.sdfResolution;
+          if (s.sdfMargin != null) entry.sdf_margin = s.sdfMargin;
+        }
         if (s.type === GT.SPHERE) entry.prim = { kind: 1, r: s.size[0], h: 0 };
         if (s.type === GT.CAPSULE) entry.prim = { kind: 2, r: s.size[0], h: s.size[1] };
       }
@@ -556,9 +850,28 @@ export class SceneBuilder {
       shapes.push(entry);
     });
     const visuals = this.visuals.map((v) => ({ body: v.body, xf: v.xform, color: v.color, mesh: { v: put(v.vertices), i: put(v.indices) } }));
-    // Newton's collision_filter_parent: a joint's two bodies do not collide.
+    // Cable joint descriptors for sim.js / cable.js.
+    const cables = this.cables.map((c) => {
+      if (c.child < 0 || c.child >= NB) throw new Error(`cable ${c.label}: bad child body ${c.child}`);
+      if (c.parent >= NB) throw new Error(`cable ${c.label}: bad parent body ${c.parent}`);
+      let restLength = c.restLength;
+      if (restLength == null) {
+        const wp = c.parent >= 0 ? tmul(pose[c.parent], c.Xp) : c.Xp;
+        const wc = tmul(pose[c.child], c.Xc);
+        restLength = norm(sub(wc.slice(0, 3), wp.slice(0, 3)));
+      }
+      return {
+        parent: c.parent, child: c.child, X_p: c.Xp, X_c: c.Xc,
+        extensible: c.extensible, rest_length: restLength,
+        stretch_stiffness: c.stretchStiffness, stretch_damping: c.stretchDamping,
+        bend_stiffness: c.bendStiffness, bend_damping: c.bendDamping,
+        twist_stiffness: c.twistStiffness, twist_damping: c.twistDamping,
+        label: c.label,
+      };
+    });
+    // Newton's collision_filter_parent: a joint's (or cable's) two bodies do not collide.
     const pairs = new Set(this.filters.map(([a, b]) => [Math.min(a, b), Math.max(a, b)].join()));
-    for (const j of this.joints) {
+    for (const j of [...this.joints, ...this.cables]) {
       if (!j.filter || j.parent < 0) continue;
       this.shapes.forEach((sa, a) => this.shapes.forEach((sb, b) => {
         if (a < b && ((sa.body === j.parent && sb.body === j.child) || (sa.body === j.child && sb.body === j.parent))) pairs.add(`${a},${b}`);
@@ -571,6 +884,7 @@ export class SceneBuilder {
     const s = { substeps: 4, iterations: 12, enable_joint_limits: true, ...solver };
     const json = {
       gravity: this.gravity, fps: this.fps, substeps: s.substeps, iterations: s.iterations, bodies, joints: J, shapes, visuals,
+      cables, actuators: this.actuators,
       filters: [...pairs].map((p) => p.split(',').map(Number)).map(([a, b]) => [index.get(a), index.get(b)]),
       mimics: [], targets, target_frames: 0, driven: 0, integral_count: 0, demo: 'built', control: null, solver: s, info: {},
       joint_type_names: { ...JT }, geo_type_names: { ...GT },

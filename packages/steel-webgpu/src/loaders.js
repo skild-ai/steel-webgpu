@@ -1,6 +1,7 @@
 // Asset loaders that fill a SceneBuilder: URDF, MJCF and USDA (UsdPhysics), plus STL and OBJ meshes.
 // They follow Newton's importers where those define the meaning (frames, damping, inertia overrides).
-// Collision meshes become convex hulls of their vertices: the solver has no triangle-mesh collision.
+// Collision meshes become convex hulls of their vertices unless triangle-mesh SDF collision is used.
+import { computePrincipalInertia } from './builder.js';
 
 const IDENTITY = [0, 0, 0, 0, 0, 0, 1];
 
@@ -87,7 +88,113 @@ const resolveUrl = (path, base, packages = {}) => {
   return base ? new URL(path, base).href : path;
 };
 const meshKind = (url) => url.split('?')[0].split('.').pop().toLowerCase();
+const fetchText = async (url) => {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`fetch ${url}: HTTP ${r.status}`);
+  return r.text();
+};
+
+const unescapeXML = (s) => s.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|lt|gt|amp|quot|apos);/g, (_, e) => {
+  if (e === 'lt') return '<';
+  if (e === 'gt') return '>';
+  if (e === 'amp') return '&';
+  if (e === 'quot') return '"';
+  if (e === 'apos') return "'";
+  return String.fromCodePoint(e[1] === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10));
+});
+
+// Pure-JS iterative XML parser used when DOMParser is unavailable (e.g. Node/Vitest/workers).
+function parseXML(text) {
+  const stack = [];
+  let root = null;
+  let i = 0;
+  const n = text.length;
+  const makeEl = (tagName, attrMap) => ({
+    tagName,
+    children: [],
+    attributes: Object.entries(attrMap).map(([name, value]) => ({ name, value })),
+    _attrs: attrMap,
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; },
+    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k); },
+  });
+  while (i < n) {
+    const lt = text.indexOf('<', i);
+    if (lt < 0) break;
+    i = lt;
+    if (text.startsWith('<!--', i)) {
+      const end = text.indexOf('-->', i + 4);
+      if (end < 0) throw new Error('XML: unclosed comment');
+      i = end + 3;
+      continue;
+    }
+    if (text.startsWith('<![CDATA[', i)) {
+      const end = text.indexOf(']]>', i + 9);
+      if (end < 0) throw new Error('XML: unclosed CDATA');
+      i = end + 3;
+      continue;
+    }
+    if (text.startsWith('<?', i)) {
+      const end = text.indexOf('?>', i + 2);
+      if (end < 0) throw new Error('XML: unclosed processing instruction');
+      i = end + 2;
+      continue;
+    }
+    if (text.startsWith('<!', i)) {
+      const end = text.indexOf('>', i + 2);
+      if (end < 0) throw new Error('XML: unclosed declaration');
+      i = end + 1;
+      continue;
+    }
+    if (text[i + 1] === '/') {
+      const end = text.indexOf('>', i + 2);
+      if (end < 0) throw new Error('XML: unclosed closing tag');
+      const name = text.slice(i + 2, end).trim();
+      const top = stack.pop();
+      if (!top || top.tagName !== name) throw new Error(`XML: mismatched closing tag </${name}>`);
+      i = end + 1;
+      continue;
+    }
+    i++; // skip '<'
+    const nameStart = i;
+    while (i < n && !/[\s/>]/.test(text[i])) i++;
+    const tagName = text.slice(nameStart, i);
+    if (!tagName) throw new Error('XML: empty tag name');
+    const attrMap = {};
+    let selfClose = false;
+    while (i < n) {
+      while (i < n && /\s/.test(text[i])) i++;
+      if (i >= n) throw new Error(`XML: unclosed tag <${tagName}>`);
+      if (text[i] === '>') { i++; break; }
+      if (text[i] === '/' && text[i + 1] === '>') { selfClose = true; i += 2; break; }
+      const aStart = i;
+      while (i < n && !/[\s=/>]/.test(text[i])) i++;
+      const aName = text.slice(aStart, i);
+      while (i < n && /\s/.test(text[i])) i++;
+      if (text[i] !== '=') throw new Error(`XML: expected '=' after attribute ${aName}`);
+      i++;
+      while (i < n && /\s/.test(text[i])) i++;
+      const q = text[i];
+      if (q !== '"' && q !== "'") throw new Error(`XML: expected quote for attribute ${aName}`);
+      i++;
+      const vStart = i;
+      const vEnd = text.indexOf(q, i);
+      if (vEnd < 0) throw new Error(`XML: unclosed attribute value for ${aName}`);
+      attrMap[aName] = unescapeXML(text.slice(vStart, vEnd));
+      i = vEnd + 1;
+    }
+    const el = makeEl(tagName, attrMap);
+    if (stack.length) stack[stack.length - 1].children.push(el);
+    else if (!root) root = el;
+    else throw new Error('XML: multiple root elements');
+    if (!selfClose) stack.push(el);
+  }
+  if (stack.length) throw new Error(`XML: unclosed tag <${stack[stack.length - 1].tagName}>`);
+  if (!root) throw new Error('XML: empty document');
+  return root;
+}
+
 const xml = (text) => {
+  if (typeof DOMParser === 'undefined') return parseXML(text);
   const doc = new DOMParser().parseFromString(text, 'application/xml');
   const err = doc.querySelector('parsererror');
   if (err) throw new Error(`XML: ${err.textContent.slice(0, 200)}`);
@@ -259,18 +366,31 @@ function addURDFJoint(builder, j, parent, child, parentXform) {
   throw new Error(`URDF joint type ${type} is not supported`);
 }
 
-// --- MJCF --------------------------------------------------------------------------------------
-async function fetchText(url) {
-  const r = await fetch(url);
-  if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
-  return r.text();
-}
-
 // <include file>: as in MuJoCo, the children of the file's <mujoco> root replace the element, at any depth and
 // recursively. The path resolves against the main file, else against the including file; a file is included once.
+// Works iteratively on both browser/happy-dom Element trees and the lightweight Node XML fallback.
 async function expandIncludes(doc, base, loadText) {
-  const from = new Map(), seen = new Set();
-  for (let inc; (inc = doc.querySelector('include'));) {
+  const from = new Map(), depth = new Map(), seen = new Set();
+  const findNext = () => {
+    const stack = [doc];
+    while (stack.length) {
+      const el = stack.pop();
+      const ch = el.children;
+      for (let i = 0; i < ch.length; i++) if (ch[i].tagName === 'include') return { parent: el, inc: ch[i] };
+      for (let i = ch.length - 1; i >= 0; i--) stack.push(ch[i]);
+    }
+    return null;
+  };
+  const tagIncludes = (node, url, d) => {
+    const stack = [node];
+    while (stack.length) {
+      const el = stack.pop();
+      if (el.tagName === 'include') { from.set(el, url); depth.set(el, d); }
+      for (const c of el.children) stack.push(c);
+    }
+  };
+  for (let hit; (hit = findNext());) {
+    const { parent, inc } = hit;
     const file = inc.getAttribute('file');
     if (!file) throw new Error('MJCF <include> has no file');
     const urls = [...new Set([new URL(file, base).href, new URL(file, from.get(inc) ?? base).href])];
@@ -278,32 +398,69 @@ async function expandIncludes(doc, base, loadText) {
     for (const u of urls) { try { text = await loadText(u); url = u; break; } catch (e) { err ??= e; } }
     if (url === undefined) throw err;
     if (seen.has(url)) throw new Error(`MJCF include ${file}: already included`);
+    const nextDepth = (depth.get(inc) ?? 0) + 1;
+    if (nextDepth > 16) throw new Error('MJCF: includes nest more than 16 deep (a cycle?)');
     seen.add(url);
     const root = xml(text);
     if (root.tagName !== 'mujoco') throw new Error(`MJCF include ${file}: root is <${root.tagName}>, not <mujoco>`);
-    for (const c of [...root.children]) {
-      const n = doc.ownerDocument.importNode(c, true);
-      for (const i of [n, ...n.querySelectorAll('include')]) if (i.tagName === 'include') from.set(i, url);
-      inc.parentNode.insertBefore(n, inc);
+    const raw = [...root.children];
+    if (Array.isArray(parent.children)) {
+      for (const n of raw) tagIncludes(n, url, nextDepth);
+      const idx = parent.children.indexOf(inc);
+      parent.children.splice(idx, 1, ...raw);
+    } else {
+      const ownerDoc = parent.ownerDocument;
+      for (const c of raw) {
+        const n = ownerDoc ? ownerDoc.importNode(c, true) : c;
+        tagIncludes(n, url, nextDepth);
+        parent.insertBefore(n, inc);
+      }
+      parent.removeChild(inc);
     }
-    inc.remove();
   }
 }
 
+// --- MJCF --------------------------------------------------------------------------------------
 // Add an MJCF model (includes, worldbody, nested defaults, mesh assets, joints, position/velocity/PD-general actuators,
-// contact excludes). Several hinge/slide joints in one body become one D6 joint (slides first), as
-// in Newton. baseUrl resolves includes, and mesh files against the compiler meshdir.
-export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadMesh = fetchMesh, loadText = fetchText, material = {} } = {}) {
+// contact excludes, and joint equalities). Several hinge/slide joints in one body become one D6 joint (slides first), as
+// in Newton. baseUrl resolves includes, and mesh files against the compiler meshdir/assetdir.
+export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadMesh = fetchMesh, loadText, loadFile, material = {} } = {}) {
+  const rootBase = baseUrl ?? (typeof location !== 'undefined' ? location.href : 'http://localhost/');
+  const reader = loadText ?? loadFile ?? fetchText;
   const doc = xml(text);
-  await expandIncludes(doc, baseUrl ?? location.href, loadText);
+  await expandIncludes(doc, rootBase, reader);
   // Repeated <compiler>, top-level <default> and <worldbody> sections (one per included file) add up, later ones winning.
   const compiler = Object.assign({}, ...kids(doc, 'compiler').map((c) => Object.fromEntries([...c.attributes].map((a) => [a.name, a.value]))));
   const degrees = (compiler.angle ?? 'degree') === 'degree';
   const eulerseq = compiler.eulerseq ?? 'xyz';
+  const autoLimits = (compiler.autolimits ?? 'true') !== 'false';
+  const inertiaFromGeom = compiler.inertiafromgeom ?? 'auto';
+  const boundMass = compiler.boundmass !== undefined ? +compiler.boundmass : 0;
+  const boundInertia = compiler.boundinertia !== undefined ? +compiler.boundinertia : 0;
+  if (boundMass < 0 || !Number.isFinite(boundMass)) throw new Error(`MJCF compiler boundmass must be non-negative: ${boundMass}`);
+  if (boundInertia < 0 || !Number.isFinite(boundInertia)) throw new Error(`MJCF compiler boundinertia must be non-negative: ${boundInertia}`);
+  if (boundMass > 0 || boundInertia > 0) builder.setMassBounds(boundMass, boundInertia);
   // meshdir falls back to assetdir; with neither, meshes resolve next to the model file.
   const meshdir = compiler.meshdir ?? compiler.assetdir ?? '';
-  const meshBase = new URL(meshdir && meshdir.replace(/\/?$/, '/'), baseUrl ?? location.href).href;
+  const meshBase = new URL(meshdir && meshdir.replace(/\/?$/, '/'), rootBase).href;
   const ang = (v) => (degrees ? (v * Math.PI) / 180 : v);
+
+  const applyMassBounds = (mass, inertia) => {
+    const m = Math.max(mass, boundMass);
+    let I = inertia;
+    if (boundInertia > 0) {
+      const p = computePrincipalInertia(m, [0, 0, 0], I);
+      const clamped = p.principalInertia.map((v) => Math.max(v, boundInertia));
+      if (clamped[0] !== p.principalInertia[0] || clamped[1] !== p.principalInertia[1] || clamped[2] !== p.principalInertia[2]) {
+        const R = p.principalAxes;
+        I = new Array(9).fill(0);
+        for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) {
+          I[r * 3 + c] = R[r * 3] * clamped[0] * R[c * 3] + R[r * 3 + 1] * clamped[1] * R[c * 3 + 1] + R[r * 3 + 2] * clamped[2] * R[c * 3 + 2];
+        }
+      }
+    }
+    return { mass: m, inertia: I };
+  };
 
   // Default classes: name -> { tag: attributes }, each inheriting its parent's.
   const classes = new Map();
@@ -454,7 +611,10 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
       }
       const fr = nums(a.friction, []);
       const opts = { xform: xf, ...material, ...(fr.length ? { mu: fr[0] } : {}), ...(fr.length > 1 ? { muTorsional: fr[1] } : {}), ...(fr.length > 2 ? { muRolling: fr[2] } : {}) };
-      if (a.mass !== undefined) opts.mass = +a.mass; else opts.density = +(a.density ?? 1000);
+      // When inertiafromgeom="false", keep collision shapes without contributing mass or inertia.
+      if (inertiaFromGeom === 'false') { delete opts.mass; opts.density = 0; }
+      else if (a.mass !== undefined) opts.mass = +a.mass;
+      else opts.density = +(a.density ?? 1000);
       if (type === 'sphere') builder.addShapeSphere(body, { radius: size[0], ...opts });
       else if (type === 'box') builder.addShapeBox(body, { hx: size[0], hy: size[1], hz: size[2], ...opts });
       else if (type === 'capsule') builder.addShapeCapsule(body, { radius: size[0], halfHeight: half, ...opts });
@@ -467,10 +627,16 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
     for (const f of kids(el, 'frame')) await addGeoms(f, body, tmul(frame, pose(attrs(f, cls))), f.getAttribute('childclass') ?? cls, parts);
   };
 
-  const bodies = new Map(), joints = new Map(), dofOf = new Map();
+  const bodies = new Map(), joints = new Map(), dofOf = new Map(), jointRefs = new Map();
+  const MIN_VAL = 1e-15; // MuJoCo mjMINVAL
+  // Returns whether this subtree supplies welded inertia to its parent (used when inertiafromgeom="false").
   const walk = async (el, parent, parentWorld, frame, cls) => {
+    let anyWeldedInertia = false;
     for (const c of el.children) {
-      if (c.tagName === 'frame') { await walk(c, parent, parentWorld, tmul(frame, pose(attrs(c, cls))), c.getAttribute('childclass') ?? cls); continue; }
+      if (c.tagName === 'frame') {
+        if (await walk(c, parent, parentWorld, tmul(frame, pose(attrs(c, cls))), c.getAttribute('childclass') ?? cls)) anyWeldedInertia = true;
+        continue;
+      }
       if (c.tagName !== 'body') continue;
       const a = attrs(c, cls);
       const ccls = c.getAttribute('childclass') ?? cls;
@@ -484,21 +650,27 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
       const pj = [...tmul(local, [...jpos, 0, 0, 0, 1]).slice(0, 3), ...local.slice(3)];
       const label = js.length ? js.map(([x, ja]) => ja.name ?? `${name}_joint`).join('_') : `${name}_joint`;
       const free = js.find(([x, ja]) => x.tagName === 'freejoint' || ja.type === 'free');
+      const welded = !free && js.length === 0;
       const cfgOf = (ja, linear) => {
         const cfg = { armature: +(ja.armature ?? 0), friction: +(ja.frictionloss ?? 0), damping: +(ja.damping ?? 0) };
+        // Authored body frames already represent qpos = ref; measure coordinates, limits, and springref
+        // relative to ref so the joint starts at q = 0 in the authored reference pose.
+        const ref = linear ? +(ja.ref ?? 0) : ang(+(ja.ref ?? 0));
+        if (ja.name) jointRefs.set(ja.name, ref);
         const range = nums(ja.range, null);
-        const limited = ja.limited ?? 'auto';
-        if (range && limited !== 'false') {
-          const ref = linear ? +(ja.ref ?? 0) : ang(+(ja.ref ?? 0));
+        const limited = ja.limited === 'true' || (ja.limited !== 'false' && autoLimits && range !== null);
+        if (range && limited) {
           cfg.limitLower = (linear ? range[0] : ang(range[0])) - ref;
           cfg.limitUpper = (linear ? range[1] : ang(range[1])) - ref;
         }
+        if (ja.stiffness !== undefined) cfg.springStiffness = +ja.stiffness;
+        if (ja.springref !== undefined || ref !== 0) cfg.springRef = (linear ? +(ja.springref ?? 0) : ang(+(ja.springref ?? 0))) - ref;
         if (ja.actuatorfrcrange) { const r = nums(ja.actuatorfrcrange); cfg.effortLimit = Math.max(Math.abs(r[0]), Math.abs(r[1])); }
         return cfg;
       };
       let j;
       if (free) j = builder.addJointFree(body, { label: free[1].name ?? `${name}_joint` });
-      else if (!js.length) j = builder.addJointFixed(parent, body, { parentXform: parent < 0 ? worldXf : local, label });
+      else if (welded) j = builder.addJointFixed(parent, body, { parentXform: parent < 0 ? worldXf : local, label });
       else if (js.length === 1 && js[0][1].type === 'ball') {
         j = builder.addJointBall(parent, body, { parentXform: parent < 0 ? tmul(worldXf, [...jpos, 0, 0, 0, 1]) : pj, childXform: [...jpos, 0, 0, 0, 1], label, ...cfgOf(js[0][1], false) });
       } else {
@@ -515,8 +687,8 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
       }
       if (!free && js.length === 1 && js[0][1].name) dofOf.set(js[0][1].name, [j, 0]);
       joints.set(label, j);
-      const inertial = kids(c, 'inertial')[0], fromGeoms = compiler.inertiafromgeom ?? 'auto';
-      const parts = fromGeoms === 'true' || (!inertial && fromGeoms !== 'false') ? [] : null;
+      const inertial = kids(c, 'inertial')[0];
+      const parts = inertiaFromGeom === 'true' || (!inertial && inertiaFromGeom !== 'false') ? [] : null;
       await addGeoms(c, body, IDENTITY, ccls, parts);
       if (parts) {
         const m = parts.reduce((s, p) => s + p.m, 0), com = [0, 1, 2].map((i) => (m > 0 ? parts.reduce((s, p) => s + p.m * p.c[i], 0) / m : 0));
@@ -525,15 +697,20 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
           const d = [0, 1, 2].map((i) => p.c[i] - com[i]), dd = d[0] ** 2 + d[1] ** 2 + d[2] ** 2;
           for (let k = 0; k < 9; k++) I[k] += p.I[k] + p.m * ((k % 4 === 0 ? dd : 0) - d[Math.floor(k / 3)] * d[k % 3]);
         }
-        builder.setBodyInertia(body, { mass: m, com, inertia: I });
+        const bounded = applyMassBounds(m, I);
+        builder.setBodyInertia(body, { mass: bounded.mass, com, inertia: bounded.inertia });
       } else if (inertial) {
         const ia = attrs(inertial, ccls);
         const f = pose(ia);
         let I;
         if (ia.diaginertia) { const d = nums(ia.diaginertia); I = [d[0], 0, 0, 0, d[1], 0, 0, 0, d[2]]; }
         else { const v = nums(ia.fullinertia, [0, 0, 0, 0, 0, 0]); I = [v[0], v[3], v[4], v[3], v[1], v[5], v[4], v[5], v[2]]; }
-        builder.setBodyInertia(body, { mass: +(ia.mass ?? 0), com: f.slice(0, 3), inertia: rotateInertia(I, f.slice(3)) });
-      } else builder.setBodyInertia(body, { mass: 0, com: [0, 0, 0], inertia: new Array(9).fill(0) });  // inertiafromgeom="false"
+        const bounded = applyMassBounds(+(ia.mass ?? 0), rotateInertia(I, f.slice(3)));
+        builder.setBodyInertia(body, { mass: bounded.mass, com: f.slice(0, 3), inertia: bounded.inertia });
+      } else if (inertiaFromGeom === 'false') {
+        const bounded = applyMassBounds(0, [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        builder.setBodyInertia(body, { mass: bounded.mass, com: [0, 0, 0], inertia: bounded.inertia });
+      }
       await walk(c, body, worldXf, IDENTITY, ccls);
     }
   };
@@ -542,22 +719,57 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
     await walk(world, -1, xform, IDENTITY, 'main');
   }
 
-  // Actuators: position (kp, kv or dampratio), velocity (kv) and PD general servos set the joint's drive gains. A
-  // dampratio is resolved to damping by finalize(), from the dof's inertia, as MuJoCo's compiler does.
+  // Actuators: position (kp, kv or dampratio), velocity (kv), motor, and PD-general set joint drive gains & limits,
+  // scaled by MJCF gearing (gains scale by gear^2, force limits by |gear|, position ctrlrange shifted by gear * ref).
+  // A dampratio is resolved to damping by finalize(), from the dof's inertia, as MuJoCo's compiler does.
+  const actuators = [];
   for (const act of kids(doc, 'actuator').flatMap((a) => [...a.children])) {
     if (!ACTUATORS.has(act.tagName)) continue;
     const a = Object.fromEntries([...act.attributes].map((x) => [x.name, x.value]));
     const target = dofOf.get(a.joint);
     if (!target) continue;
+    const gear = nums(a.gear, [1])[0];
+    const gainScale = gear * gear;
+    const fr = nums(a.forcerange, null);
+    const forceLimited = a.forcelimited === 'true' || (a.forcelimited !== 'false' && autoLimits && fr !== null);
+    const bound = forceLimited && fr ? Math.max(Math.abs(fr[0]), Math.abs(fr[1])) : null;
+    const jointBound = bound !== null && gear !== 0 ? Math.abs(gear) * bound : undefined;
+    const cr = nums(a.ctrlrange, null);
+    const ctrlLimited = a.ctrllimited === 'true' || (a.ctrllimited !== 'false' && autoLimits && cr !== null);
+    let controlRange = ctrlLimited && cr ? [cr[0], cr[1]] : null;
+    if (act.tagName === 'position') {
+      const ref = jointRefs.get(a.joint) ?? 0;
+      if (controlRange) controlRange = [controlRange[0] - gear * ref, controlRange[1] - gear * ref];
+    }
+
     const cls = a.class ?? 'main';
     const s = writeActuator(actSlots.get(cls) ?? MAIN_ACTUATOR, act.tagName, a, cls);
     const kp = s.gainprm[0] ?? 0, b1 = s.biasprm[1] ?? 0, b2 = s.biasprm[2] ?? 0;
     if (s.both) console.warn(`MJCF position actuator on ${a.joint} sets both kv and dampratio; kv is used`);
-    if (act.tagName === 'velocity') builder.setJointDofConfig(target[0], target[1], { targetKd: kp });
-    else if (s.biastype === 'affine' && s.gaintype === 'fixed' && Math.abs(kp + b1) <= 1e-9 * Math.abs(kp)) {
+    if (act.tagName === 'velocity') {
+      const cfg = { targetKd: kp * gainScale };
+      if (jointBound !== undefined) cfg.effortLimit = jointBound;
+      builder.setJointDofConfig(target[0], target[1], cfg);
+    } else if (s.biastype === 'affine' && s.gaintype === 'fixed' && Math.abs(kp + b1) <= 1e-9 * Math.abs(kp)) {
       // A PD servo (gain kp, bias -kp, -kv) becomes the joint drive; Newton leaves it to MuJoCo's actuators.
-      builder.setJointDofConfig(target[0], target[1], { targetKe: kp, targetKd: b2 < 0 ? -b2 : 0, dampratio: b2 > 0 ? b2 : 0 });
+      const cfg = { targetKe: kp * gainScale, targetKd: b2 < 0 ? -b2 * gainScale : 0, dampratio: b2 > 0 ? b2 : 0 };
+      if (jointBound !== undefined) cfg.effortLimit = jointBound;
+      builder.setJointDofConfig(target[0], target[1], cfg);
+    } else if (act.tagName === 'motor') {
+      if (jointBound !== undefined) builder.setJointDofConfig(target[0], target[1], { effortLimit: jointBound });
     }
+    const desc = {
+      name: a.name ?? `${a.joint}_${act.tagName}`,
+      joint: target[0],
+      dofIndex: target[1],
+      jointName: a.joint,
+      kind: act.tagName,
+      gear,
+      controlRange,
+      forceRange: forceLimited && fr ? [fr[0], fr[1]] : null,
+    };
+    actuators.push(desc);
+    if (typeof builder.addActuator === 'function') builder.addActuator(desc);
   }
   // <contact><exclude body1 body2>: no collisions between the two bodies' shapes.
   for (const ex of kids(doc, 'contact').flatMap((c) => kids(c, 'exclude'))) {
@@ -582,7 +794,7 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
     if (c.slice(2).some((x) => x !== 0)) console.warn(`MJCF joint equality ${n1} = f(${n2}): polycoef terms past the linear one are dropped`);
     builder.setJointMimic(f[0], r[0], [c[0], c[1]]);
   }
-  return { bodies, joints, dofs: dofOf };
+  return { bodies, joints, dofs: dofOf, jointRefs, actuators };
 }
 
 // --- USDA (UsdPhysics) -------------------------------------------------------------------------

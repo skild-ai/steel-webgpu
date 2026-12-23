@@ -14,9 +14,301 @@ import math
 from pathlib import Path
 
 import numpy as np
+import warp as wp
 import newton
 
 CYL_SEGMENTS = 24
+SDF_BRICK_SIZE = 8
+SDF_COARSE_STRIDE = 2
+SDF_EMPTY_BRICK = 0xFFFFFFFF
+
+
+@wp.kernel
+def _cook_sdf_coarse_kernel(
+    mesh: wp.uint64,
+    origin: wp.vec3,
+    coarse_cell: wp.vec3,
+    nx: int,
+    ny: int,
+    nz: int,
+    out_dist: wp.array[float],
+):
+    tid = wp.tid()
+    cx = tid % nx
+    rem = tid // nx
+    cy = rem % ny
+    cz = rem // ny
+    p = wp.vec3(
+        origin[0] + coarse_cell[0] * float(cx),
+        origin[1] + coarse_cell[1] * float(cy),
+        origin[2] + coarse_cell[2] * float(cz),
+    )
+    res = wp.mesh_query_point_sign_winding_number(mesh, p, 1.0e6)
+    if res.result:
+        cp = wp.mesh_eval_position(mesh, res.face, res.u, res.v)
+        out_dist[tid] = res.sign * wp.length(p - cp)
+    else:
+        out_dist[tid] = 1.0e6
+
+
+@wp.kernel
+def _cook_sdf_bricks_kernel(
+    mesh: wp.uint64,
+    origin: wp.vec3,
+    cell: wp.vec3,
+    brick_coords: wp.array[wp.vec3i],
+    brick_table: wp.array[wp.uint32],
+    brick_dims: wp.vec3i,
+    coarse_dist: wp.array[float],
+    coarse_dims: wp.vec3i,
+    out_bricks: wp.array[float],
+):
+    tid = wp.tid()
+    b_idx = tid >> 9
+    local = tid & 511
+    lx = local & 7
+    ly = (local >> 3) & 7
+    lz = (local >> 6) & 7
+    bc = brick_coords[b_idx]
+    bx = bc[0]
+    by = bc[1]
+    bz = bc[2]
+    x0 = int(bx)
+    if lx == 0 and bx > 0:
+        x0 = bx - 1
+    y0 = int(by)
+    if ly == 0 and by > 0:
+        y0 = by - 1
+    z0 = int(bz)
+    if lz == 0 and bz > 0:
+        z0 = bz - 1
+    touches_empty = int(0)
+    for nz_i in range(z0, bz + 1):
+        for ny_i in range(y0, by + 1):
+            for nx_i in range(x0, bx + 1):
+                flat = nx_i + brick_dims[0] * (ny_i + brick_dims[1] * nz_i)
+                if brick_table[flat] == wp.uint32(0xFFFFFFFF):
+                    touches_empty = 1
+    gx = bx * 8 + lx
+    gy = by * 8 + ly
+    gz = bz * 8 + lz
+    if touches_empty != 0:
+        cx = wp.min(gx >> 1, coarse_dims[0] - 2)
+        cy = wp.min(gy >> 1, coarse_dims[1] - 2)
+        cz = wp.min(gz >> 1, coarse_dims[2] - 2)
+        fx = 0.5 * float(gx & 1)
+        fy = 0.5 * float(gy & 1)
+        fz = 0.5 * float(gz & 1)
+        sy = coarse_dims[0]
+        sz = coarse_dims[0] * coarse_dims[1]
+        base = cx + sy * cy + sz * cz
+        d000 = coarse_dist[base]
+        d100 = coarse_dist[base + 1]
+        d010 = coarse_dist[base + sy]
+        d110 = coarse_dist[base + sy + 1]
+        d001 = coarse_dist[base + sz]
+        d101 = coarse_dist[base + sz + 1]
+        d011 = coarse_dist[base + sz + sy]
+        d111 = coarse_dist[base + sz + sy + 1]
+        z0v = (d000 + (d100 - d000) * fx) * (1.0 - fy) + (d010 + (d110 - d010) * fx) * fy
+        z1v = (d001 + (d101 - d001) * fx) * (1.0 - fy) + (d011 + (d111 - d011) * fx) * fy
+        out_bricks[tid] = z0v + (z1v - z0v) * fz
+    else:
+        p = wp.vec3(
+            origin[0] + cell[0] * float(gx),
+            origin[1] + cell[1] * float(gy),
+            origin[2] + cell[2] * float(gz),
+        )
+        res = wp.mesh_query_point_sign_winding_number(mesh, p, 1.0e6)
+        if res.result:
+            cp = wp.mesh_eval_position(mesh, res.face, res.u, res.v)
+            out_bricks[tid] = res.sign * wp.length(p - cp)
+        else:
+            out_bricks[tid] = 1.0e6
+
+
+def cook_brick_sparse_sdf_warp(verts, indices, *, resolution=128, margin=None, dihedral_angle_deg=0.1):
+    """Cook a brick-sparse narrow-band MeshSDF on CPU via Warp BVH, matching steel-webgpu sdf.js layout bit-for-bit."""
+    verts = np.asarray(verts, dtype=np.float64).reshape(-1, 3)
+    tris = np.asarray(indices, dtype=np.uint32).reshape(-1, 3)
+    # Weld coincident vertices (1e-7 m) and filter degenerate triangles, matching sdf.js / MeshContactEdges.swift
+    qkey = np.rint(verts * 1e7).astype(np.int64)
+    _, uniq_first, inv_map = np.unique(qkey, axis=0, return_index=True, return_inverse=True)
+    wverts = verts[uniq_first]
+    wtris = inv_map[tris]
+    valid = (wtris[:, 0] != wtris[:, 1]) & (wtris[:, 1] != wtris[:, 2]) & (wtris[:, 2] != wtris[:, 0])
+    wtris = wtris[valid]
+    e1 = wverts[wtris[:, 1]] - wverts[wtris[:, 0]]
+    e2 = wverts[wtris[:, 2]] - wverts[wtris[:, 0]]
+    fn = np.cross(e1, e2)
+    fn_len = np.linalg.norm(fn, axis=1)
+    wtris = wtris[fn_len > 1e-18]
+    fn = fn[fn_len > 1e-18]
+    fn_len = fn_len[fn_len > 1e-18]
+
+    used = np.unique(wtris)
+    compact = np.full(len(wverts), -1, dtype=np.int64)
+    compact[used] = np.arange(len(used), dtype=np.int64)
+    cverts = wverts[used]
+    ctris = compact[wtris].astype(np.uint32)
+
+    lo = cverts.min(axis=0)
+    hi = cverts.max(axis=0)
+    size = hi - lo
+    center = 0.5 * (lo + hi)
+    centered = (cverts - center).astype(np.float32)
+
+    max_side = float(size.max())
+    voxel_size = max_side / float(resolution)
+    padding = float(margin) if margin is not None else 2.0 * voxel_size
+    border = max(2.0 * voxel_size, padding)
+    half = 0.5 * size + border
+    dims = [int(math.ceil((2.0 * float(half[k])) / voxel_size)) + 1 for k in range(3)]
+    origin = [-0.5 * voxel_size * (dims[k] - 1) for k in range(3)]
+    cell_size = [voxel_size, voxel_size, voxel_size]
+
+    brick_dims = [int(math.ceil(dims[k] / SDF_BRICK_SIZE)) for k in range(3)]
+    coarse_per_brick = SDF_BRICK_SIZE // SDF_COARSE_STRIDE
+    coarse_dims = [brick_dims[k] * coarse_per_brick + 1 for k in range(3)]
+
+    wp_pts = wp.array(centered, dtype=wp.vec3, device="cpu")
+    wp_idx = wp.array(ctris.reshape(-1).astype(np.int32), dtype=int, device="cpu")
+    wp_mesh = wp.Mesh(points=wp_pts, indices=wp_idx, support_winding_number=True)
+
+    # Stage 1: Dense 2x coarse grid
+    coarse_count = coarse_dims[0] * coarse_dims[1] * coarse_dims[2]
+    wp_coarse = wp.empty(coarse_count, dtype=float, device="cpu")
+    wp.launch(
+        _cook_sdf_coarse_kernel,
+        dim=coarse_count,
+        inputs=[
+            wp_mesh.id,
+            wp.vec3(*origin),
+            wp.vec3(voxel_size * SDF_COARSE_STRIDE, voxel_size * SDF_COARSE_STRIDE, voxel_size * SDF_COARSE_STRIDE),
+            coarse_dims[0],
+            coarse_dims[1],
+            coarse_dims[2],
+            wp_coarse,
+        ],
+        device="cpu",
+    )
+    coarse_np = wp_coarse.numpy().astype(np.float32)
+
+    # Stage 2: Active 8x8x8 brick selection (triangle AABB + narrow-band check)
+    narrow_band = 2.0 * voxel_size
+    cell_diag = math.sqrt(3.0) * voxel_size
+    padded_band = narrow_band + cell_diag
+    brick_ext = SDF_BRICK_SIZE * voxel_size
+    brick_half_diag = 0.5 * math.sqrt(3.0) * brick_ext
+    ext_thresh = padded_band + brick_half_diag
+    int_reject = -(narrow_band + cell_diag + brick_half_diag)
+
+    # Mark bricks overlapping any triangle's expanded AABB
+    t_verts = centered[ctris]  # (nt, 3, 3)
+    t_lo = t_verts.min(axis=1) - padded_band
+    t_hi = t_verts.max(axis=1) + padded_band
+    ori_arr = np.array(origin, dtype=np.float32)
+    b_lo = np.clip(np.floor((t_lo - ori_arr) / brick_ext).astype(np.int32), 0, np.array(brick_dims) - 1)
+    b_hi = np.clip(np.floor((t_hi - ori_arr) / brick_ext).astype(np.int32), 0, np.array(brick_dims) - 1)
+    has_tri = np.zeros((brick_dims[2], brick_dims[1], brick_dims[0]), dtype=bool)
+    for k in range(len(ctris)):
+        has_tri[b_lo[k, 2] : b_hi[k, 2] + 1, b_lo[k, 1] : b_hi[k, 1] + 1, b_lo[k, 0] : b_hi[k, 0] + 1] = True
+
+    coarse_3d = coarse_np.reshape(coarse_dims[2], coarse_dims[1], coarse_dims[0])
+    half_cpb = coarse_per_brick // 2
+    cz_idx = np.arange(brick_dims[2]) * coarse_per_brick + half_cpb
+    cy_idx = np.arange(brick_dims[1]) * coarse_per_brick + half_cpb
+    cx_idx = np.arange(brick_dims[0]) * coarse_per_brick + half_cpb
+    d_center = coarse_3d[np.ix_(cz_idx, cy_idx, cx_idx)]
+    active_mask = has_tri & (d_center <= ext_thresh) & (d_center >= int_reject)
+
+    active_zyx = np.argwhere(active_mask)  # (N, 3) in z, y, x order
+    brick_table = np.full(brick_dims[0] * brick_dims[1] * brick_dims[2], SDF_EMPTY_BRICK, dtype=np.uint32)
+    active_xyz = np.empty((len(active_zyx), 3), dtype=np.int32)
+    for idx_b, (bz, by, bx) in enumerate(active_zyx):
+        flat = int(bx) + brick_dims[0] * (int(by) + brick_dims[1] * int(bz))
+        brick_table[flat] = idx_b
+        active_xyz[idx_b] = (bx, by, bz)
+
+    # Stage 3: Cook active bricks with C0-continuous empty-brick stitching
+    if len(active_xyz) > 0:
+        wp_bcoords = wp.array(active_xyz, dtype=wp.vec3i, device="cpu")
+        wp_btable = wp.array(brick_table, dtype=wp.uint32, device="cpu")
+        wp_bricks = wp.empty(len(active_xyz) * 512, dtype=float, device="cpu")
+        wp.launch(
+            _cook_sdf_bricks_kernel,
+            dim=len(active_xyz) * 512,
+            inputs=[
+                wp_mesh.id,
+                wp.vec3(*origin),
+                wp.vec3(*cell_size),
+                wp_bcoords,
+                wp_btable,
+                wp.vec3i(*brick_dims),
+                wp_coarse,
+                wp.vec3i(*coarse_dims),
+                wp_bricks,
+            ],
+            device="cpu",
+        )
+        bricks_np = wp_bricks.numpy().astype(np.float32)
+    else:
+        bricks_np = np.zeros(0, dtype=np.float32)
+
+    total_floats = len(coarse_np) + len(bricks_np)
+    padded_floats = ((total_floats + 3) // 4) * 4
+    packed_floats = np.zeros(padded_floats, dtype=np.float32)
+    packed_floats[: len(coarse_np)] = coarse_np
+    packed_floats[len(coarse_np) : total_floats] = bricks_np
+
+    # Stage 4: Dihedral-filtered contact edges (matching steel-metal MeshContactEdges.swift)
+    cos_thresh = math.cos(math.radians(dihedral_angle_deg)) if dihedral_angle_deg > 0.0 else 2.0
+    groups = {}
+    for t_i, tri in enumerate(ctris):
+        i0, i1, i2 = int(tri[0]), int(tri[1]), int(tri[2])
+        for a, b in ((i0, i1), (i1, i2), (i0, i2)):
+            ek = (a, b) if a < b else (b, a)
+            groups.setdefault(ek, []).append((t_i, a, b))
+    kept_edges = []
+    for ek, slots in groups.items():
+        if len(slots) != 2:
+            kept_edges.append(slots[0][1:])
+            continue
+        ta, tb = slots[0][0], slots[1][0]
+        cos_a = float(np.dot(fn[ta], fn[tb]) / (fn_len[ta] * fn_len[tb]))
+        if cos_a <= cos_thresh:
+            kept_edges.append(slots[0][1:])
+    owned_verts = set()
+    packed_edges = np.zeros((len(kept_edges), 8), dtype=np.float32)
+    for idx_e, (a, b) in enumerate(kept_edges):
+        owned = 0
+        if a not in owned_verts:
+            owned_verts.add(a)
+            owned |= 1
+        if b not in owned_verts:
+            owned_verts.add(b)
+            owned |= 2
+        packed_edges[idx_e, 0:3] = centered[a]
+        packed_edges[idx_e, 3] = float(owned)
+        packed_edges[idx_e, 4:7] = centered[b]
+        packed_edges[idx_e, 7] = 0.0
+
+    print(
+        f"  cooked MeshSDF res={resolution} dims={dims} active_bricks={len(active_xyz)}/{len(brick_table)} "
+        f"edges={len(kept_edges)}/{len(groups)} floats={padded_floats / 1e6:.2f}M"
+    )
+    return {
+        "center": [float(x) for x in center],
+        "size": [float(x) for x in size],
+        "origin": [float(x) for x in origin],
+        "cell_size": [float(x) for x in cell_size],
+        "voxel_size": float(voxel_size),
+        "dims": dims,
+        "packed_floats": packed_floats,
+        "packed_table": brick_table,
+        "packed_edges": packed_edges.reshape(-1),
+        "edge_count": len(kept_edges),
+    }
 
 
 def hull_of(points):
@@ -84,7 +376,9 @@ def shape_points(model, s):
 
 def export_model(
     model, out, *, name, solver=None, targets=None, driven=0, integral_count=0, control=None, info=None, twists=None,
-    targets_held=False, mouse_drag=True,
+    targets_held=False, mouse_drag=True, sdf_meshes=False, sdf_resolution=24, sdf_margin=None, sdf_precook=False,
+    sdf_dihedral_deg=0.1, body_max_depen=None,
+    mimics=None, rod_anchors=None, rod_clamps=None, visual_opacities=None,
 ):
     """Write ``scene.json`` and ``scene.bin`` for ``model`` into ``out``.
 
@@ -134,25 +428,55 @@ def export_model(
         values = getattr(steel, f"rigid_body_{key}", None) if steel is not None else None
         if values is not None:
             bodies[key] = [float(v) if np.isfinite(v) else None for v in values.numpy()]
+    if body_max_depen is not None and "max_depenetration_velocity" not in bodies:
+        bodies["max_depenetration_velocity"] = [float(body_max_depen)] * model.body_count
     jt = model.joint_type.numpy()
+    jparent = model.joint_parent.numpy()
+    jchild = model.joint_child.numpy()
+    jxp = model.joint_X_p.numpy()
+    jxc = model.joint_X_c.numpy()
+    jdof_dim = model.joint_dof_dim.numpy()
+    jqd_start = model.joint_qd_start.numpy()
+    jke = model.joint_target_ke.numpy()
+    jkd = model.joint_target_kd.numpy()
+    jlabel = list(model.joint_label)
+    joint_stiffness_attr = getattr(model, "joint_stiffness", None)
+    if joint_stiffness_attr is None:
+        joint_stiffness_attr = getattr(model, "joint_spring_stiffness", None)
+    jq_start = model.joint_q_start.numpy()
+    jspring_ref_attr = getattr(model, "joint_spring_ref", None)
+    jrest_q_attr = getattr(model, "joint_rest_q", None)
+    if jspring_ref_attr is not None:
+        spring_ref_list = jspring_ref_attr.numpy().tolist()
+    elif jrest_q_attr is not None:
+        rq = jrest_q_attr.numpy()
+        spring_ref_list = [0.0] * int(jqd_start[model.joint_count])
+        for j in range(model.joint_count):
+            nd = int(jqd_start[j + 1] - jqd_start[j])
+            nq = int(jq_start[j + 1] - jq_start[j])
+            if nd == nq:
+                for k in range(nd):
+                    spring_ref_list[int(jqd_start[j]) + k] = float(rq[int(jq_start[j]) + k])
+    else:
+        spring_ref_list = []
     joints = {
         "count": model.joint_count,
         "type": jt.tolist(),
-        "parent": model.joint_parent.numpy().tolist(),
-        "child": model.joint_child.numpy().tolist(),
-        "X_p": model.joint_X_p.numpy().tolist(),
-        "X_c": model.joint_X_c.numpy().tolist(),
+        "parent": jparent.tolist(),
+        "child": jchild.tolist(),
+        "X_p": jxp.tolist(),
+        "X_c": jxc.tolist(),
         "axis": model.joint_axis.numpy().tolist(),
-        "dof_dim": model.joint_dof_dim.numpy().tolist(),
+        "dof_dim": jdof_dim.tolist(),
         "mimic_joint": getattr(model, "joint_mimic_joint", None).numpy().tolist() if getattr(model, "joint_mimic_joint", None) is not None else [],
         "mimic_coeffs": model.joint_mimic_coeffs.numpy().tolist() if getattr(model, "joint_mimic_coeffs", None) is not None else [],
-        "q_start": model.joint_q_start.numpy().tolist(),
-        "qd_start": model.joint_qd_start.numpy().tolist(),
+        "q_start": jq_start.tolist(),
+        "qd_start": jqd_start.tolist(),
         "articulation": model.joint_articulation.numpy().tolist(),
         "q": model.joint_q.numpy().tolist(),
         "armature": model.joint_armature.numpy().tolist(),
-        "ke": model.joint_target_ke.numpy().tolist(),
-        "kd": model.joint_target_kd.numpy().tolist(),
+        "ke": jke.tolist(),
+        "kd": jkd.tolist(),
         "effort": model.joint_effort_limit.numpy().tolist(),
         "lower": model.joint_limit_lower.numpy().tolist(),
         "upper": model.joint_limit_upper.numpy().tolist(),
@@ -161,16 +485,72 @@ def export_model(
         "friction_load_coefficient": getattr(getattr(model, "steel", None), "joint_friction_load_coefficient", None).numpy().tolist()
         if getattr(getattr(model, "steel", None), "joint_friction_load_coefficient", None) is not None
         else [],
-        "spring_stiffness": model.joint_spring_stiffness.numpy().tolist() if getattr(model, "joint_spring_stiffness", None) is not None else [],
-        "spring_ref": model.joint_spring_ref.numpy().tolist() if getattr(model, "joint_spring_ref", None) is not None else [],
+        "spring_stiffness": joint_stiffness_attr.numpy().tolist() if joint_stiffness_attr is not None else [],
+        "spring_ref": spring_ref_list,
         "passive_damping": model.joint_damping.numpy().tolist() if model.joint_damping is not None else [],
         "target_q": model.joint_target_q.numpy().tolist(),
         "target_qd": model.joint_target_qd.numpy().tolist(),
         "target_mode": model.joint_target_mode.numpy().tolist() if hasattr(model, "joint_target_mode") else [],
-        "damping": model.joint_target_kd.numpy().tolist(),
+        "damping": jkd.tolist(),
         "articulation_start": model.articulation_start.numpy().tolist(),
-        "label": list(model.joint_label),
+        "label": jlabel,
     }
+    # Export native cable/rod joints (JointType.ROD / JT.CABLE == 7) into scene.cables.
+    jt_cable = int(getattr(newton.JointType, "ROD", getattr(newton.JointType, "CABLE", 7)))
+    steel_mod = getattr(model, "steel", None)
+    dahl_eps_arr = getattr(steel_mod, "dahl_eps_max", None) if steel_mod is not None else None
+    dahl_tau_arr = getattr(steel_mod, "dahl_tau", None) if steel_mod is not None else None
+    dahl_eps_np = dahl_eps_arr.numpy() if dahl_eps_arr is not None else None
+    dahl_tau_np = dahl_tau_arr.numpy() if dahl_tau_arr is not None else None
+    jrest_q_np = jrest_q_attr.numpy() if jrest_q_attr is not None else None
+    cables = []
+    for j in range(model.joint_count):
+        if int(jt[j]) != jt_cable:
+            continue
+        p, c = int(jparent[j]), int(jchild[j])
+        qd0 = int(jqd_start[j])
+        ndof = int(jqd_start[j + 1] - qd0)
+        q0 = int(jq_start[j])
+        nq = int(jq_start[j + 1] - q0)
+        nlin = int(jdof_dim[j][0])
+        extensible = nlin > 0
+        if p >= 0:
+            rest_len = float(np.linalg.norm(body_q[c, :3] - body_q[p, :3]))
+        else:
+            rest_len = float(np.linalg.norm(body_q[c, :3] - jxp[j, :3]))
+        if rest_len < 1e-6:
+            rest_len = float(np.linalg.norm(jxp[j, :3]) + np.linalg.norm(jxc[j, :3]))
+        # For Newton rods, linear DOFs are [shear_x, shear_y, stretch_z]; angular DOFs are [bend_x, bend_y, twist_z].
+        shear_ke = float(jke[qd0]) if extensible else 0.0
+        shear_kd = float(jkd[qd0]) if extensible else 0.0
+        stretch_ke = float(jke[qd0 + min(2, nlin - 1)]) if extensible else 0.0
+        stretch_kd = float(jkd[qd0 + min(2, nlin - 1)]) if extensible else 0.0
+        bend_ke = float(jke[qd0 + nlin]) if ndof > nlin else 0.0
+        bend_kd = float(jkd[qd0 + nlin]) if ndof > nlin else 0.0
+        twist_ke = float(jke[qd0 + nlin + 2]) if ndof >= nlin + 3 else bend_ke
+        twist_kd = float(jkd[qd0 + nlin + 2]) if ndof >= nlin + 3 else bend_kd
+        entry = {
+            "parent": p,
+            "child": c,
+            "extensible": extensible,
+            "rest_length": rest_len,
+            "shear_stiffness": shear_ke,
+            "shear_damping": shear_kd,
+            "stretch_stiffness": stretch_ke,
+            "stretch_damping": stretch_kd,
+            "bend_stiffness": bend_ke,
+            "bend_damping": bend_kd,
+            "twist_stiffness": twist_ke,
+            "twist_damping": twist_kd,
+            "label": jlabel[j],
+        }
+        if jrest_q_np is not None and nq >= 4:
+            entry["rest_q"] = [float(x) for x in jrest_q_np[q0:q0 + nq]]
+        if dahl_eps_np is not None and j < len(dahl_eps_np):
+            entry["dahl_eps_max"] = float(dahl_eps_np[j])
+        if dahl_tau_np is not None and j < len(dahl_tau_np):
+            entry["dahl_tau"] = float(dahl_tau_np[j])
+        cables.append(entry)
     flags = model.shape_flags.numpy()
     stype = model.shape_type.numpy()
     sbody = model.shape_body.numpy()
@@ -275,6 +655,64 @@ def export_model(
             shapes.append(entry)
             continue
         if collide:
+            if sdf_meshes and t == G.MESH and model.shape_source[s] is not None:
+                src = model.shape_source[s]
+                scale = np.asarray(model.shape_scale.numpy()[s], dtype=np.float32)
+                skey = ("sdf_mesh", id(src), tuple(np.round(scale, 9)))
+                if skey not in hull_cache:
+                    v = np.asarray(src.vertices, dtype=np.float32) * scale
+                    idx = np.asarray(src.indices, dtype=np.uint32).reshape(-1)
+                    mesh_entry = {
+                        "v": put(v, np.float32),
+                        "i": put(idx, np.uint32),
+                        "nv": int(len(v)),
+                        "nt": int(len(idx) // 3),
+                    }
+                    cooked_entry = None
+                    if sdf_precook:
+                        c_sdf = cook_brick_sparse_sdf_warp(
+                            v, idx, resolution=int(sdf_resolution), margin=sdf_margin, dihedral_angle_deg=float(sdf_dihedral_deg)
+                        )
+                        cooked_entry = {
+                            "center": c_sdf["center"],
+                            "size": c_sdf["size"],
+                            "origin": c_sdf["origin"],
+                            "cell_size": c_sdf["cell_size"],
+                            "voxel_size": c_sdf["voxel_size"],
+                            "dims": c_sdf["dims"],
+                            "floats": put(c_sdf["packed_floats"], np.float32),
+                            "table": put(c_sdf["packed_table"], np.uint32),
+                            "edges": put(c_sdf["packed_edges"], np.float32),
+                            "edge_count": int(c_sdf["edge_count"]),
+                        }
+                    hull_cache[skey] = (mesh_entry, cooked_entry)
+                mesh_entry, cooked_entry = hull_cache[skey]
+                entry.update(
+                    mesh=mesh_entry,
+                    sdf=True,
+                    sdf_resolution=int(sdf_resolution),
+                    visible=bool(flags[s] & int(newton.ShapeFlags.VISIBLE)),
+                    **material,
+                )
+                if cooked_entry is not None:
+                    entry["sdf_cooked"] = cooked_entry
+                if sdf_margin is not None:
+                    entry["sdf_margin"] = float(sdf_margin)
+                shapes.append(entry)
+                if flags[s] & int(newton.ShapeFlags.VISIBLE):
+                    mkey = ("vis", id(src), tuple(np.round(scale, 9)))
+                    if mkey not in hull_cache:
+                        v = np.asarray(src.vertices, dtype=np.float32) * scale
+                        hull_cache[mkey] = {"v": put(v, np.float32), "i": put(np.asarray(src.indices, dtype=np.uint32), np.uint32)}
+                    vis_entry = {"body": int(sbody[s]), "xf": sxf[s].tolist(), "color": colors[s].tolist(), "mesh": hull_cache[mkey]}
+                    if visual_opacities and s in visual_opacities:
+                        vis_entry["opacity"] = float(visual_opacities[s])
+                    elif getattr(model, "shape_opacity", None) is not None:
+                        op = float(model.shape_opacity.numpy()[s])
+                        if op < 0.999:
+                            vis_entry["opacity"] = op
+                    visuals.append(vis_entry)
+                continue
             key = (t, tuple(np.round(model.shape_scale.numpy()[s], 9)), id(model.shape_source[s]) if model.shape_source[s] is not None else 0)
             if key not in hull_cache:
                 verts, faces = hull_of(shape_points(model, s))
@@ -334,6 +772,40 @@ def export_model(
     filters = sorted(
         {tuple(sorted((index[a], index[c]))) for a, c in model.shape_collision_filter_pairs if a in index and c in index}
     )
+    exported_mimics = (
+        [
+            {"follower": int(f), "leader": int(r), "c0": float(c0), "c1": float(c1), "enabled": bool(e)}
+            for f, r, c0, c1, e in zip(
+                *(getattr(model, f"constraint_mimic_{k}").numpy() for k in ("joint0", "joint1", "coef0", "coef1", "enabled"))
+            )
+        ]
+        if getattr(model, "constraint_mimic_count", 0)
+        else []
+    )
+    if mimics:
+        exported_mimics.extend(mimics)
+    # Also auto-extract MuJoCo joint equalities (mjEQ_JOINT == 2) when present and not already listed.
+    mj_ns = getattr(model, "mujoco", None)
+    if mj_ns is not None and getattr(mj_ns, "equality_constraint_type", None) is not None:
+        eq_type = mj_ns.equality_constraint_type.numpy()
+        eq_en = mj_ns.equality_constraint_enabled.numpy()
+        eq_j1 = mj_ns.equality_constraint_joint1.numpy()
+        eq_j2 = mj_ns.equality_constraint_joint2.numpy()
+        eq_poly = mj_ns.equality_constraint_polycoef.numpy()
+        existing = {(m["follower"], m["leader"]) for m in exported_mimics}
+        for k in range(len(eq_type)):
+            if int(eq_type[k]) == 2 and bool(eq_en[k]) and int(eq_j1[k]) >= 0 and int(eq_j2[k]) >= 0:
+                pair = (int(eq_j1[k]), int(eq_j2[k]))
+                if pair not in existing:
+                    poly = eq_poly[k]
+                    exported_mimics.append({
+                        "follower": pair[0],
+                        "leader": pair[1],
+                        "c0": float(poly[0]),
+                        "c1": float(poly[1]),
+                        "enabled": True,
+                    })
+                    existing.add(pair)
     scene = {
         "gravity": _model_gravity(model),
         "fps": 60,
@@ -344,14 +816,7 @@ def export_model(
         "shapes": shapes,
         "visuals": visuals,
         "filters": [list(p) for p in filters],
-        "mimics": [
-            {"follower": int(f), "leader": int(r), "c0": float(c0), "c1": float(c1), "enabled": bool(e)}
-            for f, r, c0, c1, e in zip(
-                *(getattr(model, f"constraint_mimic_{k}").numpy() for k in ("joint0", "joint1", "coef0", "coef1", "enabled"))
-            )
-        ]
-        if getattr(model, "constraint_mimic_count", 0)
-        else [],
+        "mimics": exported_mimics,
         "targets": put(targets.astype(np.float32), np.float32),
         "target_frames": targets.shape[0],
         "driven": driven,
@@ -365,12 +830,21 @@ def export_model(
         "joint_type_names": {m.name: int(m.value) for m in newton.JointType},
         "geo_type_names": {m.name: int(m.value) for m in newton.GeoType},
     }
+    if cables:
+        scene["cables"] = cables
+    if rod_anchors:
+        scene["rod_anchors"] = rod_anchors
+    if rod_clamps:
+        scene["rod_clamps"] = rod_clamps
     (out / "scene.json").write_text(json.dumps(scene))
     (out / "scene.bin").write_bytes(bytes(blob))
     share_assets(out)
     print(
         f"bodies {model.body_count} joints {model.joint_count} shapes {model.shape_count} "
-        f"collide {sum(1 for s in shapes if 'hull' in s)} hulls {sum(1 for k in hull_cache if k[0] not in ('vis', 'vprim'))} "
+        f"collide {sum(1 for s in shapes if 'hull' in s or s.get('sdf'))} "
+        f"hulls {sum(1 for k in hull_cache if k[0] not in ('vis', 'vprim', 'sdf_mesh'))} "
+        f"sdfs {sum(1 for k in hull_cache if k[0] == 'sdf_mesh')} "
+        f"cables {len(cables)} "
         f"visuals {len(visuals)} bin {len(blob) / 1e6:.1f} MB filters {len(filters)}"
     )
 

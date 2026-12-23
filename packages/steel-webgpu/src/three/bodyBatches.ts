@@ -28,6 +28,7 @@ export interface StaticPiece {
   source: GeometrySource;
   color: Vec3;
   texture?: string;
+  opacity?: number;
   xf: Transform;
 }
 
@@ -44,6 +45,7 @@ export const geometryKey = (source: GeometrySource) =>
 interface Placed {
   source: GeometrySource;
   color: Vec3;
+  opacity?: number;
   body: number;
   xf: Transform;
 }
@@ -59,7 +61,7 @@ export function layoutScene(scene: SceneJson): SceneLayout {
   const bodiesWithVisuals = new Set(scene.visuals.map((v) => v.body));
   for (const visual of scene.visuals) {
     const source: GeometrySource = visual.hull ? { kind: 'hull', hull: visual.hull } : { kind: 'mesh', mesh: visual.mesh! };
-    placed.push({ source, color: visual.color, body: visual.body, xf: visual.xf });
+    placed.push({ source, color: visual.color, opacity: visual.opacity, body: visual.body, xf: visual.xf });
   }
   for (const shape of scene.shapes) {
     if (shape.plane) planes.push(shape.xf);
@@ -136,8 +138,8 @@ function batchPieces(scene: SceneJson, placed: Placed[]): Omit<SceneLayout, 'pla
       color,
     });
   };
-  for (const { source, color, body, xf } of placed) {
-    if (body < 0) statics.push({ source, color, xf, texture: source.kind === 'mesh' ? source.mesh.texture : undefined });
+  for (const { source, color, opacity, body, xf } of placed) {
+    if (body < 0) statics.push({ source, color, opacity, xf, texture: source.kind === 'mesh' ? source.mesh.texture : undefined });
     else addPiece(source, color, body, xf);
   }
   const instanced = (b: PieceBatch) => b.pieces.length > 1 || b.texture !== undefined;

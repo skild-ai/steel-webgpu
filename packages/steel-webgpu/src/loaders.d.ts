@@ -1,5 +1,5 @@
 import type { SceneBuilder } from './builder.js';
-import type { Transform } from './sceneTypes';
+import type { ActuatorJson, Transform } from './sceneTypes';
 
 export interface MeshData {
   vertices: Float32Array;
@@ -7,12 +7,15 @@ export interface MeshData {
 }
 
 export type MeshLoader = (url: string) => Promise<MeshData>;
+export type FileLoader = (url: string) => Promise<string>;
 
 export interface RobotOptions {
   baseUrl?: string;
   xform?: Transform;
   material?: Record<string, unknown>;
   loadMesh?: MeshLoader;
+  /** Custom text loader for MJCF `<include file="..."/>` elements. */
+  loadFile?: FileLoader;
 }
 
 /** Bodies and joints added by a robot loader, keyed by link and joint name. */
@@ -21,8 +24,12 @@ export interface LoadedRobot {
   joints: Map<string, number>;
   /** URDF: the root link's body. */
   root?: number;
-  /** MJCF: per hinge, slide or ball joint name, its joint and axis; the Newton dof is `builder.jointDof(joint) + axis` after `finalize()`. */
+  /** MJCF: per hinge, slide or ball joint name, its joint and axis. */
   dofs?: Map<string, [joint: number, axis: number]>;
+  /** MJCF: authored `ref` (radians for hinges, metres for slides) per joint name. */
+  jointRefs?: Map<string, number>;
+  /** MJCF: parsed actuator descriptors (with gear-scaled gains and shifted position ctrlrange). */
+  actuators?: ActuatorJson[];
 }
 
 export declare const quatRpy: (roll: number, pitch: number, yaw: number) => [number, number, number, number];

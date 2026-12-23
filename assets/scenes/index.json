@@ -299,5 +299,75 @@
   "about": "A paddle moving on a prescribed path sweeps boxes aside; the gold box above floats because its gravity is switched off.",
   "category": "Bodies",
   "short": "A paddle on a fixed path sweeps boxes; one box ignores gravity."
+ },
+ {
+  "name": "newton_cable_pile",
+  "title": "Cable pile",
+  "about": "Layered sinusoidal cables with alternating X and Y orientations drop onto the floor and settle under gravity with cable-to-cable contact (exact Newton example_cable_pile.py).",
+  "category": "Cables",
+  "short": "Layered sinusoidal cables settle into a pile with cable-to-cable contact."
+ },
+ {
+  "name": "newton_cable_y_junction",
+  "title": "Cable Y-junction",
+  "about": "A symmetric three-branch rod graph suspended from one pinned tip oscillates and settles into a hanging configuration (exact Newton example_cable_y_junction.py).",
+  "category": "Cables",
+  "short": "A three-way branched cable hangs and oscillates from one pinned tip."
+ },
+ {
+  "name": "newton_cable_plectoneme",
+  "title": "Cable plectoneme",
+  "about": "An 80-segment twist-stiff cable clamped at both endpoints counter-twists 6 turns, buckles out of plane, and supercoils with rod self-contact (exact Newton example_cable_plectoneme.py).",
+  "category": "Cables",
+  "short": "An 80-segment cable counter-twists, buckles, and supercoils with self-contact."
+ },
+ {
+  "name": "franka_cable_pick_place",
+  "title": "Franka FR3 cable pick & place",
+  "about": "A real Franka FR3 robot arm and two-finger gripper reaches down, pinches a 19-segment deformable native cable, lifts and carries it across the workbench, sets it down, and releases it (exact Newton example_franka_cable_ik_pick_place.py).",
+  "category": "Cables",
+  "short": "A Franka FR3 arm picks up a deformable cable, carries it, and places it."
+ },
+ {
+  "name": "franka_duck_jump_rope",
+  "title": "Franka jump rope & Roboduck",
+  "about": "Two Franka FR3 arms swing a 30-segment extensible Steel cable on dual swivel bearings while an Open Duck Mini v2 robot (apirrone/Open_Duck_Mini, Apache-2.0) runs a closed-loop neural jumping policy to clear every pass with real rope-robot collisions enabled.",
+  "category": "Cables",
+  "short": "Two Franka FR3 arms spin a jump rope while a Roboduck jumps over it."
+ },
+ {
+  "name": "loop_strandbeest_blocks",
+  "title": "Strandbeest under heavy blocks",
+  "about": "Theo Jansen's eight-legged Strandbeest walker (50 bodies, 55 tree DOFs, 24 revolute loop closures) solved with the direct supernodal loop-closure solver alongside 20 blocks (from skild-ai/steel loop_strandbeest_blocks, retuned to 4x6 substeps/iterations for real-time WebGPU).",
+  "category": "Closed-loop linkages",
+  "short": "An eight-legged Jansen walker with 24 revolute loop closures and 20 blocks."
+ },
+ {
+  "name": "loop_robotiq_curl",
+  "title": "Robotiq 2F-85 curl grasp",
+  "about": "A Robotiq 2F-85 parallel gripper with four-bar finger linkages closed by spherical loop joints and mirrored drivers grasping a 66 mm ball (exact skild-ai/steel loop_robotiq_curl).",
+  "category": "Closed-loop linkages",
+  "short": "A Robotiq 2F-85 gripper with closed-loop finger linkages grasps a ball."
+ },
+ {
+  "name": "kamino_fourbar",
+  "title": "Kamino four-bar linkage",
+  "about": "A closed four-bar box linkage (3 tree revolute joints plus 1 closed-loop revolute joint) settling onto the floor (exact Newton example_kamino_basic_fourbar.py).",
+  "category": "Closed-loop linkages",
+  "short": "A closed four-bar box linkage settles onto the floor."
+ },
+ {
+  "name": "nut_bolt_sdf",
+  "title": "Threaded nut & bolt (MeshSDF)",
+  "about": "Real M20 threaded nut and bolt triangle meshes colliding via brick-sparse signed distance fields (exact Newton example_nut_bolt_sdf.py).",
+  "category": "Mesh & SDF contacts",
+  "short": "Real M20 threaded nut and bolt meshes colliding via brick-sparse MeshSDF."
+ },
+ {
+  "name": "contacts_rj45_plug",
+  "title": "RJ45 plug & socket (MeshSDF + cable)",
+  "about": "Real RJ45 Ethernet socket, plug, and spring-hinged latch USD triangle meshes colliding via brick-sparse MeshSDF with an attached 34-segment flexible cable (exact Newton example_contacts_rj45_plug.py).",
+  "category": "Mesh & SDF contacts",
+  "short": "An RJ45 plug, hinged latch, and socket (MeshSDF) with an attached cable."
  }
 ]
