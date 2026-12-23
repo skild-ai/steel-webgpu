@@ -1107,7 +1107,7 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
         NA: 1,
         ND: 4,
         scene: { json: { fps: 60 } },
-        opts: { substeps: 1, regularization: 1e-4 },
+        opts: { substeps: 1 },
         solver: { contact_compliance: false },
         params: [{ group: {} }],
         buffers: { adjointF: {} },
@@ -1177,6 +1177,10 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     await expect(Sim.prototype.backward.call(simFric, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/joint friction/i);
     const simMimic = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 1 });
     await expect(Sim.prototype.backward.call(simMimic, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/mimic joints/i);
+    const simHertz = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0, HERTZ: 1 });
+    await expect(Sim.prototype.backward.call(simHertz, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/contact_hertz/i);
+    const simScaled = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0, DRIVE_SCALED: 1 });
+    await expect(Sim.prototype.backward.call(simScaled, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/drive_mode="scaled"/i);
 
     // Unconstrained (or inactive-limit) rollout succeeds cleanly.
     const simOk = makeMockSim(false, 0, 0, 0, 0);

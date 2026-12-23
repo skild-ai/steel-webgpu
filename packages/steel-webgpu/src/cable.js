@@ -566,8 +566,8 @@ export function validateCableDescriptor(desc) {
   if ((opts.velocityIterations ?? 0) > 0) {
     rodTreeReasons.push('RodTree fast path does not support velocityIterations > 0');
   }
-  if ((opts.contactRegularization ?? 0) > 0) {
-    rodTreeReasons.push('RodTree fast path does not support contactRegularization > 0');
+  if ((opts.contactHertz ?? 0) > 0) {
+    rodTreeReasons.push('RodTree fast path does not support contactHertz > 0');
   }
   if (opts.contactFrictionPositionIterations !== undefined && opts.contactFrictionPositionIterations >= 0) {
     rodTreeReasons.push('RodTree fast path does not support delayed contact friction');

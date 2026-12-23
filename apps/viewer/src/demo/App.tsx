@@ -96,7 +96,7 @@ export function App() {
         assetsBase={ASSETS_BASE}
         paused={query.has('paused')}
         compareOff={compareOff}
-        solver={{ regularization: optionalNumber(query, 'reg'), warmStart: optionalNumber(query, 'warm') }}
+        solver={{ contactHertz: optionalNumber(query, 'hertz'), warmStart: optionalNumber(query, 'warm') }}
         tuning={tuning}
         onTuningChange={retuned}
         collision={collision}

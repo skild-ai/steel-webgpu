@@ -8,13 +8,13 @@ export interface SolverTuning {
   momentum?: boolean;
 }
 
-/** What the page URL can set: `?demo=&paused&without&ss=&it=&sleep=&nest=&reg=&warm=&gallery&collision`. */
+/** What the page URL can set: `?demo=&paused&without&ss=&it=&sleep=&nest=&hertz=&warm=&gallery&collision`. */
 export interface ViewerQuery {
   scene: string;
   paused: boolean;
   compareOff: boolean;
   tuning: SolverTuning;
-  solver: Pick<SimOptions, 'regularization' | 'warmStart'>;
+  solver: Pick<SimOptions, 'contactHertz' | 'warmStart'>;
   gallery: boolean;
   collision: boolean;
 }
@@ -34,7 +34,7 @@ export function readQuery(): ViewerQuery {
     paused: q.has('paused'),
     compareOff: q.has('without'),
     tuning: { substeps: optionalNumber(q, 'ss'), iterations: optionalNumber(q, 'it'), sleeping: optionalFlag(q, 'sleep'), momentum: optionalFlag(q, 'nest') },
-    solver: definedOnly({ regularization: optionalNumber(q, 'reg'), warmStart: optionalNumber(q, 'warm') }),
+    solver: definedOnly({ contactHertz: optionalNumber(q, 'hertz'), warmStart: optionalNumber(q, 'warm') }),
     gallery: q.has('gallery'),
     collision: q.has('collision'),
   };

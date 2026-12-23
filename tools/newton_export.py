@@ -807,7 +807,7 @@ def export_model(
                     })
                     existing.add(pair)
     scene = {
-        "gravity": [0.0, 0.0, -9.81],
+        "gravity": _model_gravity(model),
         "fps": 60,
         "substeps": solver["substeps"],
         "iterations": solver["iterations"],
@@ -847,6 +847,30 @@ def export_model(
         f"cables {len(cables)} "
         f"visuals {len(visuals)} bin {len(blob) / 1e6:.1f} MB filters {len(filters)}"
     )
+
+
+def _model_gravity(model):
+    """Extract the scene-wide gravity vector from a Newton model in its authored frame.
+
+    Raises ValueError if a multi-world model specifies differing per-world gravity vectors,
+    since scene.json encodes a single gravity vector for the scene."""
+    raw = getattr(model, "gravity", None)
+    if raw is None:
+        return [0.0, 0.0, -9.81]
+    arr = np.asarray(raw.numpy() if hasattr(raw, "numpy") else raw, dtype=np.float64)
+    if arr.size == 0:
+        return [0.0, 0.0, -9.81]
+    if arr.ndim == 1:
+        if arr.shape != (3,):
+            raise ValueError(f"Expected gravity vector of shape (3,), got {arr.shape}")
+        return [float(arr[0]), float(arr[1]), float(arr[2])]
+    if arr.ndim == 2 and arr.shape[1] == 3:
+        if arr.shape[0] > 1 and not np.allclose(arr, arr[0], atol=1e-6, rtol=0.0):
+            raise ValueError(
+                f"scene.json supports only a single gravity vector, but model.gravity differs across worlds: {arr.tolist()}"
+            )
+        return [float(arr[0, 0]), float(arr[0, 1]), float(arr[0, 2])]
+    raise ValueError(f"Unsupported model.gravity shape: {arr.shape}")
 
 
 def _mesh_budget(verts):

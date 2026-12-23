@@ -7,7 +7,7 @@ import { HudStore, initialHud, type HudState, type SolverState } from './hudStor
 import { checkboxStyle, styles } from './styles';
 
 export interface SolverOverrides {
-  regularization?: number;
+  contactHertz?: number;
   warmStart?: number;
 }
 
@@ -28,7 +28,7 @@ export interface SteelDemoProps {
   assetsBase: string;
   /** Start paused (?paused). */
   paused?: boolean;
-  /** Solver overrides (?reg and ?warm). */
+  /** Solver overrides (?hertz and ?warm). */
   solver?: SolverOverrides;
   /** Start with the scene's compare option switched off (?without). */
   compareOff?: boolean;
@@ -113,7 +113,7 @@ export function SteelDemo({
     setControls(initial());
   }
   const loaded = useSyncExternalStore(hud.subscribe, () => hud.get().scene);
-  const options = simOptionsFor(loaded, { regularization: solver?.regularization, warmStart: solver?.warmStart }, controls);
+  const options = simOptionsFor(loaded, { contactHertz: solver?.contactHertz, warmStart: solver?.warmStart }, controls);
   const solverOverrides = Object.fromEntries(Object.entries(options).filter(([, v]) => v !== undefined)) as SimOptions;
 
   const retune = (next: SolverTuning) => {

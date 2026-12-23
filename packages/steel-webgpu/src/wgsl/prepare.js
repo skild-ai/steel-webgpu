@@ -16,6 +16,7 @@ const PREPARE_DEFAULTS = {
   HERTZ: 0,
   F_CONTACT_HERTZ: 0,
   F_CONTACT_DAMPING: 1,
+  DRIVE_SCALED: 0,
   SAMPLE_SUBSTEPS: 1,
   SLEEP_MOTION: 0,
   F_SLEEP_MOTION: 0.005,
@@ -334,7 +335,7 @@ fn rod_build_split_response(tid: u32) {
   }
   storageBarrier(); workgroupBarrier();
 
-  let need_exact = (P.reg > 0.0) || (HERTZ == 1u) || (ROD_SPLIT_SAME == 0u);
+  let need_exact = (HERTZ == 1u) || (ROD_SPLIT_SAME == 0u);
 ${
   C.ROD_CHUNK_ON
     ? /* wgsl */ `
@@ -617,7 +618,7 @@ fn rod_build_split_response(tid: u32) {
   let r = sg_lane - slot * 6u;
   let bl = slot * 6u;
   let cables_per_wave = (WG >> 5u) * 5u;
-  let need_exact = (P.reg > 0.0) || (HERTZ == 1u) || (ROD_SPLIT_SAME == 0u);
+  let need_exact = (HERTZ == 1u) || (ROD_SPLIT_SAME == 0u);
   if (slot < 5u) {
     for (var a = sg_idx * 5u + slot; a < ROD_NA; a += cables_per_wave) {
       if (art[A_ROD_TOUCH + a] <= 0.5) { continue; }
@@ -770,7 +771,7 @@ fn rod_build_split_response(tid: u32) {
   let active60 = tid < 60u;
   let slot = tid / 6u;
   let r = tid % 6u;
-  let need_exact = (P.reg > 0.0) || (HERTZ == 1u) || (ROD_SPLIT_SAME == 0u);
+  let need_exact = (HERTZ == 1u) || (ROD_SPLIT_SAME == 0u);
   for (var a_base = 0u; a_base < ROD_NA; a_base += 10u) {
     let a = a_base + slot;
     var j_start = 0u;
@@ -1408,15 +1409,11 @@ ${
 
 function prepareHertzWGSL(f) {
   return /* wgsl */ `
-fn row_weight(phi: f32) -> f32 {
-  if (phi > 0.0 || P.reg <= 0.0) { return 1.0; }
-  return 1.0 / (1.0 + P.reg);
-}
 ${
   f.hertzOn
     ? `fn contact_hertz_weights(hertz: f32, dt: f32, iterations: u32) -> vec2f {
   if (hertz <= 0.0 || dt <= 0.0 || iterations == 0u) {
-    return vec2f(P.beta, row_weight(0.0));
+    return vec2f(P.beta, 1.0);
   }
   let pi = 3.141592653589793;
   let samples = f32(max(SAMPLE_SUBSTEPS, 1u));
@@ -2874,7 +2871,7 @@ fn put_bilateral(o: u32, art_id: u32, J: ptr<function, array<f32, JDIM>>, nb: u3
 @compute @workgroup_size(PWG)
 fn main(@builtin(local_invocation_index) tid: u32) {
   if (tid == 0u) {
-    whertz = ${hertzOn ? 'contact_hertz_weights(F_CONTACT_HERTZ, P.dt, P.iterations)' : 'vec2f(P.beta, row_weight(0.0))'};
+    whertz = ${hertzOn ? 'contact_hertz_weights(F_CONTACT_HERTZ, P.dt, P.iterations)' : 'vec2f(P.beta, 1.0)'};
   }
   let hertz_w = workgroupUniformLoad(&whertz);
   let nu = atomicLoad(&sched[S_META + 0u]);
@@ -3461,7 +3458,7 @@ ${hasPatch ? '  for (var i = tid; i < AH; i += WG) { atomicStore(&warm[AK + (1u 
     atomicStore(&sched[S_META + 3u], 0u);
     atomicStore(&sched[S_META + 5u], 0u);
     atomicStore(&sched[S_META + 6u], 0u);
-    whertz = ${hertzOn ? 'contact_hertz_weights(F_CONTACT_HERTZ, P.dt, P.iterations)' : 'vec2f(P.beta, row_weight(0.0))'};
+    whertz = ${hertzOn ? 'contact_hertz_weights(F_CONTACT_HERTZ, P.dt, P.iterations)' : 'vec2f(P.beta, 1.0)'};
   }
   let hertz_w = workgroupUniformLoad(&whertz);
 ${hasSleep ? '  sleep_islands(tid);\n' : ''}  storageBarrier(); workgroupBarrier();

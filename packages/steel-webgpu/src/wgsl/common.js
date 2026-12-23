@@ -39,7 +39,7 @@ struct Params {
   phase: f32, frame_dt: f32, beta: f32, max_depen: f32,
   gravity: vec4f,
   pad0: f32, warm_scale: f32, path_frames: u32, driven: u32,
-  integral_count: u32, reg: f32, pad1: u32, pad2: u32,
+  integral_count: u32, pad1: u32, pad2: u32, pad3: u32,
   pick_local: vec4f,   // grab point in the body's COM frame, w = body index
   pick_target: vec4f,  // world target, w = 1 while dragging
   amort: vec4u,        // x = prep_flags (bit0 reschedule, bit1 refresh_mass, bit2 prep_first, bit3 prep_last, bit4 prep_frozen, bit5 last substep before a detection), y = prep_block_len, z = col_interval, w = 0

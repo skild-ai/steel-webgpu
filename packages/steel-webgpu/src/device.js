@@ -66,11 +66,11 @@ export function demoName() {
   return new URLSearchParams(location.search).get('demo') || 'bolt_sweep';
 }
 
-// Solver options from the URL, e.g. ?reg=0 for the exact rigid contact law.
+// Solver options from the URL, e.g. ?hertz=120 for frequency-based contact impedance.
 export function simOptions() {
   const q = new URLSearchParams(location.search);
   const o = {};
-  if (q.has('reg')) o.regularization = parseFloat(q.get('reg'));
+  if (q.has('hertz')) o.contactHertz = parseFloat(q.get('hertz'));
   if (q.has('warm')) o.warmStart = parseFloat(q.get('warm'));
   return o;
 }

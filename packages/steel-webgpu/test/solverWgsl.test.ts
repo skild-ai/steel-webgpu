@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vite-plus/test';
 import { ART, ART_ACCESS, ART_PREPARE_DENSE, ART_PREPARE_PRE, ART_PREPARE_RESP, ART_SOLVE } from '../src/artwgsl.js';
+import { SceneBuilder } from '../src/builder.js';
 import { Sim, resolveAmortizationSchedule } from '../src/sim.js';
 import { prepareSplitStages, prepareWGSL } from '../src/wgsl/prepare.js';
 import { solveSplitStages, solveWGSL } from '../src/wgsl/solve.js';
@@ -430,6 +431,50 @@ describe('prepareWGSL & solveWGSL generation', () => {
     });
     assertCleanWGSL(solCustom);
     expect(solCustom).toContain('_ = tid + it;');
+  });
+
+  it('supports DRIVE_SCALED and nonpositive drive guard on 1-DOF, multi-DOF, and sparse mass paths', () => {
+    const C = legacyC({
+      DRIVE_SCALED: 1,
+      HERTZ: 1,
+      F_CONTACT_HERTZ: 60,
+      F_CONTACT_DAMPING: 1.0,
+    });
+    const prep = prepareWGSL(C);
+    assertCleanWGSL(prep);
+    // Both 1-DOF (n == 1u) and multi-DOF branches in art_factor must have DRIVE_SCALED, driveK > 0, and clamped damping.
+    expect(prep.match(/if \(DRIVE_SCALED == 1u\)/g)?.length).toBeGreaterThanOrEqual(2);
+    expect(prep.match(/scaledK \*= dr\.w \/ abs\(u0\);/g)?.length).toBeGreaterThanOrEqual(2);
+    expect(prep.match(/&& driveK > 0\.0\)/g)?.length).toBeGreaterThanOrEqual(3);
+    expect(prep.match(/max\(dof_passive\(d\)\.x, 0\.0\)/g)?.length).toBeGreaterThanOrEqual(2);
+    expect(ART).toContain('let damp = max(dof_passive(d_glob).x, 0.0);');
+    expect(prep).not.toContain('SURFACE_NORMAL_VEL');
+    expect(prep).not.toContain('row_weight');
+  });
+
+  it('rejects retired contact_regularization, unsupported contact_surface_normal_velocity, and invalid contact_hertz combinations', () => {
+    const b = new SceneBuilder();
+    const box = b.addBody({ xform: [0, 0, 1, 0, 0, 0, 1], mass: 1 });
+    b.addShapeBox(box, { hx: 0.1, hy: 0.1, hz: 0.1 });
+    b.addGroundPlane();
+    const scene = b.finalize();
+    const fakeDevice = {
+      features: new Set(),
+      limits: { maxComputeInvocationsPerWorkgroup: 256, maxComputeWorkgroupStorageSize: 32768, maxStorageBufferBindingSize: 128 * 1024 * 1024 },
+    };
+    const expectReject = (opts: Record<string, unknown>, pattern: RegExp) => {
+      expect(() => new Sim(fakeDevice as never, scene, opts)).toThrow(pattern);
+    };
+    expectReject({ solver: { contact_surface_normal_velocity: true } }, /contact_surface_normal_velocity/);
+    expectReject({ regularization: 0.01 }, /regularization has been retired/);
+    expectReject({ solver: { contact_regularization: 0.15 } }, /contact_regularization=0\.15 has been retired/);
+    expectReject({ solver: { contact_regularization: 0, contact_hertz: 60 } }, /cannot be combined/);
+    expectReject({ contactHertz: -10 }, /contact_hertz must be finite and >= 0/);
+    expectReject({ contactHertz: Number.NaN }, /contact_hertz must be finite and >= 0/);
+    expectReject({ contactHertz: 60, contactDampingRatio: -1 }, /contact_damping_ratio must be finite and >= 0/);
+    expectReject({ contactDampingRatio: 2.0 }, /contact_damping_ratio requires contact_hertz > 0/);
+    expectReject({ contactHertz: 60, solver: { contact_compliance: true } }, /incompatible with contact_compliance/);
+    expectReject({ contactHertz: 60, solver: { friction_mode: 'bisection' } }, /requires friction_mode="fixed_normal"/);
   });
 
   it('generates clean WGSL with all new and existing flags enabled together', () => {
