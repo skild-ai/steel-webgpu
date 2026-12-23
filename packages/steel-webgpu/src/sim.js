@@ -776,13 +776,17 @@ export class Sim {
         throw new Error(`contact_regularization=${rawOldReg} has been retired; migrate to contact_hertz and contact_damping_ratio`);
       }
     }
+    const rawDamp = this.opts.contactDampingRatio ?? SV.contact_damping_ratio;
     const contactHertz = rawHertz ?? 0;
-    const contactDampingRatio = this.opts.contactDampingRatio ?? SV.contact_damping_ratio ?? 1.0;
+    const contactDampingRatio = rawDamp ?? 1.0;
     if (!Number.isFinite(contactHertz) || contactHertz < 0) {
       throw new Error(`contact_hertz must be finite and >= 0 (got ${contactHertz})`);
     }
     if (!Number.isFinite(contactDampingRatio) || contactDampingRatio < 0) {
       throw new Error(`contact_damping_ratio must be finite and >= 0 (got ${contactDampingRatio})`);
+    }
+    if (rawDamp !== undefined && rawDamp !== null && contactHertz <= 0) {
+      throw new Error('contact_damping_ratio requires contact_hertz > 0');
     }
     if (contactHertz > 0 && compliance) {
       throw new Error('contact_hertz > 0 is incompatible with contact_compliance=true');
@@ -1635,6 +1639,9 @@ export class Sim {
     }
     if ((this.C?.HERTZ ?? 0) === 1) {
       throw new Error('Sim.backward(): contact_hertz is not yet supported in GPU backward; refusing to return unconstrained gradients');
+    }
+    if ((this.C?.DRIVE_SCALED ?? 0) === 1) {
+      throw new Error('Sim.backward(): drive_mode="scaled" is not yet supported in GPU backward; refusing to return unconstrained gradients');
     }
     const steps = Math.min(opts.steps ?? this.tapeSteps, this.tapeSteps);
     if (this.ND > 0) {

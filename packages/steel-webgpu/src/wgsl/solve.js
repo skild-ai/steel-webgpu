@@ -1957,7 +1957,8 @@ fn art_dof_rows(a: u32, l: u32, r: u32, d: u32, vlim: bool, rows: bool) {
   let pv = dof_passive(d);
   let dr = dof_drive(d);
   let lim = dof_limit(d);
-  let driven = rows && DRIVE_ROWS == 1u && (dr.y > 0.0 || dr.z > 0.0) && !(vpass && VEL_DRIVE_ACTIVE == 0u);
+  let driveK = P.dt * P.dt * dr.y + P.dt * dr.z;
+  let driven = rows && DRIVE_ROWS == 1u && (dr.y > 0.0 || dr.z > 0.0) && driveK > 0.0 && !(vpass && VEL_DRIVE_ACTIVE == 0u);
   var fr = pv.y;
   if (JFL == 1u) { fr += art[A_JFL + d]; }
   let do_fric = rows && fr > 0.0;

@@ -456,6 +456,7 @@ describe('prepareWGSL & solveWGSL generation', () => {
     expectReject({ contactHertz: -10 }, /contact_hertz must be finite and >= 0/);
     expectReject({ contactHertz: Number.NaN }, /contact_hertz must be finite and >= 0/);
     expectReject({ contactHertz: 60, contactDampingRatio: -1 }, /contact_damping_ratio must be finite and >= 0/);
+    expectReject({ contactDampingRatio: 2.0 }, /contact_damping_ratio requires contact_hertz > 0/);
     expectReject({ contactHertz: 60, solver: { contact_compliance: true } }, /incompatible with contact_compliance/);
     expectReject({ contactHertz: 60, solver: { friction_mode: 'bisection' } }, /requires friction_mode="fixed_normal"/);
   });
