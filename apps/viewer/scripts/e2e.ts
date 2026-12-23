@@ -143,6 +143,27 @@ async function solverControls(page: Page) {
   check(new URL(page.url()).searchParams.get('nest') === '1', 'momentum control applies');
 }
 
+// Refresh intervals above 1 build other kernels, which only a GPU compiles: run them through the scenes' solver keys.
+async function refreshIntervals(page: Page) {
+  const intervals = { collision_interval: 'frame', prepare_interval: 2, update_mass_matrix_interval: 4 };
+  for (const scene of ['jenga', 'toy_piano', 'incline']) {
+    const url = `**/${scene}/scene.json`;
+    let patched = false;
+    await page.route(url, async (route) => {
+      const response = await route.fetch();
+      const json = await response.json();
+      patched = true;
+      await route.fulfill({ response, json: { ...json, solver: { ...json.solver, ...intervals } } });
+    });
+    const ok = await switchScene(page, scene).then(
+      () => true,
+      () => false,
+    );
+    await page.unroute(url);
+    check(ok && patched, `${scene}: runs with refresh intervals above 1`);
+  }
+}
+
 async function collisionView(page: Page) {
   await switchScene(page, 'bolt_sweep');
   await page.getByRole('button', { name: 'Pause' }).click();
@@ -220,6 +241,7 @@ await waitForSimTime(page, 0.5);
 await allScenes(page);
 await controls(page);
 await compareToggle(page);
+await refreshIntervals(page);
 await solverControls(page);
 await collisionView(page);
 await foldPanel(page);

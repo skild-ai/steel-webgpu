@@ -234,10 +234,30 @@ fn inv_spd(D: ptr<function, array<f32, 36>>, n: u32) -> array<f32, 36> {
   return Di;
 }
 
+// Drive torque on a reused factorization, whose D holds this drive's gains only if it was unsaturated then (A_DRV).
+// Otherwise the implicit step's torque goes in explicitly. m is the dof's inertia without the drive.
+fn reused_drive_torque(d: u32, qi: u32, m: f32, dt: f32) -> f32 {
+  let dr = dof_drive(d);
+  let driveK = dt * dt * dr.y + dt * dr.z;
+  if (DRIVE_ROWS != 0u || !(dr.y > 0.0 || dr.z > 0.0) || driveK <= 0.0) { return 0.0; }
+  let qd = art[A_QD + d];
+  let err = art[A_TGT + d] - art[A_Q + qi];
+  let tv = art[A_TGTV + d];
+  let qdn = (max(m, 1e-9) * qd + dt * (dr.y * err + dr.z * tv)) / (max(m, 1e-9) + driveK);
+  let ti = dr.y * (err - dt * qdn) + dr.z * (tv - qdn);
+  if (dr.w > 0.0 && abs(ti) > dr.w) { return clamp(ti, -dr.w, dr.w); }
+  if (art[A_DRV + d] > 0.5) { return ti; }
+  return dr.y * (err - dt * qd) + dr.z * (tv - qd);
+}
+
 // Factor: articulated inertias, U, D^-1 (implicit drives in D) and the free velocity qd_hat.
+// When refresh_mass is false (massMatrixInterval > 1), reuses stored L_IA (I^a), L_U, and L_DI
+// and runs only the O(N) bias-force and unconstrained-acceleration passes.
 fn art_factor(a: u32) {
   let ai = art_info(a);
   let g = P.gravity.xyz;
+  let art_dt = P.dt * f32(max(P.amort.y, 1u));
+  let refresh_mass = (P.amort.x == 0u) || ((P.amort.x & 2u) != 0u);
   for (var k = 0u; k < ai.y; k++) {
     let l = ai.x + k; let L = lo(l);
     let par = link_parent(l);
@@ -276,10 +296,12 @@ fn art_factor(a: u32) {
     let m = body_mass(b);
     let R = qmat(link_rot(l));
     let Ic = R * body_inertia(b) * transpose(R);
-    stm(L + L_IA, Ic);
-    stm(L + L_IA + 9u, mat3x3f(vec3f(0.0), vec3f(0.0), vec3f(0.0)));
-    stm(L + L_IA + 18u, mat3x3f(vec3f(m, 0.0, 0.0), vec3f(0.0, m, 0.0), vec3f(0.0, 0.0, m)));
-    var pa0 = crf(v, imul(L + L_IA, v));
+    if (refresh_mass) {
+      stm(L + L_IA, Ic);
+      stm(L + L_IA + 9u, mat3x3f(vec3f(0.0), vec3f(0.0), vec3f(0.0)));
+      stm(L + L_IA + 18u, mat3x3f(vec3f(m, 0.0, 0.0), vec3f(0.0, m, 0.0), vec3f(0.0, 0.0, m)));
+    }
+    var pa0 = crf(v, SV(Ic * v.a, m * v.l));
     // disable_gravity: cancel this link's share of the base-acceleration gravity (p = -f_ext).
     if ((u32(statF[SF_BODY + u32(b) * 8u + 7u].w) & 2u) != 0u) { pa0 = sadd(pa0, SV(vec3f(0.0), m * g)); }
     // Applied wrench (State.body_f) at the link COM.
@@ -311,32 +333,46 @@ fn art_factor(a: u32) {
     let par = link_parent(l);
     if (n == 0u) {
       if (par < 0) { continue; }
-      let A = ldm(L + L_IA); let B = ldm(L + L_IA + 9u); let C = ldm(L + L_IA + 18u);
       let pa = sadd(pA, imul(L + L_IA, ldsv(L + L_C)));
       let P0 = lo(u32(par));
       let r = link_r(l);
-      add_shifted_inertia(P0 + L_IA, A, B, C, r);
+      if (refresh_mass) {
+        let A = ldm(L + L_IA); let B = ldm(L + L_IA + 9u); let C = ldm(L + L_IA + 18u);
+        add_shifted_inertia(P0 + L_IA, A, B, C, r);
+      }
       stsv(P0 + L_PA, sadd(ldsv(P0 + L_PA), fshift(pa, r)));
       continue;
     }
     if (n == 1u) {
       let S0 = ldS(l, 0u);
-      let U0 = imul(L + L_IA, S0);
-      stsv(L + L_U, U0);
       let d = link_dof(l);
       let dr = dof_drive(d);
       let damp = max(dof_passive(d).x, 0.0);
-      var d0 = sdot(S0, U0) + dr.x + P.dt * damp;
       var tau = -damp * art[A_QD + d] + art[A_JF + d];
       let sp = dof_spring(d);
       if (sp.x != 0.0) { tau += sp.x * (sp.y - art[A_Q + link_qs(l)]); }
-      let driveK = P.dt * P.dt * dr.y + P.dt * dr.z;
+      if (!refresh_mass) {
+        let di0 = art[L + L_DI];
+        let U0 = ldU(l, 0u);
+        tau += reused_drive_torque(d, link_qs(l), sdot(S0, U0) + dr.x + art_dt * damp, art_dt);
+        let u0 = tau - sdot(S0, pA);
+        art[L + L_UU] = u0;
+        if (par < 0) { continue; }
+        let pa = sadd(sadd(pA, imul(L + L_IA, ldsv(L + L_C))), sscale(U0, di0 * u0));
+        let P0 = lo(u32(par));
+        stsv(P0 + L_PA, sadd(ldsv(P0 + L_PA), fshift(pa, link_r(l))));
+        continue;
+      }
+      let U0 = imul(L + L_IA, S0);
+      stsv(L + L_U, U0);
+      var d0 = sdot(S0, U0) + dr.x + art_dt * damp;
+      let driveK = art_dt * art_dt * dr.y + art_dt * dr.z;
       if (DRIVE_ROWS == 0u && (dr.y > 0.0 || dr.z > 0.0) && driveK > 0.0) {
         let q = art[A_Q + link_qs(l)]; let qd = art[A_QD + d];
         let err = art[A_TGT + d] - q;
         let tv = art[A_TGTV + d];
         if (DRIVE_SCALED == 1u) {
-          var u0 = dr.y * (err - P.dt * qd) + dr.z * (tv - qd);
+          var u0 = dr.y * (err - art_dt * qd) + dr.z * (tv - qd);
           var scaledK = driveK;
           if (dr.w > 0.0 && abs(u0) > dr.w) {
             scaledK *= dr.w / abs(u0);
@@ -346,11 +382,13 @@ fn art_factor(a: u32) {
           tau += u0;
         } else {
           let m = max(d0, 1e-9);
-          let qdn = (m * qd + P.dt * (dr.y * err + dr.z * tv)) / (m + driveK);
-          let ti = dr.y * (err - P.dt * qdn) + dr.z * (tv - qdn);
-          if (abs(ti) <= dr.w || dr.w <= 0.0) {
+          let qdn = (m * qd + art_dt * (dr.y * err + dr.z * tv)) / (m + driveK);
+          let ti = dr.y * (err - art_dt * qdn) + dr.z * (tv - qdn);
+          let saturated = dr.w > 0.0 && abs(ti) > dr.w;
+          art[A_DRV + d] = select(0.0, 1.0, saturated);
+          if (!saturated) {
             d0 += driveK;
-            tau += dr.y * err - P.dt * dr.y * qd + dr.z * (tv - qd);
+            tau += dr.y * err - art_dt * dr.y * qd + dr.z * (tv - qd);
           } else {
             tau += clamp(ti, -dr.w, dr.w);
           }
@@ -377,6 +415,31 @@ fn art_factor(a: u32) {
       stsv(P0 + L_PA, sadd(ldsv(P0 + L_PA), fshift(pa, r)));
       continue;
     }
+    if (!refresh_mass) {
+      var u: array<f32, 6>;
+      for (var r = 0u; r < n; r++) {
+        let d = link_dof(l) + r;
+        let dr = dof_drive(d);
+        let damp = max(dof_passive(d).x, 0.0);
+        var tau = -damp * art[A_QD + d] + art[A_JF + d];
+        let sp = dof_spring(d);
+        if (sp.x != 0.0) { tau += sp.x * (sp.y - art[A_Q + link_qs(l) + r]); }
+        tau += reused_drive_torque(d, link_qs(l) + r, sdot(ldS(l, r), ldU(l, r)) + dr.x + art_dt * damp, art_dt);
+        u[r] = tau - sdot(ldS(l, r), pA);
+        art[L + L_UU + r] = u[r];
+      }
+      if (par < 0) { continue; }
+      var Duu = sv0();
+      for (var r = 0u; r < n; r++) {
+        var du = 0.0;
+        for (var c = 0u; c < n; c++) { du += ldDI(l, r, c) * u[c]; }
+        Duu = sadd(Duu, sscale(ldU(l, r), du));
+      }
+      let pa = sadd(sadd(pA, imul(L + L_IA, ldsv(L + L_C))), Duu);
+      let P0 = lo(u32(par));
+      stsv(P0 + L_PA, sadd(ldsv(P0 + L_PA), fshift(pa, link_r(l))));
+      continue;
+    }
     var D: array<f32, 36>;
     for (var i = 0u; i < JM * JM; i++) { D[i] = 0.0; }
     var u: array<f32, 6>;
@@ -391,18 +454,18 @@ fn art_factor(a: u32) {
       D[r * JM + r] += dr.x;
       // Passive damping is implicit and never saturates.
       let damp = max(dof_passive(d).x, 0.0);
-      D[r * JM + r] += P.dt * damp;
+      D[r * JM + r] += art_dt * damp;
       var tau = -damp * art[A_QD + d] + art[A_JF + d];  // Control.joint_f
       // Passive spring is explicit, as in Steel.
       let sp = dof_spring(d);
       if (sp.x != 0.0) { tau += sp.x * (sp.y - art[A_Q + link_qs(l) + r]); }
-      let driveK = P.dt * P.dt * dr.y + P.dt * dr.z;
+      let driveK = art_dt * art_dt * dr.y + art_dt * dr.z;
       if (DRIVE_ROWS == 0u && (dr.y > 0.0 || dr.z > 0.0) && driveK > 0.0) {
         let q = art[A_Q + link_qs(l) + r]; let qd = art[A_QD + d];
         let err = art[A_TGT + d] - q;
         let tv = art[A_TGTV + d];
         if (DRIVE_SCALED == 1u) {
-          var u0 = dr.y * (err - P.dt * qd) + dr.z * (tv - qd);
+          var u0 = dr.y * (err - art_dt * qd) + dr.z * (tv - qd);
           var scaledK = driveK;
           if (dr.w > 0.0 && abs(u0) > dr.w) {
             scaledK *= dr.w / abs(u0);
@@ -414,11 +477,13 @@ fn art_factor(a: u32) {
           // Saturate on the torque the implicit step applies (this dof's effective inertia m), not the explicit PD
           // torque: a stiff gain on a light joint overstates it, and the drive chatters between +-effort.
           let m = max(D[r * JM + r], 1e-9);
-          let qdn = (m * qd + P.dt * (dr.y * err + dr.z * tv)) / (m + driveK);
-          let ti = dr.y * (err - P.dt * qdn) + dr.z * (tv - qdn);
-          if (abs(ti) <= dr.w || dr.w <= 0.0) {
+          let qdn = (m * qd + art_dt * (dr.y * err + dr.z * tv)) / (m + driveK);
+          let ti = dr.y * (err - art_dt * qdn) + dr.z * (tv - qdn);
+          let saturated = dr.w > 0.0 && abs(ti) > dr.w;
+          art[A_DRV + d] = select(0.0, 1.0, saturated);
+          if (!saturated) {
             D[r * JM + r] += driveK;
-            tau += dr.y * err - P.dt * dr.y * qd + dr.z * (tv - qd);
+            tau += dr.y * err - art_dt * dr.y * qd + dr.z * (tv - qd);
           } else {
             tau += clamp(ti, -dr.w, dr.w);
           }
@@ -467,7 +532,7 @@ fn art_factor(a: u32) {
       var qdd = 0.0;
       for (var c = 0u; c < n; c++) { qdd += ldDI(l, r, c) * (art[L + L_UU + c] - sdot(ldU(l, c), a1)); }
       let d = link_dof(l) + r;
-      art[A_QDH + d] = art[A_QD + d] + P.dt * qdd;
+      art[A_QDH + d] = art[A_QD + d] + art_dt * qdd;
       acc = sadd(acc, sscale(ldS(l, r), qdd));
     }
     stsv(L + L_A, acc);

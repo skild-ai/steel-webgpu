@@ -17,8 +17,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   var swing = 0.0;
   ${
     C.SWEEP_VEL
-      ? `// Substep dt sweep when detecting every substep (be3c2b5).
-  let interval = select(P.frame_dt, P.dt, ${C.DETECT_EVERY_SUBSTEP === 0 ? 'P.pad0 < 0.0' : 'true'});`
+      ? `// Sweep over the active collision interval (dt * N_col).
+  let interval = P.dt * f32(max(P.amort.z, 1u));`
       : ''
   }
   if (body >= 0) {
@@ -90,8 +90,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   var lo_j = poses[P_AABB + j * 2u].xyz; var hi_j = poses[P_AABB + j * 2u + 1u].xyz;
   ${
     C.SWEEP_VEL
-      ? `// Sweep AABBs over the substep dt when detecting every substep (be3c2b5).
-  let interval = select(P.frame_dt, P.dt, ${C.DETECT_EVERY_SUBSTEP === 0 ? 'P.pad0 < 0.0' : 'true'});
+      ? `// Sweep AABBs over the active collision interval (dt * N_col).
+  let interval = P.dt * f32(max(P.amort.z, 1u));
   if (!fi) {
     let ti = vel[u32(bi) * 2u].xyz * interval;
     lo_i = lo_i + min(ti, vec3f(0.0));

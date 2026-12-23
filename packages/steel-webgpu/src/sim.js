@@ -1,6 +1,6 @@
 // WebGPU port of SolverSteel's colored articulated contact path.
 import {
-  BUFFER_NAMES, shapesWGSL, broadWGSL, argsWGSL, narrowWGSL, narrowSdfWGSL, narrowSdfFlushWGSL, SDF_CHUNKS, SDF_SLOTS, sdfMaxPairs, csortWGSL, prepareWGSL, prepareSplitStages, solveWGSL, solveSplitStages,
+  BUFFER_NAMES, shapesWGSL, broadWGSL, argsWGSL, narrowWGSL, narrowSdfWGSL, narrowSdfFlushWGSL, SDF_CHUNKS, SDF_SLOTS, sdfMaxPairs, csortWGSL, contactStoreWGSL, contactUpdateWGSL, prepareWGSL, prepareSplitStages, solveWGSL, solveSplitStages,
   CLOSURE_USES, closureBuildWGSL, closureSolveWGSL,
   pinchDetectWGSL, pinchSolveWGSL,
   rodTreeForwardWGSL, rodTreeFactorWGSL, rodTreeIntegrateWGSL, rodTreeSolveHooksWGSL, rodTreeBackwardABAWGSL,
@@ -31,6 +31,41 @@ const MAX_SUBSTEPS = 32;
 const PIPELINES = new WeakMap();  // device -> compiled kernels by source
 // Kernels of one substep, in dispatch order.
 export const KERNELS = ['shapes', 'broad', 'args', 'narrow', 'csort', 'prepare', 'solve'];
+
+// How often a frame detects contacts, factors the mass matrix and runs prepare. A schedule the scene cannot run throws.
+export function resolveAmortizationSchedule(opts = {}, solver = {}, caps = {}) {
+  const substeps = Math.max(1, Math.floor(opts.substeps ?? 1));
+  const interval = (name, value) => {
+    if (!Number.isInteger(value) || value < 1) throw new Error(`${name} must be a whole number of substeps, at least 1 (got ${value})`);
+    return value;
+  };
+  const askedCol = opts.collisionInterval ?? solver.collision_interval;
+  const mass = interval('massMatrixInterval', opts.massMatrixInterval ?? solver.update_mass_matrix_interval ?? 1);
+  const prep = interval('prepareInterval', opts.prepareInterval ?? solver.prepare_interval ?? 1);
+  // Prepare always runs after a detection, so an unset collisionInterval follows prepareInterval.
+  const col = askedCol === 'frame' ? substeps : interval('collisionInterval', askedCol ?? prep);
+  if (prep > col) throw new Error(`prepareInterval (${prep}) must not exceed collisionInterval (${col})`);
+  if (col > substeps) throw new Error(`collisionInterval and prepareInterval must not exceed the frame's ${substeps} substeps (got ${col})`);
+  const reject = (what, names) => {
+    throw new Error(`${what} needs ${names.map((n) => `${n} = 1`).join(' and ')}`);
+  };
+  if (caps.differentiable && (col > 1 || mass > 1)) reject('differentiable', ['collisionInterval', 'massMatrixInterval', 'prepareInterval']);
+  if (col > 1) {
+    const names = ['collisionInterval', 'prepareInterval'];
+    if (caps.hasCompliance) reject('contact_compliance', names);
+    if (caps.hasTorsion) reject('enable_torsional_rolling_friction', names);
+    if (caps.finiteGapGate) reject('contact_gap_gate', names);
+    if (caps.finiteFrictionGapMax) reject('contact_friction_gap_max', names);
+  }
+  if (mass > 1 && caps.driveModeScaled) reject('drive_mode "scaled"', ['massMatrixInterval']);
+  if (prep > 1) {
+    if (caps.hasCables) reject('a cable', ['prepareInterval']);
+    if (caps.hasPinch) reject('pinch_blocks', ['prepareInterval']);
+    if (caps.hasDirectClosure || caps.hasLoops) reject('a loop joint', ['prepareInterval']);
+    if (caps.hasLongestFirst) reject('propagation_color_order "longest_first"', ['prepareInterval']);
+  }
+  return { collisionInterval: col, massMatrixInterval: mass, prepareInterval: prep };
+}
 
 function quatRotate(q, v) {
   const [x, y, z, w] = q;
@@ -699,13 +734,9 @@ export class Sim {
     if (fmode < 0) throw new Error(`friction_mode ${SV.friction_mode} is not supported`);
     const driveMode = SV.drive_mode ?? 'augmented';
     if (!['augmented', 'scaled', 'rows'].includes(driveMode)) throw new Error(`drive_mode ${SV.drive_mode} is not supported`);
-    if (driveMode === 'scaled' && (SV.update_mass_matrix_interval ?? 1) !== 1) {
-      throw new Error('drive_mode="scaled" requires update_mass_matrix_interval=1');
-    }
     if (!['contact', 'longest_first'].includes(SV.propagation_color_order ?? 'contact')) throw new Error(`propagation_color_order ${SV.propagation_color_order} is not supported`);
     // Steel options the port does not take, at anything but their defaults.
-    for (const [k, def] of [['enable_bilateral_preelimination', false],
-      ['update_mass_matrix_interval', 1], ['contact_surface_normal_velocity', false]]) {
+    for (const [k, def] of [['enable_bilateral_preelimination', false], ['contact_surface_normal_velocity', false]]) {
       if (SV[k] !== undefined && SV[k] !== def) throw new Error(`${k}=${SV[k]} is not supported`);
     }
     if (SV.propagation_same_articulation_rows !== undefined && SV.propagation_same_articulation_rows !== false && !hasCables) {
@@ -813,7 +844,7 @@ export class Sim {
     const Sd = {};
     let so = 0;
     for (const [k, n] of [['S_HKEY', UH], ['S_HCNT', UH], ['S_SLOT2U', UH], ['S_CSLOT', MAXC], ['S_CLOCAL', MAXC],
-      ['S_USIZE_TMP', MAXU], ['S_UKEY', MAXU], ['S_USIZE', MAXU], ['S_USTART', MAXU + 1], ['S_CSTART', ncolw * 32 + 2], ['S_META', 8], ['S_CORDER', MAXC], ['S_RK0', MAXC], ['S_RK1', MAXC], ['S_RK2', MAXC], ['S_KEPT', MAXC], ['S_OSTART', MAXU], ['S_LEAD', MAXC], ['S_SLOT', MAXC * 26], ['S_ROWOF', MAXC], ['S_RUNIT', MAXC], ['S_PCOL', MAXC], ['S_PORD', MAXC], ['S_UTC', MAXU], ['S_UTP', MAXU], ['S_UF', NB + NA + rodNa], ['S_UFF', NB + NA + rodNa],
+      ['S_USIZE_TMP', MAXU], ['S_UKEY', MAXU], ['S_USIZE', MAXU], ['S_USTART', MAXU + 1], ['S_CSTART', ncolw * 32 + 2], ['S_META', 10], ['S_CORDER', MAXC], ['S_RK0', MAXC], ['S_RK1', MAXC], ['S_RK2', MAXC], ['S_KEPT', MAXC], ['S_OSTART', MAXU], ['S_LEAD', MAXC], ['S_SLOT', MAXC * 26], ['S_ROWOF', MAXC], ['S_RUNIT', MAXC], ['S_PCOL', MAXC], ['S_PORD', MAXC], ['S_UTC', MAXU], ['S_UTP', MAXU], ['S_UF', NB + NA + rodNa], ['S_UFF', NB + NA + rodNa],
       ['S_RCON', MAXC], ['S_WWIN', WH], ['S_UWOFF', UH], ['S_WALK', MAXC], ['S_WSLOT', MAXC + MAXDENSE],
       ['S_RHT', RH], ['S_SHCNT', NBP * NBATCH], ['S_SHLIST', NBP], ['S_SHACC', NBP * 12],
       ['S_LINKHIT', NBP],
@@ -821,17 +852,32 @@ export class Sim {
       ['S_PINCH_OWNED', pinchActive ? MAXC : 1]]) {
       Sd[k] = so; so += n;
     }
+    const amort = resolveAmortizationSchedule(this.opts, SV, {
+      differentiable: !!this.opts.differentiable,
+      hasCompliance: compliance,
+      hasTorsion: torsOn,
+      finiteGapGate: SV.contact_gap_gate != null && Number.isFinite(SV.contact_gap_gate),
+      finiteFrictionGapMax: SV.contact_friction_gap_max != null && Number.isFinite(SV.contact_friction_gap_max),
+      driveModeScaled: SV.drive_mode === 'scaled',
+      hasCables,
+      hasPinch: pinchActive,
+      hasDirectClosure: directClosureOn,
+      hasLoops: loops.length > 0,
+      hasLongestFirst: SV.propagation_color_order === 'longest_first',
+    });
+    this.amortization = amort;
     const A = {};
     let ao = 0;
     const NQ = q0.length;
     const NDA = Math.max(1, ...arts.map((a) => a.dofCount));
-    const DHDR = 25, DPS = DHDR + 6 * NDA;
+    // Dense rows carry four more values when frozen micro-steps rebuild their bias (prepare.js).
+    const DHDR = amort.prepareInterval > 1 ? 29 : 25, DPS = DHDR + 6 * NDA;
     const wl = closPlan?.sizes.workLayout;
     const aEntries = [
       ['A_Q', NQ], ['A_QD', ND], ['A_QDH', ND], ['A_INT', ND], ['A_TGT', ND], ['A_TGTV', ND],
       ['A_LIM', 2 * ND], ['A_DRV', ND], ['A_JFL', ND], ['A_JF', ND], ['A_BF', NB * 8], ['A_SLP', (NB + NA + rodNa) * 4],
       ['A_SLP_POSE', sleepMotion > 0 ? NB * 8 : 0],
-      ['A_FRIC', ND], ['A_HINV', ND], ['A_LINK', Math.max(NL, 1) * LB], ['A_SNAP', NB * 8 + ND], ['A_VLG', ND + NB * 6],
+      ['A_FRIC', ND], ['A_HINV', ND], ['A_LINK', Math.max(NL, 1) * LB], ['A_SNAP', NB * 8 + ND], ['A_VMEAN', amort.prepareInterval > 1 ? NB * 8 + ND : 0], ['A_VLG', ND + NB * 6],
       ['A_AVL', NA], ['A_LG', ND], ['A_RL', ND], ['A_RLN', NA], ['A_ULOAD', anchorBeta > 0 ? MAXU : 0],
       ['A_TORS', sparseTors ? MAXTORS * 20 : 0],
       ['A_DENSE', MAXDENSE * DPS],
@@ -914,11 +960,12 @@ export class Sim {
       SLEEP_MOTION: sleepMotion > 0 ? 1 : 0, F_SLEEP_MOTION: sleepMotion > 0 ? sleepMotion : 0.005,
       CONV_EPS_ON: convEps > 0 ? 1 : 0, F_CONV_EPS: convEps,
       HERTZ: contactHertz > 0 ? 1 : 0, F_CONTACT_HERTZ: contactHertz, F_CONTACT_DAMPING: contactDampingRatio,
-      SAMPLE_SUBSTEPS: 1,
+      SAMPLE_SUBSTEPS: amort.collisionInterval,
       SPARSE_TORS: sparseTors ? 1 : 0, MAXTORS,
       HAS_HULL_ADJ: shapes.some((s) => s.hull && !s.plane && !(s.mesh && s.sdf) && !(s.prim?.kind > 0) && s.hull.nv > 32) ? 1 : 0,
       HAS_LARGE_HULL: shapes.some((s) => s.hull && !s.plane && !(s.mesh && s.sdf) && !(s.prim?.kind > 0) && s.hull.nv > 16) ? 1 : 0,
-      HAS_SDF: NSDF > 0 ? 1 : 0, SWEEP_VEL: sweepVel ? 1 : 0, DETECT_EVERY_SUBSTEP: 1,
+      HAS_SDF: NSDF > 0 ? 1 : 0, SWEEP_VEL: sweepVel ? 1 : 0, DETECT_EVERY_SUBSTEP: amort.collisionInterval === 1 ? 1 : 0,
+      PREP_AMORT: amort.prepareInterval > 1 ? 1 : 0,
       HAS_HULLS: shapes.some((s) => !s.plane && !(s.mesh && s.sdf) && !(s.prim?.kind > 0)) ? 1 : 0,
       HAS_PRIM: shapes.some((s) => !s.plane && !(s.mesh && s.sdf) && (s.prim?.kind ?? 0) > 0) ? 1 : 0,
       HAS_FREE_BODIES: bodyKind.some((k) => k === 1) ? 1 : 0,
@@ -995,7 +1042,7 @@ export class Sim {
       vel: mk('vel', NB * 2 * 16),
       counters: mk('counters', 64),
       pairs: mk('pairs', MAXP * 8),
-      contacts: mk('contacts', MAXC * 6 * 16),  // contact records, then shape friction pairs
+      contacts: mk('contacts', MAXC * (amort.collisionInterval > 1 ? 8 : 6) * 16),  // contact records, shape friction pairs, [+ body-local witnesses when N_col > 1]
       sched: mk('sched', so * 4),
       rows: mk('rows', MAXC * (ROWS + 2) * 16),
       warm: mk('warm', (WH * 10 + 4096 * 30) * 4),  // contact impulses, then friction anchors
@@ -1017,6 +1064,10 @@ export class Sim {
       args: [argsWGSL, ['counters', 'indirect']],
       narrow: [narrowWGSL, NSDF > 0 ? ['statF', 'statU', 'poses', 'counters', 'pairs', 'contacts', 'sched'] : ['statF', 'statU', 'poses', 'counters', 'pairs', 'contacts']],
       csort: [csortWGSL, ['counters', 'contacts', 'scratch', 'craw']],
+      ...(amort.collisionInterval > 1 ? {
+        contactStore: [contactStoreWGSL, ['poses', 'counters', 'contacts']],
+        contactUpdate: [contactUpdateWGSL, ['poses', 'counters', 'contacts']],
+      } : {}),
       ...(this.C.LONGEST_FIRST === 1 ? { prepare: [prepareWGSL, ['statF', 'statU', 'poses', 'vel', 'counters', 'contacts', 'sched', 'rows', 'warm', 'art']] } : {}),
     };
     const multiStageKernels = {
@@ -1171,7 +1222,7 @@ export class Sim {
           layout: entry.layout,
           entries: spec.uses.map((u) => ({ binding: BUFFER_NAMES.indexOf(u), resource: { buffer: this.buffers[u] } })),
         });
-        const st = { entry: ep, groups: spec.groups ?? 1, pipeline: entry.pipeline, group };
+        const st = { name: spec.name, entry: ep, groups: spec.groups ?? 1, pipeline: entry.pipeline, group };
         if (!entry.pipeline) {
           if (this.opts.asyncCompile) {
             const e = entry;
@@ -1276,7 +1327,7 @@ export class Sim {
     // Two frames of substeps in flight: a frame never reuses a uniform before the GPU reads it.
     this.params = [];
     for (let s = 0; s < 2 * MAX_SUBSTEPS; s++) {
-      const buf = dev.createBuffer({ size: 112, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      const buf = dev.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
       this.params.push({ buf, group: dev.createBindGroup({ layout: this.paramLayout, entries: [{ binding: 0, resource: { buffer: buf } }] }) });
     }
     this.NS = NS;
@@ -1300,6 +1351,7 @@ export class Sim {
     q.writeBuffer(this.buffers.counters, 0, new Uint32Array(16));
     q.writeBuffer(this.buffers.stats, 0, new Uint32Array(16));
     this.phase = 0; this.time = 0; this.frame = 0; this.substepCount = 0;
+    this.prepBlockCount = 0; this.lastMass = null;
     this.tapeSteps = 0;
     this.tapeOverflowed = false;
     this.tapeMassSnaps = [];
@@ -1309,18 +1361,30 @@ export class Sim {
     this.pick = null;
   }
 
-  writeParams(slot, substep) {
+  writeParams(slot, substep, sched = null) {
     const S = this.scene.json;
-    const ab = new ArrayBuffer(112);
+    const ab = new ArrayBuffer(128);
     const f = new Float32Array(ab), u = new Uint32Array(ab);
     const dt = 1 / S.fps / this.opts.substeps;
-    f[0] = dt; u[1] = substep; u[2] = this.substepCount % 2; u[3] = this.opts.iterations;
+    const parity = sched ? sched.parity : (this.substepCount % 2);
+    f[0] = dt; u[1] = substep; u[2] = parity; u[3] = this.opts.iterations;
     f[4] = this.phase; f[5] = 1 / S.fps; f[6] = this.solver.baumgarte; f[7] = 2.0;
     f.set([...S.gravity, 0], 8);
     f[13] = this.opts.warmStart * this.solver.contact_warmstart_decay; u[14] = S.target_frames; u[15] = this.userTargets ? 0 : S.driven;
     u[16] = S.integral_count;
     const pk = this.pick;
     if (pk) f.set([pk.local[0], pk.local[1], pk.local[2], pk.body, pk.target[0], pk.target[1], pk.target[2], Math.min(6, Math.max(1, pk.strength ?? 1))], 20);
+    if (sched) {
+      u[28] = sched.prepFlags;
+      u[29] = sched.blockLen;
+      u[30] = sched.colInterval;
+      u[31] = 0;
+    } else {
+      u[28] = 1 | 2 | 4 | 8 | 32;
+      u[29] = 1;
+      u[30] = 1;
+      u[31] = 0;
+    }
     this.device.queue.writeBuffer(this.params[slot].buf, 0, ab);
   }
 
@@ -1352,16 +1416,31 @@ export class Sim {
     else if (name === 'narrow') pass.dispatchWorkgroupsIndirect(this.buffers.indirect, 0);
     else if (name === 'narrowSdf') pass.dispatchWorkgroups(SDF_CHUNKS);
     else if (name === 'narrowSdfFlush') pass.dispatchWorkgroups(1);
+    else if (name === 'contactStore' || name === 'contactUpdate') pass.dispatchWorkgroups(Math.ceil(C.MAXC / 64));
     else if (name === 'closureBuild' || name === 'closureSolve') pass.dispatchWorkgroups(C.NCLOS_BLOCKS);
     else if (name === 'rodTreeForward' || name === 'rodTreeIntegrate') pass.dispatchWorkgroups(Math.ceil(C.ROD_NA / 64));
     else if (name === 'rodTreeFactor') pass.dispatchWorkgroups(Math.ceil(C.ROD_NA / 10));
     else pass.dispatchWorkgroups(1);
   }
 
+  // Dispatch every stage of a multi-stage kernel (prepare / solve) except `skip`.
+  dispatchStagesExcept(pass, name, paramGroup, skip) {
+    const p = this.pipes[name];
+    if (!p.stages.some((st) => st.name === skip)) throw new Error(`${name} has no stage "${skip}"`);
+    if (p.group) pass.setBindGroup(0, p.group);
+    pass.setBindGroup(1, paramGroup);
+    for (const st of p.stages) {
+      if (st.name === skip) continue;
+      if (st.group) pass.setBindGroup(0, st.group);
+      pass.setPipeline(st.pipeline);
+      pass.dispatchWorkgroups(st.groups);
+    }
+  }
+
   // Write the parameters of the next substep; returns its uniform bind group.
-  nextSubstep(s) {
+  nextSubstep(s, sched = null) {
     const slot = (this.frameSlot * this.opts.substeps + s) % this.params.length;
-    this.writeParams(slot, s);
+    this.writeParams(slot, s, sched);
     this.substepCount++;
     return this.params[slot].group;
   }
@@ -1372,17 +1451,39 @@ export class Sim {
     this.phase += 1 / this.scene.json.fps;
   }
 
+  // Whether this prepare factors the mass matrix again: nMass substeps have passed, or its inputs changed.
+  massStale(nMass, dt) {
+    const m = this.lastMass;
+    return !m || this.substepCount - m.substep >= nMass || m.dt !== dt || m.epoch !== this.massEpoch;
+  }
+
   // Encode one 60 Hz frame (all substeps) into the encoder.
   encodeFrame(enc, timestamps = false) {
     const pass = enc.beginComputePass(timestamps && this.hasTimestamps
       ? { timestampWrites: { querySet: this.querySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } } : {});
-    for (let s = 0; s < this.opts.substeps; s++) {
-      const pg = this.nextSubstep(s);
+    const { collisionInterval: nCol, massMatrixInterval: nMass, prepareInterval: nPrep } = this.amortization;
+    const substeps = this.opts.substeps;
+    const dt = 1 / this.scene.json.fps / substeps;
+    for (let s = 0; s < substeps; s++) {
+      const doCollision = s % nCol === 0;
+      const doPrepare = doCollision || s % nPrep === 0;
+      const blockStart = Math.max(Math.floor(s / nCol) * nCol, Math.floor(s / nPrep) * nPrep);
+      const nextBoundary = Math.min(substeps, (Math.floor(s / nCol) + 1) * nCol, (Math.floor(s / nPrep) + 1) * nPrep);
+      const blockLen = nextBoundary - blockStart;
+      const prepFirst = s === blockStart;
+      const prepLast = s === nextBoundary - 1;
+      const prepFrozen = !prepFirst;
+      const detectNext = s + 1 === substeps || (s + 1) % nCol === 0;
+      const artDt = dt * blockLen;
+      const refreshMass = doPrepare && this.massStale(nMass, artDt);
+      const prepFlags = (doCollision ? 1 : 0) | (refreshMass ? 2 : 0) | (prepFirst ? 4 : 0) | (prepFrozen ? 16 : 0) | (detectNext ? 32 : 0);
+      const parity = this.prepBlockCount % 2;
+      if (refreshMass) this.lastMass = { substep: this.substepCount, dt: artDt, epoch: this.massEpoch };
+      const pg = this.nextSubstep(s, { prepFlags, blockLen, colInterval: nCol, parity });
       const captureThisStep = this.differentiable && this.diffPipes && this.tapeSteps < this.tapeLayout.constants.TAPE_MAX_STEPS;
       let tapeTc = null;
       if (this.differentiable && this.diffPipes) {
         if (captureThisStep) {
-          const dt = 1 / this.scene.json.fps / this.opts.substeps;
           const maxTapeContacts = this.tapeLayout.constants.TAPE_MAX_CONTACTS;
           const ctrlAb = new ArrayBuffer(32);
           const cu = new Uint32Array(ctrlAb), cf = new Float32Array(ctrlAb);
@@ -1393,7 +1494,7 @@ export class Sim {
           cf[4] = dt;
           cu[6] = 0;
           cu[7] = 0;
-          tapeTc = this.tapeCtrlRing[(this.frameSlot * this.opts.substeps + s) % this.tapeCtrlRing.length];
+          tapeTc = this.tapeCtrlRing[(this.frameSlot * substeps + s) % this.tapeCtrlRing.length];
           this.device.queue.writeBuffer(tapeTc.buf, 0, ctrlAb);
           if (this._lastMassSnapEpoch !== this.massEpoch || !this._lastMassSnap) {
             const bOff = this.layout.SF.SF_BODY * 4;
@@ -1407,27 +1508,43 @@ export class Sim {
       }
       if (this.pipes.rodTreeForward) this.dispatch(pass, 'rodTreeForward', pg);
       if (this.pipes.rodTreeFactor) this.dispatch(pass, 'rodTreeFactor', pg);
-      for (const name of KERNELS) {
-        this.dispatch(pass, name, pg);
-        if (name === 'narrow') {
-          if (this.pipes.narrowSdf) this.dispatch(pass, 'narrowSdf', pg);
-          if (this.pipes.narrowSdfFlush) this.dispatch(pass, 'narrowSdfFlush', pg);
-        }
-        if (name === 'prepare') {
-          if (captureThisStep && this.ND > 0) {
-            const dp = this.diffPipes;
-            pass.setBindGroup(0, dp.group0);
-            pass.setBindGroup(1, pg);
-            pass.setBindGroup(2, tapeTc.tapeGroup2);
-            pass.setPipeline(dp.capDofs.pipeline);
-            pass.dispatchWorkgroups(Math.ceil(this.ND / 64));
+      if (doPrepare) {
+        if (doCollision) {
+          for (const name of ['shapes', 'broad', 'args', 'narrow', 'csort']) {
+            this.dispatch(pass, name, pg);
+            if (name === 'narrow') {
+              if (this.pipes.narrowSdf) this.dispatch(pass, 'narrowSdf', pg);
+              if (this.pipes.narrowSdfFlush) this.dispatch(pass, 'narrowSdfFlush', pg);
+            }
           }
-          if (this.pipes.closureBuild) this.dispatch(pass, 'closureBuild', pg);
-          if (this.pipes.closureSolve) this.dispatch(pass, 'closureSolve', pg);
-          if (this.pipes.pinchDetect) this.dispatch(pass, 'pinchDetect', pg);
-          if (this.pipes.pinchSolve) this.dispatch(pass, 'pinchSolve', pg);
+          if (this.pipes.contactStore) this.dispatch(pass, 'contactStore', pg);
+        } else if (this.pipes.contactUpdate) {
+          this.dispatch(pass, 'contactUpdate', pg);
         }
+        if (!doCollision && !this.C.SLEEP && this.pipes.prepare.stages) {
+          this.dispatchStagesExcept(pass, 'prepare', pg, 'prepareSched');
+        } else {
+          this.dispatch(pass, 'prepare', pg);
+        }
+        if (captureThisStep && this.ND > 0) {
+          const dp = this.diffPipes;
+          pass.setBindGroup(0, dp.group0);
+          pass.setBindGroup(1, pg);
+          pass.setBindGroup(2, tapeTc.tapeGroup2);
+          pass.setPipeline(dp.capDofs.pipeline);
+          pass.dispatchWorkgroups(Math.ceil(this.ND / 64));
+        }
+        if (this.pipes.closureBuild) this.dispatch(pass, 'closureBuild', pg);
+        if (this.pipes.closureSolve) this.dispatch(pass, 'closureSolve', pg);
+        if (this.pipes.pinchDetect) this.dispatch(pass, 'pinchDetect', pg);
+        if (this.pipes.pinchSolve) this.dispatch(pass, 'pinchSolve', pg);
       }
+      if (this.pipes.solve.stages && !prepLast) {
+        this.dispatchStagesExcept(pass, 'solve', pg, 'solvePost');
+      } else {
+        this.dispatch(pass, 'solve', pg);
+      }
+      if (prepLast) this.prepBlockCount++;
       if (this.pipes.rodTreeIntegrate) this.dispatch(pass, 'rodTreeIntegrate', pg);
       if (captureThisStep) {
         const maxTapeContacts = this.tapeLayout.constants.TAPE_MAX_CONTACTS;

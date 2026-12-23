@@ -88,6 +88,7 @@ function prepareFlags(C) {
   const hasCables = (C.HAS_CABLES ?? 0) === 1;
   const hasRest = (C.REST ?? 1) === 1;
   const hertzOn = (C.HERTZ ?? 0) === 1;
+  const hasPrepAmort = (C.PREP_AMORT ?? 0) === 1;
   const ctrlKind = C.CTRL_KIND ?? 0;
   return {
     hasArt,
@@ -113,6 +114,7 @@ function prepareFlags(C) {
     hasCables,
     hasRest,
     hertzOn,
+    hasPrepAmort,
     ctrlKind,
   };
 }
@@ -1060,8 +1062,10 @@ ${
 // thresholds, so bound the travel by the drive's own oscillator, M a + c v + k x = 0. a is the mean acceleration
 // over the quiet window, M the inertia the joint moves with the joints below it locked.
 fn drives_settled(ai: vec4u, age: f32) -> bool {
-  let elapsed = max(age, P.dt);
-  let decide = age + 1.5 * P.dt >= F_SLEEP_TIME;
+  // One prepare covers a block of substeps, and the age is about to advance by all of them.
+  let step = P.dt * f32(max(P.amort.y, 1u));
+  let elapsed = max(age, step);
+  let decide = age + step + 0.5 * P.dt >= F_SLEEP_TIME;
   var inertia: array<f32, NDA>;
   if (decide) {
     for (var i = 0u; i < ai.y; i++) {
@@ -1388,7 +1392,7 @@ ${
     let r = atomicLoad(&sched[S_UF + n]);
     let f = atomicLoad(&sched[S_UFF + r]);
     var age = art[A_SLP + n * 4u];
-    if ((f & 2u) != 0u || (f & 1u) == 0u) { age = 0.0; } else { age = min(age + P.dt, F_SLEEP_TIME); }
+    if ((f & 2u) != 0u || (f & 1u) == 0u) { age = 0.0; } else { age = min(age + P.dt * f32(max(P.amort.y, 1u)), F_SLEEP_TIME); }
     art[A_SLP + n * 4u] = age;
 ${
   sleepMotion
@@ -1446,6 +1450,7 @@ ${
     let s = (atomicLoad(&sched[S_UFF + atomicLoad(&sched[S_UF + n])]) & 4u) == 0u;
     art[A_SLP + n * 4u + 1u] = select(0.0, 1.0, s);
     if (s) { atomicAdd(&sched[S_META + 5u], 1u); }
+    if (s != was_s) { atomicStore(&sched[S_META + 8u], 1u); }
 ${
   hasCables
     ? `    if (n >= NB + NA) {
@@ -2275,6 +2280,7 @@ export function prepareSplitStages(C) {
     hasCables,
     hasRest,
     hertzOn,
+    hasPrepAmort,
     ctrlKind,
   } = f;
   const defs = defaultsWGSL(C, PREPARE_DEFAULTS);
@@ -2302,16 +2308,25 @@ fn uniform_atomic_load(tid: u32, p: ptr<workgroup, atomic<u32>>) -> u32 {
 }${prepareSleepWGSL(f)}${prepareJumpRopeCtrlWGSL(f)}
 @compute @workgroup_size(PWG)
 fn main(@builtin(local_invocation_index) tid: u32) {
-  for (var i = tid; i < UH; i += WG) { atomicStore(&sched[S_HKEY + i], 0u); atomicStore(&sched[S_HCNT + i], 0u); }
+  let reschedule = (P.amort.x == 0u) || ((P.amort.x & 1u) != 0u);
+  if (reschedule) {
+    for (var i = tid; i < UH; i += WG) { atomicStore(&sched[S_HKEY + i], 0u); atomicStore(&sched[S_HCNT + i], 0u); }
+    for (var i = tid; i < NBP; i += WG) { atomicStore(&sched[S_LINKHIT + i], 0u); }
+  }
   let wbase = (1u - P.parity) * WH;
   for (var i = tid; i < WH; i += WG) { atomicStore(&warm[wbase + i], 0u); atomicStore(&sched[S_WWIN + i], 0u); }
-${hasPatch ? '  for (var i = tid; i < AH; i += WG) { atomicStore(&warm[AK + (1u - P.parity) * AH + i], 0u); }\n' : ''}  for (var i = tid; i < NBP; i += WG) { atomicStore(&sched[S_LINKHIT + i], 0u); }
-  if (tid == 0u) {
-    atomicStore(&sched[S_META + 3u], 0u);
+${hasPatch ? '  for (var i = tid; i < AH; i += WG) { atomicStore(&warm[AK + (1u - P.parity) * AH + i], 0u); }\n' : ''}  if (tid == 0u) {
     atomicStore(&sched[S_META + 5u], 0u);
     atomicStore(&sched[S_META + 6u], 0u);
+    atomicStore(&sched[S_META + 8u], 0u);
   }
-${hasSleep ? '  sleep_islands(tid);\n' : ''}  storageBarrier(); workgroupBarrier();
+${
+  hasSleep
+    ? `  storageBarrier(); workgroupBarrier();
+  sleep_islands(tid);
+`
+    : ''
+}  storageBarrier(); workgroupBarrier();
 ${
   hasArt
     ? `  if (tid < P.driven) {
@@ -2404,7 +2419,7 @@ ${
       if (lim.z > 0.5) {
         let l = u32(lim.w);
         let q = art[A_Q + link_qs(l) + d - link_dof(l)];
-        let g = F_JL_GAP + F_JL_SPEED * P.dt * abs(art[A_QD + d]);
+        let g = F_JL_GAP + F_JL_SPEED * P.dt${hasPrepAmort ? ' * f32(max(P.amort.y, 1u))' : ''} * abs(art[A_QD + d]);
         on = q <= lim.x + g || q >= lim.y - g;
       }
       art[A_LG + d] = select(0.0, 1.0, on);
@@ -2445,9 +2460,19 @@ ${
     BODY +
     (hasSleep ? ART_MIN : '') +
     prepareSchedHelpersWGSL(f, C) +
+    (hasSleep ? 'var<workgroup> wsleep_changed: u32;\n' : '') +
     /* wgsl */ `
 @compute @workgroup_size(PWG)
 fn main(@builtin(local_invocation_index) tid: u32) {
+${hasSleep ? '  if (tid == 0u) { wsleep_changed = atomicLoad(&sched[S_META + 8u]); }\n' : ''}  let force_sched = (P.amort.x == 0u) || ((P.amort.x & 1u) != 0u);
+  // Uniform across the workgroup: the return below must not make later workgroupUniformLoads non-uniform.
+  let sleep_changed = ${hasSleep ? 'workgroupUniformLoad(&wsleep_changed) != 0u' : 'false'};
+  if (!force_sched && !sleep_changed) { return; }
+  if (!force_sched && sleep_changed) {
+    for (var i = tid; i < UH; i += WG) { atomicStore(&sched[S_HKEY + i], 0u); atomicStore(&sched[S_HCNT + i], 0u); }
+    for (var i = tid; i < NBP; i += WG) { atomicStore(&sched[S_LINKHIT + i], 0u); }
+    storageBarrier(); workgroupBarrier();
+  }
   for (var i = tid; i < NBP * NCOLW; i += WG) { wmask[i] = 0u; }
   for (var i = tid; i < NCOL + 2u; i += WG) { atomicStore(&wcount[i], 0u); }
   let nc = min(atomicLoad(&counters[1]), MAXC);
@@ -2486,7 +2511,7 @@ ${
 ${
   hasDense
     ? `  var dslot = (wscan[tid] >> 16u) - dn;
-  if (tid == 0u) { atomicStore(&sched[S_META + 3u], wscan[WG - 1u] >> 16u); }
+  if (tid == 0u) { atomicStore(&sched[S_META + 9u], wscan[WG - 1u] >> 16u); }
 `
     : ''
 }  var run0 = c_lo;
@@ -3061,7 +3086,7 @@ ${
     rows[o + 2u] = vec4f(t2, mu);
     rows[o + 3u] = vec4f(ra, f32(key & 0xffffu));
     rows[o + 4u] = vec4f(rb, f32(key >> 16u));
-    var wrow = select(1.0, hertz_w.y, phi <= 0.0);
+    var wrow = ${hasPrepAmort ? 'hertz_w.y' : 'select(1.0, hertz_w.y, phi <= 0.0)'};
     if (wrow < 1.0 && (${hasArt || hasCables ? `(a >= 0 && (${hasArt && hasCables ? 'body_kind(a) == 2u || body_kind(a) == 4u' : hasArt ? 'body_kind(a) == 2u' : 'body_kind(a) == 4u'})) || (b >= 0 && (${hasArt && hasCables ? 'body_kind(b) == 2u || body_kind(b) == 4u' : hasArt ? 'body_kind(b) == 2u' : 'body_kind(b) == 4u'})) || ` : ''}ma_s > 1.0 || mb_s > 1.0)) {
       var ua: array<vec3f, 2>; var ub: array<vec3f, 2>;
 ${
@@ -3077,7 +3102,14 @@ ${
       let du = dot(-n, ua[0]) + dot(-cross(ra, n), ua[1]) + dot(n, ub[0]) + dot(cross(rb, n), ub[1]);
       if (du > 0.0 && K[0] != du) { wrow = wrow * K[0] / (wrow * K[0] + (1.0 - wrow) * du); }
     }
-    rows[o + 5u] = vec4f(k11 / det, -k01 / det, k00 / det, select(wrow, 1.0, bounce));
+${
+  hasPrepAmort
+    ? `    // Frozen micro-steps move the gap and pick bias and weight again (solve.js).
+    rows[o + 7u].w = ${hasRest ? 'contacts[c * 5u + 3u].x' : '0.0'}; rows[o + 8u].w = wrow; rows[o + 9u].w = hertz_w.x;
+    wrow = select(1.0, wrow, phi <= 0.0);
+`
+    : ''
+}    rows[o + 5u] = vec4f(k11 / det, -k01 / det, k00 / det, select(wrow, 1.0, bounce));
     rows[o + 6u] = vec4f(ln, lt, select(phi, 1e30, bounce));
 ${
   hasAng
@@ -3150,7 +3182,8 @@ ${
 }  }
 ${
   hasDense
-    ? `  let ndc = atomicLoad(&sched[S_META + 3u]);
+    ? `  // Contact rows (S_META + 9) last until the next schedule; loop and mimic rows are added to them every prepare.
+  let ndc = atomicLoad(&sched[S_META + 9u]);
   var nloop_rows = 0u;
 ${hasLoops ? '  for (var k = 0u; k < NLOOP; k++) { nloop_rows += select(1u, 2u, statF[SF_LOOP + k * 5u].w > 0.5); }\n' : ''}  workgroupBarrier();
   if (tid == 0u) { atomicStore(&sched[S_META + 3u], ndc + nloop_rows + NMIMIC); }
@@ -3252,7 +3285,12 @@ ${
     art[o + 23u] = gam;
     art[o + 24u] = select(select(1.0, hertz_w.y, phi <= 0.0), 1.0, bounce);
     art[o + 22u] = select(phi, 1e30, bounce);
-  }
+${
+  hasPrepAmort
+    ? `    art[o + 25u] = ${hasRest ? 'contacts[c * 5u + 3u].x' : '0.0'}; art[o + 26u] = hertz_w.y; art[o + 27u] = hertz_w.x; art[o + 28u] = depen_cap(a, b);
+`
+    : ''
+}  }
 ${
   hasLoops
     ? `  for (var i = tid; i < NLOOP; i += WG) {
