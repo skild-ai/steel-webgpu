@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vite-plus/test';
 import { ART, ART_ACCESS, ART_PREPARE_DENSE, ART_PREPARE_PRE, ART_PREPARE_RESP, ART_SOLVE } from '../src/artwgsl.js';
-import { resolveAmortizationSchedule } from '../src/sim.js';
+import { Sim, resolveAmortizationSchedule } from '../src/sim.js';
 import { prepareSplitStages, prepareWGSL } from '../src/wgsl/prepare.js';
 import { solveSplitStages, solveWGSL } from '../src/wgsl/solve.js';
 import { contactStoreWGSL, contactUpdateWGSL } from '../src/wgsl/sort.js';
@@ -579,5 +579,33 @@ describe('prepareWGSL & solveWGSL generation', () => {
     expect(sStages[0].code).toContain('A_VMEAN');
     expect(sStages[1].code).toContain('let dt_int = P.dt * f32(max(P.amort.y, 1u));');
     expect(sStages[1].code).toContain('if (use_vmean)');
+  });
+
+  it('keeps the prepareSched early return uniform when sleeping is on', () => {
+    const sched = prepareSplitStages(legacyC({ S_LINKHIT: 27000, HAS_FREE_BODIES: 1, SLEEP: 1 })).find((st) => st.name === 'prepareSched')!.code;
+    expect(sched).toContain('let sleep_changed = workgroupUniformLoad(&wsleep_changed) != 0u;');
+  });
+
+  it('does not declare WGSL reserved words in the contact refresh kernels', () => {
+    const C = legacyC();
+    for (const code of [contactStoreWGSL(C), contactUpdateWGSL(C)])
+      expect(code).not.toMatch(/\b(?:let|var|const)\s+(?:meta|ref|target|common|filter|final|from|static|this|use|with)\b/);
+  });
+
+  it('keeps contacts until the last substep before a detection', () => {
+    const C = legacyC({ HAS_FREE_BODIES: 1, PREP_AMORT: 1, A_VMEAN: 50000 });
+    const codes = [solveWGSL(C), solveSplitStages(C).find((st) => st.name === 'solvePost')!.code];
+    for (const code of codes)
+      expect(code).toMatch(/\(P\.amort\.x & 32u\) != 0u\) \{\s*atomicStore\(&counters\[0\], 0u\);\s*atomicStore\(&counters\[1\], 0u\);\s*\}/);
+  });
+
+  it('skips only the named stage, and throws when it does not exist', () => {
+    const run: string[] = [];
+    const pass = { setBindGroup() {}, setPipeline: (p: string) => run.push(p), dispatchWorkgroups() {} };
+    const sim = { pipes: { solve: { stages: ['solveMain', 'solvePost'].map((name) => ({ name, pipeline: name, groups: 1 })) } } };
+    const dispatch = (Sim.prototype as any).dispatchStagesExcept;
+    dispatch.call(sim, pass, 'solve', null, 'solvePost');
+    expect(run).toEqual(['solveMain']);
+    expect(() => dispatch.call(sim, pass, 'solve', null, 'missing')).toThrow('no stage');
   });
 });

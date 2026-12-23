@@ -2385,11 +2385,13 @@ ${
     BODY +
     (hasSleep ? ART_MIN : '') +
     prepareSchedHelpersWGSL(f, C) +
+    (hasSleep ? 'var<workgroup> wsleep_changed: u32;\n' : '') +
     /* wgsl */ `
 @compute @workgroup_size(PWG)
 fn main(@builtin(local_invocation_index) tid: u32) {
-  let force_sched = (P.amort.x == 0u) || ((P.amort.x & 1u) != 0u);
-  let sleep_changed = ${hasSleep ? 'atomicLoad(&sched[S_META + 8u]) != 0u' : 'false'};
+${hasSleep ? '  if (tid == 0u) { wsleep_changed = atomicLoad(&sched[S_META + 8u]); }\n' : ''}  let force_sched = (P.amort.x == 0u) || ((P.amort.x & 1u) != 0u);
+  // Uniform across the workgroup: the return below must not make later workgroupUniformLoads non-uniform.
+  let sleep_changed = ${hasSleep ? 'workgroupUniformLoad(&wsleep_changed) != 0u' : 'false'};
   if (!force_sched && !sleep_changed) { return; }
   if (!force_sched && sleep_changed) {
     for (var i = tid; i < UH; i += WG) { atomicStore(&sched[S_HKEY + i], 0u); atomicStore(&sched[S_HCNT + i], 0u); }

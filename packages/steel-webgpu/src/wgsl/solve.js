@@ -2946,8 +2946,11 @@ ${hasVpass ? '    ta = snap_tw(a); tb = snap_tw(b);\n' : ''}    let vrel = (tb[0
     atomicStore(&stats[6], wn.y);
     atomicStore(&stats[8], atomicLoad(&sched[S_META + 5u]));
     atomicMax(&stats[7], atomicLoad(&sched[S_META + 3u]));
-${convOn ? '    atomicStore(&stats[9], pos_sweeps);\n' : ''}    atomicStore(&counters[0], 0u);
-    atomicStore(&counters[1], 0u);
+${convOn ? '    atomicStore(&stats[9], pos_sweeps);\n' : ''}    // Later prepare blocks of the same collision interval reuse these pairs and contacts.
+    if (P.amort.x == 0u || (P.amort.x & 32u) != 0u) {
+      atomicStore(&counters[0], 0u);
+      atomicStore(&counters[1], 0u);
+    }
   }
 }
 `
@@ -3202,8 +3205,11 @@ ${
     atomicStore(&stats[6], ncol);
     atomicStore(&stats[8], atomicLoad(&sched[S_META + 5u]));
     atomicMax(&stats[7], atomicLoad(&sched[S_META + 3u]));
-    atomicStore(&counters[0], 0u);
-    atomicStore(&counters[1], 0u);
+    // Later prepare blocks of the same collision interval reuse these pairs and contacts.
+    if (P.amort.x == 0u || (P.amort.x & 32u) != 0u) {
+      atomicStore(&counters[0], 0u);
+      atomicStore(&counters[1], 0u);
+    }
   }
 }
 `

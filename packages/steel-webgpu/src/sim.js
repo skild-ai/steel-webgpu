@@ -1193,7 +1193,7 @@ export class Sim {
           layout: entry.layout,
           entries: spec.uses.map((u) => ({ binding: BUFFER_NAMES.indexOf(u), resource: { buffer: this.buffers[u] } })),
         });
-        const st = { entry: ep, groups: spec.groups ?? 1, pipeline: entry.pipeline, group };
+        const st = { name: spec.name, entry: ep, groups: spec.groups ?? 1, pipeline: entry.pipeline, group };
         if (!entry.pipeline) {
           if (this.opts.asyncCompile) {
             const e = entry;
@@ -1352,7 +1352,7 @@ export class Sim {
       u[30] = sched.colInterval;
       u[31] = 0;
     } else {
-      u[28] = 1 | 2 | 4 | 8;
+      u[28] = 1 | 2 | 4 | 8 | 32;
       u[29] = 1;
       u[30] = 1;
       u[31] = 0;
@@ -1395,14 +1395,14 @@ export class Sim {
     else pass.dispatchWorkgroups(1);
   }
 
-  // Dispatch a subset of stages of a multi-stage kernel (prepare / solve).
-  dispatchFilteredStages(pass, name, paramGroup, predicate) {
+  // Dispatch every stage of a multi-stage kernel (prepare / solve) except `skip`.
+  dispatchStagesExcept(pass, name, paramGroup, skip) {
     const p = this.pipes[name];
-    if (!p.stages) { this.dispatch(pass, name, paramGroup); return; }
+    if (!p.stages.some((st) => st.name === skip)) throw new Error(`${name} has no stage "${skip}"`);
     if (p.group) pass.setBindGroup(0, p.group);
     pass.setBindGroup(1, paramGroup);
     for (const st of p.stages) {
-      if (!predicate(st)) continue;
+      if (st.name === skip) continue;
       if (st.group) pass.setBindGroup(0, st.group);
       pass.setPipeline(st.pipeline);
       pass.dispatchWorkgroups(st.groups);
@@ -1439,9 +1439,10 @@ export class Sim {
       const prepFirst = s === blockStart;
       const prepLast = s === nextBoundary - 1;
       const prepFrozen = !prepFirst;
+      const detectNext = s + 1 === substeps || (s + 1) % nCol === 0;
       const artDt = dt * blockLen;
       const refreshMass = doPrepare && (this.prepareCount % nMass === 0 || this._lastMassDt !== artDt);
-      const prepFlags = (doCollision ? 1 : 0) | (refreshMass ? 2 : 0) | (prepFirst ? 4 : 0) | (prepLast ? 8 : 0) | (prepFrozen ? 16 : 0);
+      const prepFlags = (doCollision ? 1 : 0) | (refreshMass ? 2 : 0) | (prepFirst ? 4 : 0) | (prepLast ? 8 : 0) | (prepFrozen ? 16 : 0) | (detectNext ? 32 : 0);
       const parity = this.prepBlockCount % 2;
       if (doPrepare) {
         this.prepareCount++;
@@ -1491,7 +1492,7 @@ export class Sim {
           this.dispatch(pass, 'contactUpdate', pg);
         }
         if (!doCollision && !this.C.SLEEP && this.pipes.prepare.stages) {
-          this.dispatchFilteredStages(pass, 'prepare', pg, (st) => st.name !== 'prepareSched');
+          this.dispatchStagesExcept(pass, 'prepare', pg, 'prepareSched');
         } else {
           this.dispatch(pass, 'prepare', pg);
         }
@@ -1509,7 +1510,7 @@ export class Sim {
         if (this.pipes.pinchSolve) this.dispatch(pass, 'pinchSolve', pg);
       }
       if (this.pipes.solve.stages && !prepLast) {
-        this.dispatchFilteredStages(pass, 'solve', pg, (st) => st.name !== 'solvePost');
+        this.dispatchStagesExcept(pass, 'solve', pg, 'solvePost');
       } else {
         this.dispatch(pass, 'solve', pg);
       }

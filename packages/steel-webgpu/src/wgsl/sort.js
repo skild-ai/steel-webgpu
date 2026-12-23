@@ -122,9 +122,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let p = contacts[c * 5u].xyz;
   let phi = contacts[c * 5u].w;
   let n = contacts[c * 5u + 1u].xyz;
-  let meta = contacts[c * 5u + 2u];
-  let a = i32(meta.x);
-  let b = i32(meta.y);
+  let ids = contacts[c * 5u + 2u];
+  let a = i32(ids.x);
+  let b = i32(ids.y);
   let loc_a = to_local(a, p - n * (0.5 * phi));
   let loc_b = to_local(b, p + n * (0.5 * phi));
   contacts[MAXC * 6u + c * 2u] = vec4f(loc_a, 0.0);
@@ -151,9 +151,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let nc = min(atomicLoad(&counters[1]), MAXC);
   if (c >= nc) { return; }
   let n = contacts[c * 5u + 1u].xyz;
-  let meta = contacts[c * 5u + 2u];
-  let a = i32(meta.x);
-  let b = i32(meta.y);
+  let ids = contacts[c * 5u + 2u];
+  let a = i32(ids.x);
+  let b = i32(ids.y);
   let wa = to_world(a, contacts[MAXC * 6u + c * 2u].xyz);
   let wb = to_world(b, contacts[MAXC * 6u + c * 2u + 1u].xyz);
   let p = 0.5 * (wa + wb);
