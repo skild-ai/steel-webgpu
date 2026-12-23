@@ -52,6 +52,13 @@ try {
 
 `@skild-ai/steel-webgpu/device` holds the viewer helpers (`metric`, `binCount` and the query-flag readers).
 
+### Sleeping
+
+`enable_sleeping` in the scene's solver settings rests islands that stay still. By default an articulation with a
+driven joint never sleeps. Set `sleep_stationary_drives` as well to let it rest once its drives settle on a constant
+position target. A changed target, velocity target, joint force, body wrench, brake or contact wakes it. Scenes with a
+recorded target path or a built-in controller keep their driven articulations awake.
+
 ### Joint brakes
 
 Pass `{ jointBrakes: true }` to `Sim.create` to enable `sim.setJointBrake(dof, effort)` on scalar articulation DOFs.

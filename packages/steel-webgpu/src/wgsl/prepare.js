@@ -1238,18 +1238,21 @@ ${
       }
 ${
   f.stationaryDrives
-    ? `      // A held position target acts as a passive spring after the
-      // entire island settles. Any change wakes it before assembling
-      // contact rows. Recorded paths, velocity commands and external
-      // loads remain live even when the measured motion is small.
-      if (P.driven > 0u) { veto = true; }
+    ? `      // A settled drive with a held position target acts as a passive spring. A changed target,
+      // a velocity target or a recorded path keeps it awake, and so does an approach that still has
+      // travel left: an overdamped drive creeps below the speed thresholds, with qd * kd / ke to go.
       for (var d = ai.z; d < ai.z + ai.w; d++) {
+        let dr = dof_drive(d);
         let goal = art[A_TGT + d];
-        if (goal != art[A_SLP_TGT + d] || art[A_TGTV + d] != 0.0 || art[A_JF + d] != 0.0) { veto = true; }
+        if (dr.y > 0.0 || dr.z > 0.0) {
+          let left = abs(art[A_QD + d]) * (dr.z + max(dof_passive(d).x, 0.0));
+          if (P.driven > 0u || goal != art[A_SLP_TGT + d] || art[A_TGTV + d] != 0.0 || (dr.y > 0.0 && left > 1e-3 * dr.y)) { veto = true; }
+        }
         art[A_SLP_TGT + d] = goal;
       }`
     : '      for (var d = ai.z; d < ai.z + ai.w; d++) { let dr = dof_drive(d); if (dr.y > 0.0 || dr.z > 0.0) { veto = true; } }'
 }
+      for (var d = ai.z; d < ai.z + ai.w; d++) { if (art[A_JF + d] != 0.0) { veto = true; } }
 ${
   f.brakeHistory
     ? `      for (var d = ai.z; d < ai.z + ai.w; d++) {

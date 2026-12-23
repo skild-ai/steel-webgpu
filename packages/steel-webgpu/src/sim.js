@@ -1552,6 +1552,8 @@ export class Sim {
   // Prescribe a free (e.g. kinematic) body's twist: COM linear velocity and angular velocity, world frame.
   setBodyTwist(body, twist) {
     this.device.queue.writeBuffer(this.buffers.vel, body * 32, new Float32Array([twist[0], twist[1], twist[2], 0, twist[3], twist[4], twist[5], 0]));
+    // A sleeping body ignores its velocity, so restart its rest timer.
+    if (this.bodyKind[body] === 1) this.device.queue.writeBuffer(this.buffers.art, (this.layout.A.A_SLP + body * 4) * 4, new Float32Array(2));
   }
 
   // Edit a body's mass, COM, and 3x3 inertia tensor between steps (PR #52 / 833d020).

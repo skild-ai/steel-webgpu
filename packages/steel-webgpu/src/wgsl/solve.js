@@ -524,7 +524,8 @@ fn pick_impulse(b: u32, v: vec3f, w: vec3f) -> array<vec3f, 2> {
   let im = body_inv_mass(i32(b));
   let r = qrot(q, P.pick_local.xyz);
   let vp = v + cross(w, r);
-  let wn = 2.0 * 3.14159265 * 5.0 * sqrt(P.pick_target.w);
+  // The spring is explicit, so its rate is capped where a substep would overshoot.
+  let wn = min(2.0 * 3.14159265 * 5.0 * sqrt(P.pick_target.w), 0.7 / P.dt);
   var dv = (wn * wn * (P.pick_target.xyz - (c + r)) - 2.0 * wn * vp) * P.dt;
   let lim = 60.0 * P.pick_target.w * P.dt;  // ~6 g at default strength
   if (length(dv) > lim) { dv *= lim / length(dv); }
