@@ -296,8 +296,7 @@ export class Sim {
     const sdfEdgeVec4s = sdfs.reduce((n, d) => n + Math.ceil(d.packedEdges.length / 4), 0);
     const sdfTableU32s = sdfs.reduce((n, d) => n + d.packedTable.length, 0);
     // Direct supernodal loop-closure plan (opt-in, matching steel-metal and Newton).
-    const directClosureRaw = this.opts.solver?.direct_loop_closure ?? this.opts.solver?.closure_direct_solve
-      ?? S.solver?.direct_loop_closure ?? S.solver?.closure_direct_solve;
+    const directClosureRaw = this.opts.solver?.direct_loop_closure ?? S.solver?.direct_loop_closure;
     const directClosureFactor = this.opts.solver?.closure_direct_factor ?? S.solver?.closure_direct_factor;
     const directClosureRequested = directClosureRaw !== undefined
       ? Boolean(directClosureRaw)
@@ -336,8 +335,7 @@ export class Sim {
     });
     const closPlan = directClosureRequested && loopDescs.length > 0
       ? buildClosurePlan(loopDescs, arts, {
-        rankFloor: this.opts.solver?.closure_direct_pivot_floor ?? this.opts.solver?.closure_rank_floor
-          ?? S.solver?.closure_direct_pivot_floor ?? S.solver?.closure_rank_floor,
+        rankFloor: this.opts.solver?.closure_direct_pivot_floor ?? S.solver?.closure_direct_pivot_floor,
         cfm: this.opts.solver?.cfm ?? S.solver?.cfm ?? 1e-6,
         warmStart: !!(this.opts.solver?.closure_warmstart ?? S.solver?.closure_warmstart),
       })
