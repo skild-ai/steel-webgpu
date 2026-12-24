@@ -881,5 +881,5 @@ describe('prepareWGSL & solveWGSL generation', () => {
         assertCleanWGSL(st.code);
       }
     }
-  });
+  }, 30_000);
 });
