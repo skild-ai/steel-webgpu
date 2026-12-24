@@ -610,7 +610,7 @@ function createMockDevice(opts: { sg32?: boolean } = {}) {
   return { device: device as unknown as GPUDevice, writes, pipelines, dispatches };
 }
 
-function buildGripperScene(opts: { condim?: number; torsionRadius?: number } = {}) {
+function buildGripperScene(opts: { condim?: 3 | 4 | 6; torsionRadius?: number } = {}) {
   const sb = new SceneBuilder();
   sb.addGroundPlane();
   const base = sb.addBody({ mass: 1.0, xform: [0, 0.5, 0, 0, 0, 0, 1] });
