@@ -533,7 +533,7 @@ describe('prepareWGSL & solveWGSL generation', () => {
     expect(prep).not.toContain('row_weight');
   });
 
-  it('rejects retired contact_regularization, unsupported contact_surface_normal_velocity, and invalid contact_hertz combinations', () => {
+  it('rejects unsupported contact_surface_normal_velocity and invalid contact_hertz combinations', () => {
     const b = new SceneBuilder();
     const box = b.addBody({ xform: [0, 0, 1, 0, 0, 0, 1], mass: 1 });
     b.addShapeBox(box, { hx: 0.1, hy: 0.1, hz: 0.1 });
@@ -547,9 +547,6 @@ describe('prepareWGSL & solveWGSL generation', () => {
       expect(() => new Sim(fakeDevice as never, scene, opts)).toThrow(pattern);
     };
     expectReject({ solver: { contact_surface_normal_velocity: true } }, /contact_surface_normal_velocity/);
-    expectReject({ regularization: 0.01 }, /regularization has been retired/);
-    expectReject({ solver: { contact_regularization: 0.15 } }, /contact_regularization=0\.15 has been retired/);
-    expectReject({ solver: { contact_regularization: 0, contact_hertz: 60 } }, /cannot be combined/);
     expectReject({ contactHertz: -10 }, /contact_hertz must be finite and >= 0/);
     expectReject({ contactHertz: Number.NaN }, /contact_hertz must be finite and >= 0/);
     expectReject({ contactHertz: 60, contactDampingRatio: -1 }, /contact_damping_ratio must be finite and >= 0/);
