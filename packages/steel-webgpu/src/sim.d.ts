@@ -106,6 +106,8 @@ export declare class Sim {
   readonly opts: Required<Pick<SimOptions, 'substeps' | 'iterations'>> & SimOptions;
   readonly amortization: AmortizationSchedule;
   readonly solver: Record<string, unknown> & { enable_sleeping?: boolean };
+  readonly pinchActive: boolean;
+  readonly pinchStatus: ReturnType<typeof import('./pinch.js').validatePinchBlockConfig>;
   /** Simulated seconds since the last reset. */
   readonly time: number;
   readonly frame: number;

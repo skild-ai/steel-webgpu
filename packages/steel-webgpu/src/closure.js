@@ -10,10 +10,11 @@ export const CLOSURE_KIND = {
   WELD: 2,
   DISTANCE: 3,
   MIMIC: 4,
+  PRISMATIC: 5,
 };
 
-// Constraint rows per closure kind: spherical=3, revolute=5, fixed=6, distance=1, mimic=1.
-export const CLOSURE_ROW_COUNTS = [3, 5, 6, 1, 1];
+// Constraint rows per closure kind: spherical=3 (or 6 if damped), revolute=5, fixed=6, distance=1, mimic=1, prismatic=5.
+export const CLOSURE_ROW_COUNTS = [3, 5, 6, 1, 1, 5];
 
 // Numerical constants matching steel-metal:
 // - CLOSURE_RANK_FLOOR (c5c4e21): 1e-4 relative pivot floor above float32 eps (1.19e-7) so
@@ -109,6 +110,9 @@ export function normalizeClosureKind(loop) {
         return CLOSURE_KIND.DISTANCE;
       case 'mimic':
         return CLOSURE_KIND.MIMIC;
+      case 'prismatic':
+      case 'slider':
+        return CLOSURE_KIND.PRISMATIC;
       case 'cable':
         return -2;
       default:
@@ -179,7 +183,10 @@ export function buildClosurePlan(loops = [], arts = [], opts = {}) {
     }
 
     const kind = normalizeClosureKind(loop);
-    const rows = closureRowCount(kind);
+    const relativeInertia = Number(loop.relativeInertia ?? loop.relative_inertia ?? 0);
+    const relativeDamping = Number(loop.relativeDamping ?? loop.relative_damping ?? 0);
+    const resistsRotation = kind === CLOSURE_KIND.SPHERICAL && (relativeInertia > 0 || relativeDamping > 0);
+    const rows = resistsRotation ? 6 : closureRowCount(kind);
     if (rows <= 0) {
       excluded.push({ index: i, reason: 'unsupported_kind' });
       continue;
@@ -229,6 +236,9 @@ export function buildClosurePlan(loops = [], arts = [], opts = {}) {
       c0: loop.c0 ?? 0,
       c1: loop.c1 ?? 1,
       compliance: loop.compliance ?? defaultCompliance,
+      relativeInertia,
+      relativeDamping,
+      resistsRotation,
       targetLinear: loop.targetLinear ?? [0, 0, 0],
       targetAngular: loop.targetAngular ?? [0, 0, 0],
       fixedBoundaryA: Boolean(loop.fixedBoundaryA),
@@ -347,7 +357,8 @@ export function buildClosurePlan(loops = [], arts = [], opts = {}) {
     const f = i * 24;
     const flags =
       (c.fixedBoundaryA ? 4 : 0) |
-      (c.fixedBoundaryB ? 8 : 0);
+      (c.fixedBoundaryB ? 8 : 0) |
+      (c.resistsRotation ? 16 : 0);
 
     // vec4 0: parentLink, childLink, artA, artB (for mimic: followerDof, leaderDof, artA, artB)
     if (c.kind === CLOSURE_KIND.MIMIC) {
@@ -378,12 +389,17 @@ export function buildClosurePlan(loops = [], arts = [], opts = {}) {
     closureDescF[f + 14] = c.axisA[2];
     closureDescF[f + 15] = c.compliance;
 
-    // vec4 4: axisB (hinge) or restRotation (weld) or (_, _, _, c1 for mimic)
-    if (c.kind === CLOSURE_KIND.FIXED) {
+    // vec4 4: axisB (hinge) or restRotation (weld/prismatic) or [relInertia, relDamping, 0, 0] (damped ball) or (_, _, _, c1 for mimic)
+    if (c.kind === CLOSURE_KIND.FIXED || c.kind === CLOSURE_KIND.PRISMATIC) {
       closureDescF[f + 16] = c.restRotation[0];
       closureDescF[f + 17] = c.restRotation[1];
       closureDescF[f + 18] = c.restRotation[2];
       closureDescF[f + 19] = c.restRotation[3];
+    } else if (c.resistsRotation) {
+      closureDescF[f + 16] = c.relativeInertia;
+      closureDescF[f + 17] = c.relativeDamping;
+      closureDescF[f + 18] = 0;
+      closureDescF[f + 19] = 0;
     } else if (c.kind === CLOSURE_KIND.MIMIC) {
       closureDescF[f + 16] = 0;
       closureDescF[f + 17] = 0;
@@ -702,6 +718,23 @@ export function evaluateClosureSleep(closures = [], bodyPoses = [], tol = {}) {
         const distErr = Math.abs(norm3(dP) - (c.restLength ?? 0));
         if (distErr > maxPosErr) maxPosErr = distErr;
         if (distErr > posTol) veto = true;
+      } else if (kind === CLOSURE_KIND.PRISMATIC) {
+        const axisA = qrot(poseA.q, normalize3(c.axisA ?? c.parentAxis ?? [0, 0, 1]));
+        const slide = dot3(dP, axisA);
+        const perp = [dP[0] - slide * axisA[0], dP[1] - slide * axisA[1], dP[2] - slide * axisA[2]];
+        const perpSq = dot3(perp, perp);
+        const posErr = Math.sqrt(perpSq);
+        if (posErr > maxPosErr) maxPosErr = posErr;
+        if (perpSq > posTolSq) {
+          veto = true;
+        } else {
+          const restQ = c.restRotation ?? [0, 0, 0, 1];
+          const qErr = qmul(poseB.q, qconj(qmul(poseA.q, restQ)));
+          const angErrSq = 4 * (qErr[0] * qErr[0] + qErr[1] * qErr[1] + qErr[2] * qErr[2]);
+          const angErr = Math.sqrt(angErrSq);
+          if (angErr > maxAngErr) maxAngErr = angErr;
+          if (angErrSq > angTolSq) veto = true;
+        }
       } else {
         const dPSq = dot3(dP, dP);
         const posErr = Math.sqrt(dPSq);

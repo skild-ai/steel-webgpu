@@ -4,6 +4,7 @@ import { SceneBuilder } from '../src/builder.js';
 import { Sim, resolveAmortizationSchedule } from '../src/sim.js';
 import { prepareSplitStages, prepareWGSL } from '../src/wgsl/prepare.js';
 import { solveSplitStages, solveWGSL } from '../src/wgsl/solve.js';
+import { rodTreeSolveHooksWGSL } from '../src/wgsl/cable.js';
 import { tapeCaptureWGSL } from '../src/wgsl/backward.js';
 import { contactStoreWGSL, contactUpdateWGSL } from '../src/wgsl/sort.js';
 
@@ -180,6 +181,7 @@ function legacyC(overrides: Record<string, number> = {}): Record<string, number>
     A_LINK: 182,
     A_SNAP: 1790,
     A_VLG: 1860,
+    A_VSC: 1860,
     A_AVL: 1914,
     A_LG: 1916,
     A_RL: 1922,
@@ -353,6 +355,21 @@ describe('prepareWGSL & solveWGSL generation', () => {
     for (const code of [prepareWGSL(C), solveWGSL(C), ...stages]) expect(code).not.toContain('atomicCompareExchangeWeak');
   });
 
+  it('keeps every split solve stage within ten storage buffers', () => {
+    for (const CONV_EPS_ON of [0, 1]) {
+      for (const PINCH_BLOCKS of [0, 1]) {
+        const stages = solveSplitStages(legacyC({ CONV_EPS_ON, F_CONV_EPS: 1e-5, PINCH_BLOCKS }));
+        for (const st of stages) {
+          expect(st.uses.length).toBeLessThanOrEqual(10);
+          expect(st.code.match(/var<storage/g)!.length).toBe(st.uses.length);
+        }
+        // The sweep count travels through sched, and the post stage reports it.
+        expect(stages[0].code.includes('atomicStore(&sched[S_META + 10u], pos_sweeps)')).toBe(CONV_EPS_ON === 1);
+        expect(stages[1].code.includes('atomicStore(&stats[9], atomicLoad(&sched[S_META + 10u]))')).toBe(CONV_EPS_ON === 1);
+      }
+    }
+  });
+
   it('supports CONV_EPS_ON early exit in solveWGSL', () => {
     const C = legacyC({ CONV_EPS_ON: 1, F_CONV_EPS: 1e-4 });
     const sol = solveWGSL(C);
@@ -419,7 +436,7 @@ describe('prepareWGSL & solveWGSL generation', () => {
       expect(code).toContain('var fr = pv.y + art[A_BRAKE + d]');
       expect(code).toContain('-fr * P.dt, fr * P.dt');
     }
-    expect(tapeCaptureWGSL(C)).toContain('art[A_BRAKE + idx] > 0.0');
+    expect(tapeCaptureWGSL(C)).toContain('art[A_BRAKE + d]');
     expect(prepareWGSL(legacyC())).not.toContain('A_BRAKE');
     expect(solveWGSL(legacyC())).not.toContain('A_BRAKE');
   });
@@ -802,4 +819,137 @@ describe('prepareWGSL & solveWGSL generation', () => {
     expect(postStage.code).toContain('atomicAdd(&sched[S_WH_EXT + write_gen], 1u)');
     expect(postStage.code).toContain('atomicAdd(&sched[S_AH_EXT + (1u - P.parity)], 1u)');
   });
+
+  it('wires in-sweep pinch_blocks APG solve in monolithic and split solve WGSL for SG32=0 and SG32=1', () => {
+    for (const sg32 of [0, 1]) {
+      for (const velIters of [0, 2]) {
+        const C = legacyC({
+          PINCH_BLOCKS: 1,
+          S_PINCH_OWNED: 27000,
+          SG: sg32,
+          SG32: sg32,
+          VELITERS: velIters,
+        });
+
+        const mono = solveWGSL(C);
+        const stages = solveSplitStages(C);
+        const mainStage = stages.find((st) => st.name === 'solveMain')!;
+        const postStage = stages.find((st) => st.name === 'solvePost')!;
+
+        expect(mainStage.uses).toContain('pinchU');
+        expect(mainStage.uses).toContain('pinchF');
+        expect(postStage.uses).not.toContain('pinchU');
+        expect(postStage.uses).not.toContain('pinchF');
+        assertCleanWGSL(postStage.code);
+
+        for (const code of [mono, mainStage.code]) {
+          assertCleanWGSL(code);
+          expect(code).toContain('@group(0) @binding(15) var<storage, read_write> pinchU: array<u32>;');
+          expect(code).toContain('@group(0) @binding(16) var<storage, read_write> pinchF: array<f32>;');
+          // Regular PGS sweeps skip S_PINCH_OWNED contacts while still applying warm-start (mode == 0u).
+          expect(code).toContain('if (mode != 0u && atomicLoad(&sched[S_PINCH_OWNED + i]) != 0u) { continue; }');
+          // Real APG solver is emitted (not the empty stub).
+          expect(code).toContain('fn pinch_apg_solve_wg(');
+          expect(code).toContain('fn solve_pinch_blocks(tid: u32, it: u32)');
+          expect(code).not.toContain('fn solve_pinch_blocks(tid: u32, it: u32) {}');
+          // In-sweep execution order: gravity -> sweep -> solve_pinch_blocks (-> vpass when VELITERS > 0).
+          const gravIdx = code.indexOf('P.gravity.xyz * P.dt');
+          const callIdx = code.indexOf('solve_pinch_blocks(tid, P.iterations);');
+          expect(gravIdx).toBeGreaterThan(-1);
+          expect(callIdx).toBeGreaterThan(gravIdx);
+          if (velIters > 0) {
+            const vpassIdx = code.indexOf('vpass = true;');
+            expect(vpassIdx).toBeGreaterThan(callIdx);
+          }
+          if (sg32 === 1) {
+            expect(code).toContain('enable subgroups;');
+            expect(code).toContain('subgroupShuffle');
+          } else {
+            expect(code).not.toContain('enable subgroups;');
+            expect(code).not.toContain('subgroupShuffle');
+            expect(code).toContain('pRedF');
+          }
+        }
+      }
+    }
+  });
+
+  it('validates JT_DISTANCE tree joints and PRISMATIC/FIXED dense loop closures with naga', () => {
+    const C = legacyC({
+      SLEEP: 1,
+      NLOOP: 2,
+      DIRECT_CLOSURE: 0,
+      JT_FIXED: 3,
+      JT_DISTANCE: 5,
+    });
+    const prepMono = prepareWGSL(C);
+    const solveMono = solveWGSL(C);
+    assertCleanWGSL(prepMono);
+    assertCleanWGSL(solveMono);
+    expect(prepMono).toContain('fn dof_dist_hinv(');
+    expect(prepMono).toContain('link_type(l) == JT_DISTANCE');
+    expect(prepMono).toContain('link_type(ai.x) != JT_FREE && link_type(ai.x) != JT_DISTANCE');
+    expect(prepMono).toContain('if (lkind == 3u)');
+    expect(prepMono).toContain('if (lkind == 4u)');
+    // `a < b, c > d` parses as a template list in Tint, which naga accepts.
+    expect(solveMono).not.toMatch(/\(\w+(\.\w+)? < [^()]*, [^()]* > /);
+    expect(solveMono).toContain('if (link_type(l) == JT_DISTANCE)');
+    expect(solveMono).toContain('t == JT_FREE || t == JT_DISTANCE');
+    for (const st of [...prepareSplitStages(C), ...solveSplitStages(C)]) {
+      assertCleanWGSL(st.code);
+    }
+  });
+
+  it('validates two-way rod_anchors WGSL across spatial, chunked, and non-spatial solve paths with naga', () => {
+    const variants: Array<Record<string, number>> = [
+      { ROD_ALL_SPATIAL: 1, ROD_CHUNK_ON: 0, SG: 0, SG32: 0 },
+      { ROD_ALL_SPATIAL: 1, ROD_CHUNK_ON: 1, ROD_NCHUNK: 4, ROD_ALL_CHUNKED: 1, SG: 0, SG32: 0 },
+      { ROD_ALL_SPATIAL: 0, ROD_CHUNK_ON: 0, SG: 0, SG32: 0 },
+    ];
+    for (const variant of variants) {
+      const C = legacyC({
+        HAS_CABLES: 1,
+        SLEEP: 1,
+        ROD_NA: 2,
+        ROD_NB: 4,
+        ROD_NCLOS: 0,
+        ROD_REACTION: 1,
+        ROD_SLEEP_ON: 1,
+        RU_ART: 100,
+        RU_JOINT: 120,
+        RU_SB: 180,
+        RU_ANCHOR: 200,
+        RU_CLOS: 210,
+        RU_CHUNK_ART: 220,
+        RU_CHUNK: 230,
+        RF_JOINT: 100,
+        RF_ANCHOR: 200,
+        RF_CLOS: 210,
+        A_ROD_Q: 9000,
+        A_ROD_QD: 9100,
+        A_ROD_VHAT: 9200,
+        A_ROD_REC: 9300,
+        A_ROD_ACC: 10000,
+        A_ROD_TWIST: 10400,
+        A_ROD_SLP: 10500,
+        A_ROD_IMP: 10520,
+        A_ROD_EXTRA: 10600,
+        A_ROD_CLOS: 10700,
+        A_ROD_CLOS_K: 10800,
+        A_ROD_ANC_IMP: 10900,
+        A_ROD_RESP: 11000,
+        A_ROD_RESP_EXACT: 11200,
+        A_ROD_ACT: 11400,
+        A_ROD_WGT: 11420,
+        A_ROD_CHUNK: 11440,
+        ...variant,
+      });
+      const hooks = rodTreeSolveHooksWGSL(C);
+      assertCleanWGSL(prepareWGSL(C));
+      assertCleanWGSL(solveWGSL(C, { rodHooks: hooks }));
+      for (const st of [...prepareSplitStages(C), ...solveSplitStages(C, { rodHooks: hooks })]) {
+        assertCleanWGSL(st.code);
+      }
+    }
+  }, 30_000);
 });

@@ -620,6 +620,7 @@ export function createStepTape(meta = {}) {
     kd: meta.kd ? Float64Array.from(meta.kd) : zeros(),
     targetQ: meta.targetQ ? Float64Array.from(meta.targetQ) : zeros(),
     targetQd: meta.targetQd ? Float64Array.from(meta.targetQd) : zeros(),
+    effortLimit: meta.effortLimit ? Float64Array.from(meta.effortLimit) : zeros(),
     tau: meta.tau ? Float64Array.from(meta.tau) : zeros(),
     bodyPoses0: meta.bodyPoses0 ? Float64Array.from(meta.bodyPoses0) : new Float64Array(nBodies * 7),
     bodyVel0: meta.bodyVel0 ? Float64Array.from(meta.bodyVel0) : new Float64Array(nBodies * 6),
@@ -632,7 +633,7 @@ export function createStepTape(meta = {}) {
     cables: meta.cables ? meta.cables.map((c) => ({ ...c })) : [],
     // Optional integration mode: 'semi_implicit' (default: q1 = q0 + dt * qd1) or 'explicit' (q1 = q0 + dt * qd0)
     integrationMode: meta.integrationMode ?? 'semi_implicit',
-    // Optional PD mode: 'implicit' (default) or 'explicit'
+    // Optional PD mode: 'implicit' (default), 'explicit', or 'scaled' (effort-scaled implicit stiffness)
     pdMode: meta.pdMode ?? 'implicit',
   };
 }
@@ -641,11 +642,18 @@ export function createStepTape(meta = {}) {
  * Assemble the effective free-motion inertia matrix H = M + dt * diag(kd) + dt^2 * diag(kp) + dt * cable_dR_da.
  */
 function buildEffectiveMassH(tape) {
-  const { nDofs, dt, M, kp, kd, cables, pdMode } = tape;
+  const { nDofs, dt, M, q0, qd0, kp, kd, targetQ, targetQd, effortLimit, cables, pdMode } = tape;
   const H = new Float64Array(M);
-  if (pdMode === 'implicit') {
+  if (pdMode === 'implicit' || pdMode === 'scaled') {
     for (let i = 0; i < nDofs; i++) {
-      H[i * nDofs + i] += dt * kd[i] + dt * dt * kp[i];
+      let driveK = dt * kd[i] + dt * dt * kp[i];
+      if (pdMode === 'scaled' && effortLimit[i] > 0 && driveK > 0) {
+        const u0 = kp[i] * (targetQ[i] - q0[i] - dt * qd0[i]) + kd[i] * (targetQd[i] - qd0[i]);
+        if (Math.abs(u0) > effortLimit[i]) {
+          driveK *= effortLimit[i] / Math.abs(u0);
+        }
+      }
+      H[i * nDofs + i] += driveK;
     }
   }
   // Cable joints contribute implicit tangent stiffness H_cable = dt * (dR/da) = dt^2 * (dR/dv)
@@ -1185,10 +1193,24 @@ export function backwardStepCPU(tape, upstreamGrad = {}, opts = {}) {
 
   // dqd0 += M^T * w
   const Mw = matTVec(M, w, nDofs, nDofs);
+  const { q0, qd0, qd1, targetQ, targetQd, effortLimit } = tape;
   for (let d = 0; d < nDofs; d++) {
     dqd0[d] += Mw[d];
     dtau[d] += dt * w[d];
-    if (pdMode === 'implicit') {
+    if (pdMode === 'scaled' && effortLimit[d] > 0 && (kp[d] > 0 || kd[d] > 0)) {
+      const u0 = kp[d] * (targetQ[d] - q0[d] - dt * qd0[d]) + kd[d] * (targetQd[d] - qd0[d]);
+      if (Math.abs(u0) > effortLimit[d]) {
+        const driveK = dt * dt * kp[d] + dt * kd[d];
+        const scaledK = (driveK * effortLimit[d]) / Math.abs(u0);
+        const du0Bar = w[d] * (qd1[d] - qd0[d]) * (scaledK / u0);
+        dqd0[d] += scaledK * w[d] - (dt * kp[d] + kd[d]) * du0Bar;
+        dTargetQ[d] += kp[d] * du0Bar;
+        dTargetQd[d] += kd[d] * du0Bar;
+        dq0[d] -= kp[d] * du0Bar;
+        continue;
+      }
+    }
+    if (pdMode === 'implicit' || pdMode === 'scaled') {
       dTargetQ[d] += dt * kp[d] * w[d];
       dTargetQd[d] += dt * kd[d] * w[d];
       dq0[d] -= dt * kp[d] * w[d];
@@ -1310,7 +1332,7 @@ export function backwardRolloutCPU(tapes, terminalGrad = {}, opts = {}) {
  *
  * Per-step layout in `tapeF` (f32):
  *   - bodies: `maxBodies * 27` floats (pose, velocity, inverse mass or flags, wrench, pre-step orientation and spin)
- *   - dofs:   `maxDofs * 9` floats (q0, qd0, targetQ, kp, kd, targetQd, qw, flags, qd1)
+ *   - dofs:   `maxDofs * 10` floats (q0, qd0, targetQ, kp, kd, targetQd, qw, flags, qd1, pre-step velocity scale)
  *   - rows:   `maxRows * 22` floats (`maxRows = maxContacts * (angular ? 6 : 3)`, up to 6 rows per contact with
  *             angular friction; per row: dir3, bias, rA3, diag, rB3, lambda, mu, reg, gap slope, flags, armA3, armB3)
  * Per-step layout in `tapeU` (u32):
@@ -1341,7 +1363,7 @@ export function tapeBufferLayout(
   const adjMaxActive = Math.min(maxRows, 128);
 
   const TAPE_BODY_FLOATS = 27;
-  const TAPE_DOF_FLOATS = 9;
+  const TAPE_DOF_FLOATS = 10;
   const TAPE_ROW_FLOATS = 22;
 
   const TAPE_OFF_BODIES = 0;

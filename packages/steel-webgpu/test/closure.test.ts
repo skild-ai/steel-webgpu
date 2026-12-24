@@ -619,4 +619,68 @@ describe('WGSL closure shaders', () => {
     expect(res.veto).toBe(false);
     expect(res.maxAngErr).toBeLessThan(1e-6);
   });
+
+  test('prismatic closure packs 5 rows, allows axis slide without sleep veto, and vetoes off-axis/rotation error', () => {
+    const arts = [{ linkStart: 0, linkCount: 1, dofStart: 0, dofCount: 2 }];
+    const plan = buildClosurePlan(
+      [
+        {
+          type: 'prismatic',
+          parentLink: -1,
+          childLink: 0,
+          parentBody: -1,
+          childBody: 0,
+          art: 0,
+          rA: [0, 0, 0],
+          rB: [0, 0, 0],
+          axisA: [1, 0, 0],
+          restRotation: [0, 0, 0, 1],
+        },
+      ],
+      arts,
+    );
+    expect(plan.closures[0].kind).toBe(CLOSURE_KIND.PRISMATIC);
+    expect(plan.closures[0].rows).toBe(5);
+    expect(plan.constants.NCLOS_ROWS).toBe(5);
+
+    // Pure slide along X axis does not veto sleep.
+    const ok = evaluateClosureSleep(plan.closures, [{ p: [0.42, 0, 0], q: [0, 0, 0, 1] }], { dt: 0.01 });
+    expect(ok.veto).toBe(false);
+    // Off-axis displacement along Y vetoes sleep.
+    const offAxis = evaluateClosureSleep(plan.closures, [{ p: [0.42, 0.05, 0], q: [0, 0, 0, 1] }], { dt: 0.01 });
+    expect(offAxis.veto).toBe(true);
+    // Rotation error vetoes sleep.
+    const s = Math.sin(0.1);
+    const rotErr = evaluateClosureSleep(plan.closures, [{ p: [0.42, 0, 0], q: [0, 0, s, Math.cos(0.1)] }], { dt: 0.01 });
+    expect(rotErr.veto).toBe(true);
+  });
+
+  test('damped spherical closure packs 6 rows, sets resists-rotation flag, and emits clos_row_cfm in WGSL', () => {
+    const arts = [{ linkStart: 0, linkCount: 1, dofStart: 0, dofCount: 3 }];
+    const plan = buildClosurePlan(
+      [
+        {
+          type: 'ball',
+          parentLink: -1,
+          childLink: 0,
+          parentBody: -1,
+          childBody: 0,
+          art: 0,
+          rA: [0, 0, 0],
+          rB: [0, 0, 0],
+          relativeDamping: 0.5,
+          relativeInertia: 0.1,
+        },
+      ],
+      arts,
+    );
+    expect(plan.closures[0].rows).toBe(6);
+    expect(plan.closureDescF[16]).toBeCloseTo(0.1, 6);
+    expect(plan.closureDescF[17]).toBeCloseTo(0.5, 6);
+    expect(plan.closureDescF[23] & 16).toBe(16);
+    const wgsl = closureBuildWGSL(C);
+    assertCleanWGSL(wgsl);
+    expect(wgsl).toContain('const CLOS_PRISMATIC: u32 = 5u;');
+    expect(wgsl).toContain('fn clos_row_cfm(');
+  });
 });

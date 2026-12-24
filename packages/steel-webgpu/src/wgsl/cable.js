@@ -65,6 +65,7 @@ const DEFAULT_ROD_CONSTS = {
   A_ROD_TOUCH: 0,
   A_ROD_CLOS: 0,
   A_ROD_CLOS_K: 0,
+  A_ROD_ANC_IMP: 0,
   A_ROD_RESP: 0,
   A_ROD_RESP_EXACT: 0,
   A_ROD_ACT: 0,
@@ -1918,6 +1919,7 @@ fn main_bwd(@builtin(global_invocation_id) gid: vec3u) {
       rm6_store(rec_base, rm6_shift_left(rm6_id(), e_off));
       rm6_store(rec_base + 36u, rm6_zero());
       rv6_store(acc_base + 42u, rv6_zero());
+      if (parent < 0) { rv6_store(A_ROD_ANC_IMP + a * 48u + 6u, pa); rm6_store(A_ROD_ANC_IMP + a * 48u + 12u, Ia); }
       if (parent >= 0) {
         let Ish = rm6_shift_right(rm6_shift_left(Ia, e_off), e_off);
         let psh = rv6_shift_wrench(pa, e_off);
@@ -2575,6 +2577,8 @@ ${
       }
 
       if (dc == 0u) {
+        // An anchored root hands the whole cable's inertia and bias force to rod_s_anchor_solve.
+        if (parent < 0) { art[A_ROD_ANC_IMP + a * 48u + 6u + r] = pa; r6_store(A_ROD_ANC_IMP + a * 48u + 12u + r * 6u, rowIa); }
         let rowB = r6_shift_wrench_left(id_r, e_off, r, base_lane);
         r6_store(rec_base + 0u + r * 6u, rowB);
         r6_store(rec_base + 36u + r * 6u, r6_zero());
@@ -3588,6 +3592,12 @@ fn main(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid: v
       }
     }
 
+    if (valid && dc == 0u && parent < 0) {
+      let anc = A_ROD_ANC_IMP + a * 48u;
+      art[anc + 6u + r] = pa;
+      for (var c = 0u; c < 6u; c = c + 1u) { art[anc + 12u + r * 6u + c] = rowIa[c]; }
+    }
+
     let rowU = w_matmul(slot, r, rowIa, rowS);
     let rowST = w_transpose(slot, r, rowS);
     let rowSTU = w_matmul(slot, r, rowST, rowU);
@@ -3795,6 +3805,9 @@ export function rodTreeSolveHooksWGSL(C) {
     A_ROD_SLP: 0,
     A_ROD_IMP: 0,
     A_ROD_EXTRA: 0,
+    A_ROD_CLOS: 0,
+    A_ROD_CLOS_K: 0,
+    A_ROD_ANC_IMP: 0,
     A_ROD_RESP: 0,
     A_ROD_CHUNK: 0,
   };
@@ -3804,8 +3817,175 @@ export function rodTreeSolveHooksWGSL(C) {
       defs += `const ${k}: u32 = ${v}u;\n`;
     }
   }
-  const clampSolverWGSL = hasClosures
+  const reactionWGSL = C?.ROD_REACTION
     ? /* wgsl */ `
+// Two-way coupling between cable clamps / dynamic rod_anchors and the moving bodies that carry them.
+// Response of the anchor's COM twist to a wrench at its COM. Fixed and kinematic anchors do not respond.
+fn rod_s_anchor_response(b: i32, f: vec3f, t: vec3f) -> array<vec3f, 2> {
+  if (body_kind(b) == 1u) {
+    let R = qmat(poses[P_BODY + u32(b) * 2u + 1u]);
+    return array<vec3f, 2>(f * body_inv_mass(b), R * (body_inv_inertia(b) * (transpose(R) * t)));
+  }
+  var o = array<vec3f, 2>(vec3f(0.0), vec3f(0.0));
+${
+  (C.NA ?? 0) > 0
+    ? `  if (body_kind(b) == 2u) {
+    let w = lo(u32(body_link(b))) + L_W;
+    for (var r = 0u; r < 6u; r++) {
+      let k = w + r * 6u;
+      o[r / 3u][r % 3u] = dot(ld3(k), f) + dot(ld3(k + 3u), t);
+    }
+  }`
+    : ''
+}
+  return o;
+}
+// Solve 6x6 SPD system M * x = b (Gauss-Jordan in registers).
+fn rod_s_solve6_mat(M_in: array<f32, 36>, rhs_in: array<f32, 6>) -> array<f32, 6> {
+  var A = M_in;
+  var b = rhs_in;
+  for (var p = 0u; p < 6u; p++) {
+    let diag = A[p * 6u + p];
+    if (abs(diag) <= 1.0e-18) { b[p] = 0.0; continue; }
+    let inv = 1.0 / diag;
+    for (var c = p; c < 6u; c++) { A[p * 6u + c] *= inv; }
+    b[p] *= inv;
+    for (var r = 0u; r < 6u; r++) {
+      if (r == p) { continue; }
+      let f = A[r * 6u + p];
+      if (f == 0.0) { continue; }
+      for (var c = p; c < 6u; c++) { A[r * 6u + c] -= f * A[p * 6u + c]; }
+      b[r] -= f * b[p];
+    }
+  }
+  return b;
+}
+// Coupled two-way solve for a dynamic rod_anchor on cable articulation a:
+//   K = K_cable + n * J W J^T,  K * j = d_root + K_cable * j_hold,
+//   d_actual = d_root - n * (J W J^T) * j.
+// j_hold is the impulse that holds the cable at its predicted motion: p_root from this sweep, plus the
+// articulated bias force of the substep, which the factor pass stores and the first solve consumes.
+// Stores reaction impulse j in A_ROD_ANC_IMP + a * 48u for rod_s_react() to scatter -j onto anchor.
+fn rod_s_anchor_solve(a: u32, anchor: i32, root_e: vec3f, d_root: array<f32, 6>, p_root: array<f32, 6>) -> array<f32, 6> {
+  let kind = body_kind(anchor);
+  if (kind != 1u && kind != 2u) { return d_root; }
+  var n = 0.0;
+  for (var i = 0u; i < ROD_NCLOS; i++) { n += select(0.0, 1.0, statU[RU_CLOS + 4u * i + 3u] == u32(anchor + 1)); }
+  for (var i = 0u; i < ROD_NA; i++) { n += select(0.0, 1.0, statU[RU_ANCHOR + 2u * i] == u32(anchor + 1)); }
+  n = max(n, 1.0);
+  // A_ROD_ANC_IMP per cable: 6 reaction impulse, 6 bias force, 36 articulated inertia of the root.
+  // The inertia has its own slot because prepare reuses A_ROD_ACC as contact scratch.
+  let ao = A_ROD_ANC_IMP + a * 48u;
+  // Invert the root inertia -> K_cable (6x6) via Gauss-Jordan.
+  let ib = ao + 12u;
+  var I_mat: array<f32, 36>;
+  var K_cab: array<f32, 36>;
+  for (var r = 0u; r < 6u; r++) {
+    for (var c = 0u; c < 6u; c++) {
+      I_mat[r * 6u + c] = art[ib + r * 6u + c] + select(0.0, 1.0e-12, r == c);
+      K_cab[r * 6u + c] = select(0.0, 1.0, r == c);
+    }
+  }
+  for (var p = 0u; p < 6u; p++) {
+    let diag = I_mat[p * 6u + p];
+    if (abs(diag) <= 1.0e-18) { continue; }
+    let inv = 1.0 / diag;
+    for (var c = 0u; c < 6u; c++) { I_mat[p * 6u + c] *= inv; K_cab[p * 6u + c] *= inv; }
+    for (var r = 0u; r < 6u; r++) {
+      if (r == p) { continue; }
+      let f = I_mat[r * 6u + p];
+      if (f == 0.0) { continue; }
+      for (var c = 0u; c < 6u; c++) { I_mat[r * 6u + c] -= f * I_mat[p * 6u + c]; K_cab[r * 6u + c] -= f * K_cab[p * 6u + c]; }
+    }
+  }
+  // Anchor response W_a = J W J^T at root_child COM (shifted by root_e = com_root - com_anchor).
+  var W_a: array<f32, 36>;
+  var K_mat: array<f32, 36>;
+  for (var e = 0u; e < 6u; e++) {
+    var f = vec3f(0.0); var t = vec3f(0.0);
+    if (e < 3u) { f[e] = 1.0; } else { t[e - 3u] = 1.0; }
+    let v = rod_s_anchor_response(anchor, f, t + cross(root_e, f));
+    let l = v[0] + cross(v[1], root_e);
+    for (var i = 0u; i < 3u; i++) {
+      W_a[i * 6u + e] = l[i];
+      W_a[(i + 3u) * 6u + e] = v[1][i];
+      K_mat[i * 6u + e] = K_cab[i * 6u + e] + n * l[i] + select(0.0, 1.0e-6, i == e);
+      K_mat[(i + 3u) * 6u + e] = K_cab[(i + 3u) * 6u + e] + n * v[1][i] + select(0.0, 1.0e-6, (i + 3u) == e);
+    }
+  }
+  var j_hold: array<f32, 6>;
+  for (var r = 0u; r < 6u; r++) { j_hold[r] = p_root[r] + P.dt * art[ao + 6u + r]; art[ao + 6u + r] = 0.0; }
+  var rhs: array<f32, 6>;
+  for (var r = 0u; r < 6u; r++) {
+    var kv = 0.0;
+    for (var c = 0u; c < 6u; c++) { kv += K_cab[r * 6u + c] * j_hold[c]; }
+    rhs[r] = d_root[r] + kv;
+  }
+  let j_imp = rod_s_solve6_mat(K_mat, rhs);
+  for (var r = 0u; r < 6u; r++) { art[ao + r] = j_imp[r]; }
+  var d_act: array<f32, 6>;
+  for (var r = 0u; r < 6u; r++) {
+    var wj = 0.0;
+    for (var c = 0u; c < 6u; c++) { wj += W_a[r * 6u + c] * j_imp[c]; }
+    d_act[r] = d_root[r] - n * wj;
+  }
+  return d_act;
+}
+// Equal and opposite impulses on the anchors, gathered by one lane because clamps/anchors may share an anchor.
+// Each clamp and each root anchor owns one slot. Links accumulate into imp and update with their articulation.
+fn rod_s_react() {
+  for (var c = 0u; c < ROD_NCLOS; c++) {
+    let cu = RU_CLOS + 4u * c;
+    let anchor = i32(statU[cu + 3u]) - 1;
+    if (anchor < 0) { continue; }
+    let kind = body_kind(anchor);
+    if (kind != 1u && kind != 2u) { continue; }
+    let o = A_ROD_CLOS + 16u * c;
+    let f = -ld3(o);
+    let b = statU[RU_SB + statU[cu + 1u]];
+    let t = cross(poses[P_BODY + 2u * b].xyz - poses[P_BODY + 2u * u32(anchor)].xyz, f) - ld3(o + 3u);
+    let k = 2u * u32(anchor);
+    if (kind == 2u) {
+      imp[k] += vec4f(f, 0.0);
+      imp[k + 1u] += vec4f(t, 0.0);
+    } else {
+      let dv = rod_s_anchor_response(anchor, f, t);
+      tw[k] += vec4f(dv[0], 0.0);
+      tw[k + 1u] += vec4f(dv[1], 0.0);
+    }
+    st3(o, vec3f(0.0)); st3(o + 3u, vec3f(0.0));
+  }
+  for (var a = 0u; a < ROD_NA; a++) {
+    let anchor = i32(statU[RU_ANCHOR + 2u * a]) - 1;
+    if (anchor < 0) { continue; }
+    let kind = body_kind(anchor);
+    if (kind != 1u && kind != 2u) { continue; }
+    let o = A_ROD_ANC_IMP + 48u * a;
+    let f = -ld3(o);
+    let tr = -ld3(o + 3u);
+    if (all(f == vec3f(0.0)) && all(tr == vec3f(0.0))) { continue; }
+    let j_start = statU[RU_ART + a * 4u];
+    let root_rec = A_ROD_REC + j_start * 148u;
+    let root_e = vec3f(art[root_rec + 144u], art[root_rec + 145u], art[root_rec + 146u]);
+    let t = cross(root_e, f) + tr;
+    let k = 2u * u32(anchor);
+    if (kind == 2u) {
+      imp[k] += vec4f(f, 0.0);
+      imp[k + 1u] += vec4f(t, 0.0);
+    } else {
+      let dv = rod_s_anchor_response(anchor, f, t);
+      tw[k] += vec4f(dv[0], 0.0);
+      tw[k + 1u] += vec4f(dv[1], 0.0);
+    }
+    st3(o, vec3f(0.0)); st3(o + 3u, vec3f(0.0));
+  }
+}
+`
+    : '';
+  const clampSolverWGSL =
+    reactionWGSL +
+    (hasClosures
+      ? /* wgsl */ `
 var<workgroup> wCabClampL: array<f32, ${Math.max(C?.ROD_NCLOS ?? 1, 1) * 21}>;
 
 fn rod_s_solve6_from_resp(c_idx: u32, resp_base: u32, reg: f32, rhs: array<f32, 6>) -> array<f32, 6> {
@@ -3881,37 +4061,17 @@ fn rod_s_solve3_from_resp(c_idx: u32, resp_base: u32, reg: f32, rhs: vec3f) -> v
   return vec3f(x0, x1, x2);
 }
 
-// Two-way coupling between cable clamps and the moving bodies that carry them.
+// Clamp matrix: the cable's response plus the anchor's at the clamp point. Clamps/anchors that share an anchor are
+// solved in parallel, so each sees the anchor's response times their number (mass splitting).
 ${
   C.ROD_REACTION
     ? `
-// Response of the anchor's COM twist to a wrench at its COM. Fixed and kinematic anchors do not respond.
-fn rod_s_anchor_response(b: i32, f: vec3f, t: vec3f) -> array<vec3f, 2> {
-  if (body_kind(b) == 1u) {
-    let R = qmat(poses[P_BODY + u32(b) * 2u + 1u]);
-    return array<vec3f, 2>(f * body_inv_mass(b), R * (body_inv_inertia(b) * (transpose(R) * t)));
-  }
-  var o = array<vec3f, 2>(vec3f(0.0), vec3f(0.0));
-${
-  (C.NA ?? 0) > 0
-    ? `  if (body_kind(b) == 2u) {
-    let w = lo(u32(body_link(b))) + L_W;
-    for (var r = 0u; r < 6u; r++) {
-      let k = w + r * 6u;
-      o[r / 3u][r % 3u] = dot(ld3(k), f) + dot(ld3(k + 3u), t);
-    }
-  }`
-    : ''
-}
-  return o;
-}
-// Clamp matrix: the cable's response plus the anchor's at the clamp point. Clamps that share an anchor are
-// solved in parallel, so each sees the anchor's response times their number (mass splitting).
 fn rod_s_clamp_matrix(c: u32, resp_base: u32, anchor: i32, r: vec3f) -> u32 {
   let m = A_ROD_CLOS_K + c * 36u;
   if (wCabClampL[c * 21u] != 0.0) { return m; }
   var n = 0.0;
   for (var i = 0u; i < ROD_NCLOS; i++) { n += select(0.0, 1.0, statU[RU_CLOS + 4u * i + 3u] == u32(anchor + 1)); }
+  for (var i = 0u; i < ROD_NA; i++) { n += select(0.0, 1.0, statU[RU_ANCHOR + 2u * i] == u32(anchor + 1)); }
   for (var e = 0u; e < 6u; e++) {
     var f = vec3f(0.0); var t = vec3f(0.0);
     if (e < 3u) { f[e] = 1.0; } else { t[e - 3u] = 1.0; }
@@ -3923,31 +4083,6 @@ fn rod_s_clamp_matrix(c: u32, resp_base: u32, anchor: i32, r: vec3f) -> u32 {
     }
   }
   return m;
-}
-// Equal and opposite impulses on the anchors, gathered by one lane because clamps may share an anchor.
-// Each clamp owns one slot. Links accumulate into imp and update with their articulation.
-fn rod_s_react() {
-  for (var c = 0u; c < ROD_NCLOS; c++) {
-    let cu = RU_CLOS + 4u * c;
-    let anchor = i32(statU[cu + 3u]) - 1;
-    if (anchor < 0) { continue; }
-    let kind = body_kind(anchor);
-    if (kind != 1u && kind != 2u) { continue; }
-    let o = A_ROD_CLOS + 16u * c;
-    let f = -ld3(o);
-    let b = statU[RU_SB + statU[cu + 1u]];
-    let t = cross(poses[P_BODY + 2u * b].xyz - poses[P_BODY + 2u * u32(anchor)].xyz, f) - ld3(o + 3u);
-    let k = 2u * u32(anchor);
-    if (kind == 2u) {
-      imp[k] += vec4f(f, 0.0);
-      imp[k + 1u] += vec4f(t, 0.0);
-    } else {
-      let dv = rod_s_anchor_response(anchor, f, t);
-      tw[k] += vec4f(dv[0], 0.0);
-      tw[k + 1u] += vec4f(dv[1], 0.0);
-    }
-    st3(o, vec3f(0.0)); st3(o + 3u, vec3f(0.0));
-  }
 }
 `
     : ''
@@ -4031,7 +4166,7 @@ ${C.ROD_REACTION ? '      st3(A_ROD_CLOS + 16u * c, vec3f(d_imp[0], d_imp[1], d_
   return hit;
 }
 `
-    : '';
+      : '');
 
   if (allSpatial) {
     const useChunk = (C?.ROD_CHUNK_ON ?? 0) === 1 && (C?.ROD_NCHUNK ?? 0) > 0;
@@ -4183,7 +4318,7 @@ ${hasClosures ? '  storageBarrier();\n' : ''}  workgroupBarrier();
         wCabDroot[a * 6u] = dl.x; wCabDroot[a * 6u + 1u] = dl.y; wCabDroot[a * 6u + 2u] = dl.z;
         wCabDroot[a * 6u + 3u] = da.x; wCabDroot[a * 6u + 4u] = da.y; wCabDroot[a * 6u + 5u] = da.z;
         wCabHasAnc[a] = 1u;
-        if (dot(dl, dl) + dot(da, da) > 1.0e-12) { local_touched = true; }
+        if (dot(dl, dl) + dot(da, da) > 1.0e-12${C?.ROD_REACTION ? ' || (it == 0u && (body_kind(i32(asb)) == 1u || body_kind(i32(asb)) == 2u))' : ''}) { local_touched = true; }
       }
     }
     if (local_touched) { atomicOr(&wCabTouch[a], 1u); }
@@ -4248,6 +4383,7 @@ ${hasClosures ? '  storageBarrier();\n' : ''}  workgroupBarrier();
   // Phase 3 (backward finish) + Phase 4 (forward local sweep) fused with 0 intermediate barrier.
   if (touched && (local_idx + 1u < art_chunks)) {
     var p_in = wcab_ld_out(tid);
+    var p_root = rsv_zero();
     for (var jj = j_hi + 1u; jj > j_lo; jj = jj - 1u) {
       let j = jj - 1u;
       let child = statU[RU_JOINT + j * 8u + 3u];
@@ -4258,7 +4394,7 @@ ${hasClosures ? '  storageBarrier();\n' : ''}  workgroupBarrier();
       if (dc > 0u) {
         rsv_st(ex_c + 6u, rsv_mul(rec_base + 36u, p_v));
       }
-      if (j > j_lo) { p_in = rsv_mul(rec_base, p_v); }
+      if (j > j_lo) { p_in = rsv_mul(rec_base, p_v); } else { p_root = p_v; }
     }
 
     let is_first = (local_idx == 0u);
@@ -4274,6 +4410,17 @@ ${hasClosures ? '  storageBarrier();\n' : ''}  workgroupBarrier();
           vec3f(wCabDroot[a * 6u], wCabDroot[a * 6u + 1u], wCabDroot[a * 6u + 2u]),
           vec3f(wCabDroot[a * 6u + 3u], wCabDroot[a * 6u + 4u], wCabDroot[a * 6u + 5u]),
         );
+${
+  C?.ROD_REACTION
+    ? `        let anchor = i32(statU[RU_ANCHOR + a * 2u]) - 1;
+        if (anchor >= 0) {
+          let root_e = vec3f(art[rec_base + 144u], art[rec_base + 145u], art[rec_base + 146u]);
+          let j_h = array<f32, 6>(p_root.l.x, p_root.l.y, p_root.l.z, p_root.a.x, p_root.a.y, p_root.a.z);
+          let d_a = rod_s_anchor_solve(a, anchor, root_e, array<f32, 6>(d_cur.l.x, d_cur.l.y, d_cur.l.z, d_cur.a.x, d_cur.a.y, d_cur.a.z), j_h);
+          d_cur = RodSV6(vec3f(d_a[0], d_a[1], d_a[2]), vec3f(d_a[3], d_a[4], d_a[5]));
+        }`
+    : ''
+}
       } else {
         var w_v = rsv_zero();
         if (dc > 0u) { w_v = rsv_ld(ex_c + 6u); }
@@ -4370,7 +4517,7 @@ ${useChunk ? '    if (statU[RU_CHUNK_ART + a * 2u + 1u] >= 2u) { continue; }\n' 
       let tw_r = rsv_ld(A_ROD_TWIST + root_child * 6u);
       d_root = RodSV6(vl - tw_r.l, aw - tw_r.a);
       has_anc = true;
-      if (dot(d_root.l, d_root.l) + dot(d_root.a, d_root.a) > 1.0e-12) { touched = true; }
+      if (dot(d_root.l, d_root.l) + dot(d_root.a, d_root.a) > 1.0e-12${C?.ROD_REACTION ? ' || (it == 0u && (body_kind(i32(asb)) == 1u || body_kind(i32(asb)) == 2u))' : ''}) { touched = true; }
     }
 ${hasClosures ? '    if (rod_s_apply_world_clamps(a, tw_state)) { touched = true; max_j = j_end - 1u; }\n' : ''}    if (!touched) { continue; }
     if (ROD_SLEEP_ON == 1u && art[A_ROD_SLP + a * 2u + 1u] > 0.5) {
@@ -4385,6 +4532,7 @@ ${hasClosures ? '    if (rod_s_apply_world_clamps(a, tw_state)) { touched = true
     }
     var carry_for: i32 = -1;
     var carry_p = rsv_zero();
+    var p_root = rsv_zero();
     for (var jj = max_j + 1u; jj > j_start; jj = jj - 1u) {
       let j = jj - 1u;
       let parent = i32(statU[RU_JOINT + j * 8u + 2u]) - 1;
@@ -4405,8 +4553,21 @@ ${hasClosures ? '    if (rod_s_apply_world_clamps(a, tw_state)) { touched = true
         let sole = (p_j >= 0) && (j == u32(p_j) + 1u) && (sub_end == statU[RU_JOINT + u32(p_j) * 8u + 7u]);
         if (sole) { carry_for = parent; carry_p = p_up; }
         else { let ep = A_ROD_EXTRA + u32(parent) * 12u; rsv_st(ep, rsv_add(rsv_ld(ep), p_up)); }
+      } else {
+        p_root = p_v;
       }
     }
+${
+  C?.ROD_REACTION
+    ? `    if (has_anc && anchor_sb_p1 > 0u) {
+      let root_rec = A_ROD_REC + j_start * 148u;
+      let root_e = vec3f(art[root_rec + 144u], art[root_rec + 145u], art[root_rec + 146u]);
+      let j_h = array<f32, 6>(p_root.l.x, p_root.l.y, p_root.l.z, p_root.a.x, p_root.a.y, p_root.a.z);
+      let d_a = rod_s_anchor_solve(a, i32(anchor_sb_p1) - 1, root_e, array<f32, 6>(d_root.l.x, d_root.l.y, d_root.l.z, d_root.a.x, d_root.a.y, d_root.a.z), j_h);
+      d_root = RodSV6(vec3f(d_a[0], d_a[1], d_a[2]), vec3f(d_a[3], d_a[4], d_a[5]));
+    }`
+    : ''
+}
     var prev_child: i32 = -1;
     var prev_d = rsv_zero();
     for (var j = j_start; j < j_end; j = j + 1u) {
@@ -5028,7 +5189,7 @@ ${useChunkScan ? '    if (statU[RU_CHUNK_ART + a * 2u + 1u] >= 2u) { continue; }
         let dr_sq = subgroupShuffle(d2, base_lane + 0u) + subgroupShuffle(d2, base_lane + 1u)
                   + subgroupShuffle(d2, base_lane + 2u) + subgroupShuffle(d2, base_lane + 3u)
                   + subgroupShuffle(d2, base_lane + 4u) + subgroupShuffle(d2, base_lane + 5u);
-        if (dr_sq > 1.0e-12) {
+        if (dr_sq > 1.0e-12${C?.ROD_REACTION ? ' || (it == 0u && (body_kind(i32(asb)) == 1u || body_kind(i32(asb)) == 2u))' : ''}) {
           touched = true;
         }
       }
@@ -5056,6 +5217,7 @@ ${
     // 3. Leaf-to-root impulse accumulation (pruned safely above max_j; register-forwarded on chains).
     var carry_for: i32 = -1;
     var carry_p = 0.0;
+    var p_root_r = 0.0;
     for (var jj = max_j + 1u; jj > j_start; jj = jj - 1u) {
       let j = jj - 1u;
       let parent = i32(statU[RU_JOINT + j * 8u + 2u]) - 1;
@@ -5107,6 +5269,7 @@ ${
         if (p_extra != 0.0) { art[ex_c + r] = 0.0; }
       }
       let p_r = -imp_r + p_extra;
+      if (parent < 0) { p_root_r = p_r; }
 
       if (dc > 0u || parent >= 0) {
         let p0 = subgroupShuffle(p_r, base_lane + 0u);
@@ -5138,6 +5301,30 @@ ${
         }
       }
     }
+${
+  C?.ROD_REACTION
+    ? `    if (has_anchor_root && anchor_sb_p1 > 0u) {
+      let pr0 = subgroupShuffle(p_root_r, base_lane + 0u); let pr1 = subgroupShuffle(p_root_r, base_lane + 1u);
+      let pr2 = subgroupShuffle(p_root_r, base_lane + 2u); let pr3 = subgroupShuffle(p_root_r, base_lane + 3u);
+      let pr4 = subgroupShuffle(p_root_r, base_lane + 4u); let pr5 = subgroupShuffle(p_root_r, base_lane + 5u);
+      let dr0 = subgroupShuffle(d_root_r, base_lane + 0u); let dr1 = subgroupShuffle(d_root_r, base_lane + 1u);
+      let dr2 = subgroupShuffle(d_root_r, base_lane + 2u); let dr3 = subgroupShuffle(d_root_r, base_lane + 3u);
+      let dr4 = subgroupShuffle(d_root_r, base_lane + 4u); let dr5 = subgroupShuffle(d_root_r, base_lane + 5u);
+      var d_act_arr: array<f32, 6>;
+      if (r == 0u) {
+        let root_rec = A_ROD_REC + j_start * 148u;
+        let root_e = vec3f(art[root_rec + 144u], art[root_rec + 145u], art[root_rec + 146u]);
+        let j_h = array<f32, 6>(pr0, pr1, pr2, pr3, pr4, pr5);
+        d_act_arr = rod_s_anchor_solve(a, i32(anchor_sb_p1) - 1, root_e, array<f32, 6>(dr0, dr1, dr2, dr3, dr4, dr5), j_h);
+      }
+      let da0 = subgroupShuffle(d_act_arr[0], base_lane); let da1 = subgroupShuffle(d_act_arr[1], base_lane);
+      let da2 = subgroupShuffle(d_act_arr[2], base_lane); let da3 = subgroupShuffle(d_act_arr[3], base_lane);
+      let da4 = subgroupShuffle(d_act_arr[4], base_lane); let da5 = subgroupShuffle(d_act_arr[5], base_lane);
+      if (r == 0u) { d_root_r = da0; } else if (r == 1u) { d_root_r = da1; } else if (r == 2u) { d_root_r = da2; }
+      else if (r == 3u) { d_root_r = da3; } else if (r == 4u) { d_root_r = da4; } else { d_root_r = da5; }
+    }`
+    : ''
+}
 
     // 4. Root-to-leaf velocity delta propagation: ALL joints j_start .. j_end - 1u.
 ${
@@ -5208,12 +5395,17 @@ ${
       if (parent < 0 && has_anchor_root) {
         prev_child = i32(child);
         prev_d = d_root_r;
-        prev_v = v_root_want_r;
+        // d_root_r, not the anchor's own twist: the solve above may have moved both ends.
+        let v_root_r = art[tw_c + r] + d_root_r;
+        prev_v = v_root_r;
         if (is_branch) { art[A_ROD_ACC + child * 48u + 36u + r] = d_root_r; }
-        art[tw_c + r] = v_root_want_r;
+        art[tw_c + r] = v_root_r;
+        let vr0 = subgroupShuffle(v_root_r, base_lane + 0u); let vr1 = subgroupShuffle(v_root_r, base_lane + 1u);
+        let vr2 = subgroupShuffle(v_root_r, base_lane + 2u); let vr3 = subgroupShuffle(v_root_r, base_lane + 3u);
+        let vr4 = subgroupShuffle(v_root_r, base_lane + 4u); let vr5 = subgroupShuffle(v_root_r, base_lane + 5u);
         if (r == 0u) {
-          tw[csb * 2u] = vec4f(vr_lin_root, 0.0);
-          tw[csb * 2u + 1u] = vec4f(aw_root, 0.0);
+          tw[csb * 2u] = vec4f(vr0, vr1, vr2, 0.0);
+          tw[csb * 2u + 1u] = vec4f(vr3, vr4, vr5, 0.0);
         }
         continue;
       }
@@ -5420,7 +5612,7 @@ fn solve_cables(tid: u32, it: u32) {
             let tw_r = A_ROD_TWIST + root_child * 6u;
             let dl = vr_lin - vec3f(art[tw_r], art[tw_r + 1u], art[tw_r + 2u]);
             let da = aw - vec3f(art[tw_r + 3u], art[tw_r + 4u], art[tw_r + 5u]);
-            if (dot(dl, dl) + dot(da, da) > 1.0e-12) {
+            if (dot(dl, dl) + dot(da, da) > 1.0e-12${C?.ROD_REACTION ? ' || (it == 0u && (body_kind(i32(asb)) == 1u || body_kind(i32(asb)) == 2u))' : ''}) {
               touched = true;
             }
           }
@@ -5495,6 +5687,7 @@ ${
     // Backward pass (6 lanes per cable).
     var carry_for: i32 = -1;
     var carry_p = 0.0;
+    var p_root_r = 0.0;
     for (var step = 0u; step < max_bwd; step = step + 1u) {
       let valid = is_touched && (step < bwd_len);
       var j = 0u;
@@ -5529,6 +5722,7 @@ ${
           if (p_extra != 0.0) { art[ex_c + r] = 0.0; }
         }
         wCabV[vb + r] = -imp_r + p_extra;
+        if (parent < 0) { p_root_r = -imp_r + p_extra; }
       }
       workgroupBarrier();
       if (valid) {
@@ -5562,6 +5756,29 @@ ${
       }
       workgroupBarrier();
     }
+${
+  C?.ROD_REACTION
+    ? `    // The six lanes trade d_root and p_root through wCabV. Barriers stay outside the branches: every lane reaches them.
+    let couple = is_touched && has_anchor_root && anchor_sb_p1 > 0u;
+    var dr_arr: array<f32, 6>;
+    if (couple) { wCabV[vb + r] = d_root_r; }
+    workgroupBarrier();
+    if (couple) { for (var k = 0u; k < 6u; k++) { dr_arr[k] = wCabV[vb + k]; } }
+    workgroupBarrier();
+    if (couple) { wCabV[vb + r] = p_root_r; }
+    workgroupBarrier();
+    if (couple && r == 0u) {
+      let root_rec = A_ROD_REC + j_start * 148u;
+      let root_e = vec3f(art[root_rec + 144u], art[root_rec + 145u], art[root_rec + 146u]);
+      let j_h = array<f32, 6>(wCabV[vb], wCabV[vb + 1u], wCabV[vb + 2u], wCabV[vb + 3u], wCabV[vb + 4u], wCabV[vb + 5u]);
+      let d_act = rod_s_anchor_solve(a, i32(anchor_sb_p1) - 1, root_e, dr_arr, j_h);
+      for (var k = 0u; k < 6u; k++) { wCabV[vb + k] = d_act[k]; }
+    }
+    workgroupBarrier();
+    if (couple) { d_root_r = wCabV[vb + r]; }
+    workgroupBarrier();`
+    : ''
+}
 
     // Forward pass (6 lanes per cable; zero B reads, single S[0..dc-1] read).
     var prev_child: i32 = -1;
@@ -5662,10 +5879,10 @@ ${
         if (is_anchor_step) {
           prev_child = i32(child);
           prev_d = d_root_r;
-          prev_v = v_root_want_r;
-          v_child = v_root_want_r;
+          v_child = art[tw_c + r] + d_root_r;
+          prev_v = v_child;
           if (is_branch) { art[A_ROD_ACC + child * 48u + 36u + r] = d_root_r; }
-          art[tw_c + r] = v_root_want_r;
+          art[tw_c + r] = v_child;
         } else {
           let so = A_ROD_REC + j * 148u + 72u + r * 6u;
           var s_dq = 0.0;

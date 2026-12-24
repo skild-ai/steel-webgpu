@@ -2,6 +2,108 @@ import { ART_MIN, ART_ACCESS, ART_PREPARE_PRE, ART_PREPARE_RESP, ART_PREPARE_DEN
 import { ROD_M6_PREP_WGSL } from './cable.js';
 import { HEADER, BODY } from './common.js';
 
+// Dense rows of the loop closures. SF_LOOP kinds: 0 ball, 1 revolute, 2 fixed, 3 prismatic, 4 damped ball.
+// A ball takes one dense slot, every other kind two (linear, then angular). The tape reads the row
+// kind from DDIFF + 8: 0 anchor, 1 across a slide axis, 2 across a hinge axis, 3 full orientation.
+const loopRowsWGSL = (hasDiffTape) => {
+  const tapeMeta = (slot, a, b, kind) =>
+    hasDiffTape
+      ? `      {
+        let ld = A_DENSE + ${slot} * DPS;
+        art[ld + DDIFF + 0u] = select(0.0, f32(link_body(u32(pl)) + 1), pl >= 0);
+        art[ld + DDIFF + 1u] = f32(link_body(cl) + 1);
+        st3(ld + DDIFF + 2u, ${a});
+        st3(ld + DDIFF + 5u, ${b});
+        art[ld + DDIFF + 8u] = ${kind};
+      }
+`
+      : '';
+  const rA = 'select(vec3f(0.0), pm - ld3(lo(u32(pl)) + L_COM), pl >= 0)';
+  const rB = 'pm - ld3(lo(cl) + L_COM)';
+  return `  for (var i = tid; i < NLOOP; i += WG) {
+    let L0 = statF[SF_LOOP + i * 5u];
+    let pl = i32(L0.x); let cl = u32(L0.y); let art_id = u32(L0.z);
+    let lkind = u32(L0.w + 0.5);
+    let two_slots = lkind != 0u;
+    var slot = ndc;
+    for (var k = 0u; k < i; k++) { slot += select(1u, 2u, statF[SF_LOOP + k * 5u].w > 0.5); }
+    if (slot + select(0u, 1u, two_slots) >= MAXDENSE) { continue; }
+    var pa = statF[SF_LOOP + i * 5u + 1u].xyz;
+    var rp = vec4f(0.0, 0.0, 0.0, 1.0);
+    if (pl >= 0) { rp = link_rot(u32(pl)); pa = ld3(lo(u32(pl)) + L_POS) + qrot(rp, pa); }
+    let rc = link_rot(cl);
+    let pc = ld3(lo(cl) + L_POS) + qrot(rc, statF[SF_LOOP + i * 5u + 2u].xyz);
+    let pm = 0.5 * (pa + pc);
+    let ai = art_info(art_id);
+    var J: array<f32, JDIM>;
+    for (var k = 0u; k < JDIM; k++) { J[k] = 0.0; }
+    let ex = vec3f(1.0, 0.0, 0.0); let ey = vec3f(0.0, 1.0, 0.0); let ez = vec3f(0.0, 0.0, 1.0);
+    // Two directions across the hinge or slide axis, which moves with the parent.
+    let ap = qrot(rp, statF[SF_LOOP + i * 5u + 3u].xyz);
+    var e1 = cross(ap, ex);
+    if (dot(e1, e1) < 1e-6) { e1 = cross(ap, ey); }
+    if (lkind == 1u || lkind == 3u) { e1 = normalize(e1); }
+    let e2 = cross(ap, e1);
+    if (lkind == 3u) {
+      add_gen_jac(cl, pm, 1.0, e1, e2, ap, ai.z, &J);
+      if (pl >= 0) { add_gen_jac(u32(pl), pm, -1.0, e1, e2, ap, ai.z, &J); }
+      let dP = pc - pa;
+      put_bilateral(A_DENSE + slot * DPS, art_id, &J, 2u, P.beta * vec3f(dot(e1, dP), dot(e2, dP), 0.0) / P.dt);
+${tapeMeta('slot', rA, rB, '1.0')}${
+    hasDiffTape
+      ? `      { let ld = A_DENSE + slot * DPS; st3(ld + 12u, e1); st3(ld + 15u, e2); st3(ld + 18u, dP); }
+`
+      : ''
+  }    } else {
+      add_gen_jac(cl, pm, 1.0, ex, ey, ez, ai.z, &J);
+      if (pl >= 0) { add_gen_jac(u32(pl), pm, -1.0, ex, ey, ez, ai.z, &J); }
+      put_bilateral(A_DENSE + slot * DPS, art_id, &J, 3u, P.beta * (pc - pa) / P.dt);
+${tapeMeta('slot', rA, rB, '0.0')}    }
+    if (!two_slots) { continue; }
+    let oa = A_DENSE + (slot + 1u) * DPS;
+    var Ja: array<f32, JDIM>;
+    for (var k = 0u; k < JDIM; k++) { Ja[k] = 0.0; }
+    if (lkind == 1u) {
+      let ac = qrot(rc, statF[SF_LOOP + i * 5u + 4u].xyz);
+      add_gen_ang(cl, 1.0, e1, e2, ai.z, &Ja);
+      if (pl >= 0) { add_gen_ang(u32(pl), -1.0, e1, e2, ai.z, &Ja); }
+      let err = cross(ap, ac);
+      put_bilateral(oa, art_id, &Ja, 2u, P.beta * vec3f(dot(e1, err), dot(e2, err), 0.0) / P.dt);
+${tapeMeta('(slot + 1u)', 'e1', 'e2', '2.0')}      continue;
+    }
+    add_gen_ang(cl, 1.0, ex, ey, ai.z, &Ja);
+    var l = i32(cl);
+    loop {
+      if (l < 0) { break; }
+      let ku = u32(l);
+      for (var rr = 0u; rr < link_ndof(ku); rr++) { Ja[2u * NDA + link_dof(ku) + rr - ai.z] += dot(ez, ldS(ku, rr).a); }
+      l = link_parent(ku);
+    }
+    if (pl >= 0) {
+      add_gen_ang(u32(pl), -1.0, ex, ey, ai.z, &Ja);
+      var lp = pl;
+      loop {
+        if (lp < 0) { break; }
+        let ku = u32(lp);
+        for (var rr = 0u; rr < link_ndof(ku); rr++) { Ja[2u * NDA + link_dof(ku) + rr - ai.z] -= dot(ez, ldS(ku, rr).a); }
+        lp = link_parent(ku);
+      }
+    }
+    if (lkind == 4u) {
+      // Relative inertia and damping: an impulse -(I + dt D) w_rel, i.e. rows with compliance 1 / (I + dt D).
+      let soft = 1.0 / max(statF[SF_LOOP + i * 5u + 1u].w + P.dt * statF[SF_LOOP + i * 5u + 2u].w, 1e-12);
+      put_bilateral(oa, art_id, &Ja, 3u, vec3f(0.0));
+      art[oa + 1u] = soft;
+      for (var r = 0u; r < 3u; r++) { let eff = art[oa + 5u + r]; art[oa + 5u + r] = eff / (1.0 + soft * eff); }
+    } else {
+      var qErr = qmul(rc, qconj(qmul(rp, statF[SF_LOOP + i * 5u + 4u])));
+      if (qErr.w < 0.0) { qErr = -qErr; }
+      put_bilateral(oa, art_id, &Ja, 3u, P.beta * (2.0 * qErr.xyz) / P.dt);
+    }
+${tapeMeta('(slot + 1u)', 'vec3f(0.0)', 'vec3f(0.0)', '3.0')}  }
+`;
+};
+
 function defaultsWGSL(C, defs) {
   let s = '';
   for (const [k, v] of Object.entries(defs)) {
@@ -17,6 +119,8 @@ const PREPARE_DEFAULTS = {
   F_CONTACT_HERTZ: 0,
   F_CONTACT_DAMPING: 1,
   DRIVE_SCALED: 0,
+  DIFF_TAPE: 0,
+  DDIFF: 25,
   SAMPLE_SUBSTEPS: 1,
   SLEEP_MOTION: 0,
   F_SLEEP_MOTION: 0.005,
@@ -71,6 +175,8 @@ const PREPARE_DEFAULTS = {
   A_ROD_ACT: 0,
   A_ROD_WGT: 0,
   A_ROD_CHUNK: 0,
+  JT_FIXED: 3,
+  JT_DISTANCE: 5,
 };
 
 // A link that carries a cable clamp needs its response even without contacts.
@@ -78,6 +184,10 @@ function markClampAnchors(C, slot) {
   if (!C.ROD_REACTION) return '';
   return `  for (var c = tid; c < ROD_NCLOS; c += WG) {
     let anchor = statU[RU_CLOS + c * 4u + 3u];
+    if (anchor > 0u && body_kind(i32(anchor) - 1) == 2u) { atomicMax(&${slot}, 1u); }
+  }
+  for (var a = tid; a < ROD_NA; a += WG) {
+    let anchor = statU[RU_ANCHOR + a * 2u];
     if (anchor > 0u && body_kind(i32(anchor) - 1) == 2u) { atomicMax(&${slot}, 1u); }
   }
 `;
@@ -106,6 +216,7 @@ function prepareFlags(C) {
   const hasRest = (C.REST ?? 1) === 1;
   const hertzOn = (C.HERTZ ?? 0) === 1;
   const hasPrepAmort = (C.PREP_AMORT ?? 0) === 1;
+  const hasDiffTape = (C.DIFF_TAPE ?? 0) === 1;
   const ctrlKind = C.CTRL_KIND ?? 0;
   return {
     hasArt,
@@ -132,6 +243,7 @@ function prepareFlags(C) {
     hasRest,
     hertzOn,
     hasPrepAmort,
+    hasDiffTape,
     ctrlKind,
   };
 }
@@ -1188,6 +1300,13 @@ fn clos_check_misaligned_prep(c: u32) -> bool {
   if (kind == 3u) {
     return abs(length(dP) - rB4.w) > pos_tol;
   }
+  if (kind == 5u) {
+    let ap = qrot(qA, axA4.xyz);
+    let perp = dP - dot(dP, ap) * ap;
+    if (dot(perp, perp) > pos_tol_sq) { return true; }
+    let qErr = qmul(qB, qconj(qmul(qA, axB4)));
+    return 4.0 * dot(qErr.xyz, qErr.xyz) > ang_tol_sq;
+  }
   if (dot(dP, dP) > pos_tol_sq) { return true; }
   if (kind == 2u) {
     let qErr = qmul(qB, qconj(qmul(qA, axB4)));
@@ -1272,7 +1391,7 @@ ${
   hasArt
     ? `    } else if (n < NB + NA) {
       let ai = art_info(n - NB);
-      fixed = link_type(ai.x) != JT_FREE;
+      fixed = link_type(ai.x) != JT_FREE && link_type(ai.x) != JT_DISTANCE;
       for (var k = 0u; k < ai.y; k++) {
         let l = ai.x + k;
         let v = ldsv(lo(l) + L_V);
@@ -1407,6 +1526,13 @@ ${
       ? `  // Ropes with clamps never sleep, so neither may the bodies they pull on.
   for (var c = tid; c < ROD_NCLOS; c += WG) {
     let anchor = i32(statU[RU_CLOS + c * 4u + 3u]) - 1;
+    if (anchor < 0) { continue; }
+    let kind = body_kind(anchor);
+    if (kind == 1u) { atomicOr(&sched[S_UFF + atomicLoad(&sched[S_UF + u32(anchor)])], 2u); }
+    if (kind == 2u) { atomicOr(&sched[S_UFF + atomicLoad(&sched[S_UF + NB + u32(body_art(anchor))])], 2u); }
+  }
+  for (var a = tid; a < ROD_NA; a += WG) {
+    let anchor = i32(statU[RU_ANCHOR + a * 2u]) - 1;
     if (anchor < 0) { continue; }
     let kind = body_kind(anchor);
     if (kind == 1u) { atomicOr(&sched[S_UFF + atomicLoad(&sched[S_UF + u32(anchor)])], 2u); }
@@ -2488,6 +2614,7 @@ export function prepareSplitStages(C) {
     hasRest,
     hertzOn,
     hasPrepAmort,
+    hasDiffTape,
     ctrlKind,
   } = f;
   const defs = defaultsWGSL(C, PREPARE_DEFAULTS);
@@ -2650,7 +2777,8 @@ ${
         let d = ai.z + k;
         let on = abs(art[A_QD + d]) >= F_VLIM_FRAC * dof_passive(d).z;
         let scaled = ratio < 1.0 && scalar_dof(d) && !fused_dof(d);
-        art[A_VLG + d] = select(select(0.0, 1.0, on), select(-1.0, 2.0, on), scaled);
+        art[A_VLG + d] = select(0.0, 1.0, on);  // the solve writes 2 when the limit binds
+        art[A_VSC + d] = select(1.0, ratio, scaled);
         any = any || (on && dof_passive(d).z >= 0.0 && scalar_dof(d));
       }
       art[A_AVL + tid] = select(0.0, 1.0, any);
@@ -2664,14 +2792,23 @@ ${
       var on = false;
       if (lim.z > 0.5) {
         let l = u32(lim.w);
-        let q = art[A_Q + link_qs(l) + d - link_dof(l)];
-        let g = F_JL_GAP + F_JL_SPEED * P.dt${hasPrepAmort ? ' * f32(max(P.amort.y, 1u))' : ''} * abs(art[A_QD + d]);
-        on = q <= lim.x + g || q >= lim.y - g;
+        if (link_type(l) == JT_DISTANCE) {
+          let qs = link_qs(l);
+          let p = vec3f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u]);
+          let dist = length(p);
+          let v = vec3f(art[A_QD + d], art[A_QD + d + 1u], art[A_QD + d + 2u]);
+          let g = F_JL_GAP + F_JL_SPEED * P.dt${hasPrepAmort ? ' * f32(max(P.amort.y, 1u))' : ''} * length(v);
+          on = (lim.x > -1e5 && dist <= lim.x + g) || (lim.y < 1e5 && dist >= lim.y - g);
+        } else {
+          let q = art[A_Q + link_qs(l) + d - link_dof(l)];
+          let g = F_JL_GAP + F_JL_SPEED * P.dt${hasPrepAmort ? ' * f32(max(P.amort.y, 1u))' : ''} * abs(art[A_QD + d]);
+          on = q <= lim.x + g || q >= lim.y - g;
+        }
       }
       art[A_LG + d] = select(0.0, 1.0, on);
       let dr = dof_drive(d);
       let row = on || ${frictionRow(C)} || JFL == 1u || (DRIVE_ROWS == 1u && (dr.y > 0.0 || dr.z > 0.0));
-      if (row && scalar_dof(d)) { art[A_RL + ai.z + n] = f32(d); n++; }
+      if (row && (scalar_dof(d) || (on && link_type(u32(lim.w)) == JT_DISTANCE))) { art[A_RL + ai.z + n] = f32(d); n++; }
     }
     art[A_RLN + tid] = f32(n);
     art_fk(tid); art_factor(tid);
@@ -3122,7 +3259,15 @@ ${
     let dr = dof_drive(d);
     if (lim.z > 0.5 || ${frictionRow(C)} || dof_passive(d).z >= 0.0 || statF[SF_DOF + d * 5u + 3u].w > 0.0 || (DRIVE_ROWS == 1u && (dr.y > 0.0 || dr.z > 0.0))) {
       let l = u32(lim.w);
-      art[A_HINV + d] = dof_hinv(l, d - link_dof(l));
+      if (link_type(l) == JT_DISTANCE) {
+        let qs = link_qs(l);
+        let p = vec3f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u]);
+        let dist = length(p);
+        let dir = select(vec3f(1.0, 0.0, 0.0), p / dist, dist > 1e-7);
+        art[A_HINV + d] = dof_dist_hinv(l, dir);
+      } else {
+        art[A_HINV + d] = dof_hinv(l, d - link_dof(l));
+      }
     }
   }
 `
@@ -3317,14 +3462,16 @@ ${
     ? `    {
       let kc = contacts[c * 5u + 4u] / f32(max(atomicLoad(&sched[S_USIZE + sp]), 1u));
       var gam = 0.0;
+      var cslope = 0.0;
       if (kc.x > 0.0) {
         let ce = select(0.0, kc.y, phi <= 0.0);
         let den = P.dt * kc.x + ce;
         gam = 1.0 / (P.dt * den);
-        rhsc = kc.x * phi / den;
+        cslope = kc.x / den;
+        rhsc = cslope * phi;
         if (effn > 0.0) { effc = 1.0 / (1.0 / effn + gam); }
       }
-      rows[o + CO] = vec4f(gam, 0.0, 0.0, 0.0);
+      rows[o + CO] = vec4f(gam, cslope, 0.0, 0.0);
     }
 `
     : ''
@@ -3493,7 +3640,7 @@ ${
     }
 `
     : ''
-}    var gam = 0.0;
+}    var gam = 0.0; var cslope = 0.0;
 ${
   hasCompl
     ? `    if (COMPL == 1u) {
@@ -3502,7 +3649,8 @@ ${
         let ce = select(0.0, kc.y, phi <= 0.0);
         let den = P.dt * kc.x + ce;
         gam = 1.0 / (P.dt * den);
-        rhs = kc.x * phi / den;
+        cslope = kc.x / den;
+        rhs = cslope * phi;
         if (effn > 0.0) { effn = 1.0 / (1.0 / effn + gam); }
       }
     }
@@ -3537,47 +3685,16 @@ ${
     ? `    art[o + 25u] = ${hasRest ? 'contacts[c * 5u + 3u].x' : '0.0'}; art[o + 26u] = hertz_w.y; art[o + 27u] = hertz_w.x; art[o + 28u] = depen_cap(a, b);
 `
     : ''
-}  }
-${
-  hasLoops
-    ? `  for (var i = tid; i < NLOOP; i += WG) {
-    let L0 = statF[SF_LOOP + i * 5u];
-    let pl = i32(L0.x); let cl = u32(L0.y); let art_id = u32(L0.z);
-    let revolute = L0.w > 0.5;
-    var slot = ndc;
-    for (var k = 0u; k < i; k++) { slot += select(1u, 2u, statF[SF_LOOP + k * 5u].w > 0.5); }
-    if (slot + select(0u, 1u, revolute) >= MAXDENSE) { continue; }
-    var pa = statF[SF_LOOP + i * 5u + 1u].xyz;
-    var rp = vec4f(0.0, 0.0, 0.0, 1.0);
-    if (pl >= 0) { rp = link_rot(u32(pl)); pa = ld3(lo(u32(pl)) + L_POS) + qrot(rp, pa); }
-    let rc = link_rot(cl);
-    let pc = ld3(lo(cl) + L_POS) + qrot(rc, statF[SF_LOOP + i * 5u + 2u].xyz);
-    let pm = 0.5 * (pa + pc);
-    let ai = art_info(art_id);
-    var J: array<f32, JDIM>;
-    for (var k = 0u; k < JDIM; k++) { J[k] = 0.0; }
-    let ex = vec3f(1.0, 0.0, 0.0); let ey = vec3f(0.0, 1.0, 0.0); let ez = vec3f(0.0, 0.0, 1.0);
-    add_gen_jac(cl, pm, 1.0, ex, ey, ez, ai.z, &J);
-    if (pl >= 0) { add_gen_jac(u32(pl), pm, -1.0, ex, ey, ez, ai.z, &J); }
-    put_bilateral(A_DENSE + slot * DPS, art_id, &J, 3u, P.beta * (pc - pa) / P.dt);
-    if (revolute) {
-      let ap = qrot(rp, statF[SF_LOOP + i * 5u + 3u].xyz);
-      let ac = qrot(rc, statF[SF_LOOP + i * 5u + 4u].xyz);
-      var e1 = cross(ap, vec3f(1.0, 0.0, 0.0));
-      if (dot(e1, e1) < 1e-6) { e1 = cross(ap, vec3f(0.0, 1.0, 0.0)); }
-      e1 = normalize(e1);
-      let e2 = cross(ap, e1);
-      var Ja: array<f32, JDIM>;
-      for (var k = 0u; k < JDIM; k++) { Ja[k] = 0.0; }
-      add_gen_ang(cl, 1.0, e1, e2, ai.z, &Ja);
-      if (pl >= 0) { add_gen_ang(u32(pl), -1.0, e1, e2, ai.z, &Ja); }
-      let err = cross(ap, ac);
-      put_bilateral(A_DENSE + (slot + 1u) * DPS, art_id, &Ja, 2u, P.beta * vec3f(dot(e1, err), dot(e2, err), 0.0) / P.dt);
-    }
-  }
-`
-    : ''
 }${
+        hasDiffTape
+          ? `    art[o + DDIFF + 0u] = f32(a + 1); art[o + DDIFF + 1u] = f32(b + 1);
+    st3(o + DDIFF + 2u, p - ld3(lo(u32(body_link(a))) + L_COM));
+    st3(o + DDIFF + 5u, p - ld3(lo(u32(body_link(b))) + L_COM));
+    art[o + DDIFF + 8u] = cslope;
+`
+          : ''
+      }  }
+${hasLoops ? `${loopRowsWGSL(hasDiffTape)}` : ''}${
         hasMimics
           ? `  for (var i = tid; i < NMIMIC; i += WG) {
     let M0 = statF[SF_MIMIC + i * 2u]; let M1 = statF[SF_MIMIC + i * 2u + 1u];
@@ -3588,7 +3705,7 @@ ${
     J[u32(M0.y)] = 1.0; J[u32(M0.z)] -= M0.w;
     let phi = art[A_Q + u32(M1.x)] - M0.w * art[A_Q + u32(M1.y)] - M1.z;
     put_bilateral(A_DENSE + slot * DPS, u32(M0.x), &J, 1u, vec3f(P.beta * phi / P.dt, 0.0, 0.0));
-  }
+${hasDiffTape ? '    art[A_DENSE + slot * DPS + DDIFF] = f32(i);\n' : ''}  }
 `
           : ''
       }`
@@ -3693,6 +3810,7 @@ export function prepareWGSL(C) {
     hasCables,
     hasRest,
     hertzOn,
+    hasDiffTape,
     ctrlKind,
   } = f;
   const defs = defaultsWGSL(C, PREPARE_DEFAULTS);
@@ -3916,7 +4034,8 @@ ${
         let d = ai.z + k;
         let on = abs(art[A_QD + d]) >= F_VLIM_FRAC * dof_passive(d).z;
         let scaled = ratio < 1.0 && scalar_dof(d) && !fused_dof(d);
-        art[A_VLG + d] = select(select(0.0, 1.0, on), select(-1.0, 2.0, on), scaled);
+        art[A_VLG + d] = select(0.0, 1.0, on);  // the solve writes 2 when the limit binds
+        art[A_VSC + d] = select(1.0, ratio, scaled);
         any = any || (on && dof_passive(d).z >= 0.0 && scalar_dof(d));
       }
       art[A_AVL + tid] = select(0.0, 1.0, any);
@@ -3933,14 +4052,23 @@ ${
       var on = false;
       if (lim.z > 0.5) {
         let l = u32(lim.w);
-        let q = art[A_Q + link_qs(l) + d - link_dof(l)];
-        let g = F_JL_GAP + F_JL_SPEED * P.dt * abs(art[A_QD + d]);
-        on = q <= lim.x + g || q >= lim.y - g;
+        if (link_type(l) == JT_DISTANCE) {
+          let qs = link_qs(l);
+          let p = vec3f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u]);
+          let dist = length(p);
+          let v = vec3f(art[A_QD + d], art[A_QD + d + 1u], art[A_QD + d + 2u]);
+          let g = F_JL_GAP + F_JL_SPEED * P.dt * length(v);
+          on = (lim.x > -1e5 && dist <= lim.x + g) || (lim.y < 1e5 && dist >= lim.y - g);
+        } else {
+          let q = art[A_Q + link_qs(l) + d - link_dof(l)];
+          let g = F_JL_GAP + F_JL_SPEED * P.dt * abs(art[A_QD + d]);
+          on = q <= lim.x + g || q >= lim.y - g;
+        }
       }
       art[A_LG + d] = select(0.0, 1.0, on);
       let dr = dof_drive(d);
       let row = on || ${frictionRow(C)} || JFL == 1u || (DRIVE_ROWS == 1u && (dr.y > 0.0 || dr.z > 0.0));
-      if (row && scalar_dof(d)) { art[A_RL + ai.z + n] = f32(d); n++; }
+      if (row && (scalar_dof(d) || (on && link_type(u32(lim.w)) == JT_DISTANCE))) { art[A_RL + ai.z + n] = f32(d); n++; }
     }
     art[A_RLN + tid] = f32(n);
     art_fk(tid); art_factor(tid);
@@ -4082,7 +4210,15 @@ ${
     let dr = dof_drive(d);
     if (lim.z > 0.5 || ${frictionRow(C)} || dof_passive(d).z >= 0.0 || statF[SF_DOF + d * 5u + 3u].w > 0.0 || (DRIVE_ROWS == 1u && (dr.y > 0.0 || dr.z > 0.0))) {
       let l = u32(lim.w);
-      art[A_HINV + d] = dof_hinv(l, d - link_dof(l));
+      if (link_type(l) == JT_DISTANCE) {
+        let qs = link_qs(l);
+        let p = vec3f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u]);
+        let dist = length(p);
+        let dir = select(vec3f(1.0, 0.0, 0.0), p / dist, dist > 1e-7);
+        art[A_HINV + d] = dof_dist_hinv(l, dir);
+      } else {
+        art[A_HINV + d] = dof_hinv(l, d - link_dof(l));
+      }
     }
   }
 `
@@ -4475,14 +4611,16 @@ ${
       // Shape ke and kd are the pair's: split them over the pair's kept points.
       let kc = contacts[c * 5u + 4u] / f32(max(atomicLoad(&sched[S_USIZE + sp]), 1u));
       var gam = 0.0;
+      var cslope = 0.0;
       if (kc.x > 0.0) {
         let ce = select(0.0, kc.y, phi <= 0.0);
         let den = P.dt * kc.x + ce;
         gam = 1.0 / (P.dt * den);
-        rhsc = kc.x * phi / den;
+        cslope = kc.x / den;
+        rhsc = cslope * phi;
         if (effn > 0.0) { effc = 1.0 / (1.0 / effn + gam); }
       }
-      rows[o + CO] = vec4f(gam, 0.0, 0.0, 0.0);
+      rows[o + CO] = vec4f(gam, cslope, 0.0, 0.0);
     }
 `
     : ''
@@ -4741,7 +4879,7 @@ ${
     }
 `
     : ''
-}    var gam = 0.0;
+}    var gam = 0.0; var cslope = 0.0;
 ${
   hasCompl
     ? `    if (COMPL == 1u) {
@@ -4750,7 +4888,8 @@ ${
         let ce = select(0.0, kc.y, phi <= 0.0);
         let den = P.dt * kc.x + ce;
         gam = 1.0 / (P.dt * den);
-        rhs = kc.x * phi / den;
+        cslope = kc.x / den;
+        rhs = cslope * phi;
         if (effn > 0.0) { effn = 1.0 / (1.0 / effn + gam); }
       }
     }
@@ -4780,46 +4919,19 @@ ${
     art[o + 23u] = gam;
     art[o + 24u] = select(select(1.0, hertz_w.y, phi <= 0.0), 1.0, bounce);
     art[o + 22u] = select(phi, 1e30, bounce);
-  }
+${
+  hasDiffTape
+    ? `    art[o + DDIFF + 0u] = f32(a + 1); art[o + DDIFF + 1u] = f32(b + 1);
+    st3(o + DDIFF + 2u, p - ld3(lo(u32(body_link(a))) + L_COM));
+    st3(o + DDIFF + 5u, p - ld3(lo(u32(body_link(b))) + L_COM));
+    art[o + DDIFF + 8u] = cslope;
+`
+    : ''
+}  }
 ${
   hasLoops
     ? `  // Loop closures (Steel's connect rows): skipped when DIRECT_CLOSURE == 1u (handled by closureBuild/closureSolve).
-  for (var i = tid; i < NLOOP; i += WG) {
-    let L0 = statF[SF_LOOP + i * 5u];
-    let pl = i32(L0.x); let cl = u32(L0.y); let art_id = u32(L0.z);
-    let revolute = L0.w > 0.5;
-    var slot = ndc;
-    for (var k = 0u; k < i; k++) { slot += select(1u, 2u, statF[SF_LOOP + k * 5u].w > 0.5); }
-    if (slot + select(0u, 1u, revolute) >= MAXDENSE) { continue; }
-    var pa = statF[SF_LOOP + i * 5u + 1u].xyz;
-    var rp = vec4f(0.0, 0.0, 0.0, 1.0);
-    if (pl >= 0) { rp = link_rot(u32(pl)); pa = ld3(lo(u32(pl)) + L_POS) + qrot(rp, pa); }
-    let rc = link_rot(cl);
-    let pc = ld3(lo(cl) + L_POS) + qrot(rc, statF[SF_LOOP + i * 5u + 2u].xyz);
-    let pm = 0.5 * (pa + pc);
-    let ai = art_info(art_id);
-    var J: array<f32, JDIM>;
-    for (var k = 0u; k < JDIM; k++) { J[k] = 0.0; }
-    let ex = vec3f(1.0, 0.0, 0.0); let ey = vec3f(0.0, 1.0, 0.0); let ez = vec3f(0.0, 0.0, 1.0);
-    add_gen_jac(cl, pm, 1.0, ex, ey, ez, ai.z, &J);
-    if (pl >= 0) { add_gen_jac(u32(pl), pm, -1.0, ex, ey, ez, ai.z, &J); }
-    put_bilateral(A_DENSE + slot * DPS, art_id, &J, 3u, P.beta * (pc - pa) / P.dt);
-    if (revolute) {
-      let ap = qrot(rp, statF[SF_LOOP + i * 5u + 3u].xyz);
-      let ac = qrot(rc, statF[SF_LOOP + i * 5u + 4u].xyz);
-      var e1 = cross(ap, vec3f(1.0, 0.0, 0.0));
-      if (dot(e1, e1) < 1e-6) { e1 = cross(ap, vec3f(0.0, 1.0, 0.0)); }
-      e1 = normalize(e1);
-      let e2 = cross(ap, e1);
-      var Ja: array<f32, JDIM>;
-      for (var k = 0u; k < JDIM; k++) { Ja[k] = 0.0; }
-      add_gen_ang(cl, 1.0, e1, e2, ai.z, &Ja);
-      if (pl >= 0) { add_gen_ang(u32(pl), -1.0, e1, e2, ai.z, &Ja); }
-      let err = cross(ap, ac);
-      put_bilateral(A_DENSE + (slot + 1u) * DPS, art_id, &Ja, 2u, P.beta * vec3f(dot(e1, err), dot(e2, err), 0.0) / P.dt);
-    }
-  }
-`
+${loopRowsWGSL(hasDiffTape)}`
     : ''
 }${
         hasMimics
@@ -4833,7 +4945,7 @@ ${
     J[u32(M0.y)] = 1.0; J[u32(M0.z)] -= M0.w;
     let phi = art[A_Q + u32(M1.x)] - M0.w * art[A_Q + u32(M1.y)] - M1.z;
     put_bilateral(A_DENSE + slot * DPS, u32(M0.x), &J, 1u, vec3f(P.beta * phi / P.dt, 0.0, 0.0));
-  }
+${hasDiffTape ? '    art[A_DENSE + slot * DPS + DDIFF] = f32(i);\n' : ''}  }
 `
           : ''
       }`
