@@ -17,6 +17,8 @@ const PREPARE_DEFAULTS = {
   F_CONTACT_HERTZ: 0,
   F_CONTACT_DAMPING: 1,
   DRIVE_SCALED: 0,
+  DIFF_TAPE: 0,
+  DDIFF: 25,
   SAMPLE_SUBSTEPS: 1,
   SLEEP_MOTION: 0,
   F_SLEEP_MOTION: 0.005,
@@ -106,6 +108,7 @@ function prepareFlags(C) {
   const hasRest = (C.REST ?? 1) === 1;
   const hertzOn = (C.HERTZ ?? 0) === 1;
   const hasPrepAmort = (C.PREP_AMORT ?? 0) === 1;
+  const hasDiffTape = (C.DIFF_TAPE ?? 0) === 1;
   const ctrlKind = C.CTRL_KIND ?? 0;
   return {
     hasArt,
@@ -132,6 +135,7 @@ function prepareFlags(C) {
     hasRest,
     hertzOn,
     hasPrepAmort,
+    hasDiffTape,
     ctrlKind,
   };
 }
@@ -2342,6 +2346,7 @@ export function prepareSplitStages(C) {
     hasRest,
     hertzOn,
     hasPrepAmort,
+    hasDiffTape,
     ctrlKind,
   } = f;
   const defs = defaultsWGSL(C, PREPARE_DEFAULTS);
@@ -3170,14 +3175,16 @@ ${
     ? `    {
       let kc = contacts[c * 5u + 4u] / f32(max(atomicLoad(&sched[S_USIZE + sp]), 1u));
       var gam = 0.0;
+      var cslope = 0.0;
       if (kc.x > 0.0) {
         let ce = select(0.0, kc.y, phi <= 0.0);
         let den = P.dt * kc.x + ce;
         gam = 1.0 / (P.dt * den);
-        rhsc = kc.x * phi / den;
+        cslope = kc.x / den;
+        rhsc = cslope * phi;
         if (effn > 0.0) { effc = 1.0 / (1.0 / effn + gam); }
       }
-      rows[o + CO] = vec4f(gam, 0.0, 0.0, 0.0);
+      rows[o + CO] = vec4f(gam, cslope, 0.0, 0.0);
     }
 `
     : ''
@@ -3346,7 +3353,7 @@ ${
     }
 `
     : ''
-}    var gam = 0.0;
+}    var gam = 0.0; var cslope = 0.0;
 ${
   hasCompl
     ? `    if (COMPL == 1u) {
@@ -3355,7 +3362,8 @@ ${
         let ce = select(0.0, kc.y, phi <= 0.0);
         let den = P.dt * kc.x + ce;
         gam = 1.0 / (P.dt * den);
-        rhs = kc.x * phi / den;
+        cslope = kc.x / den;
+        rhs = cslope * phi;
         if (effn > 0.0) { effn = 1.0 / (1.0 / effn + gam); }
       }
     }
@@ -3390,7 +3398,15 @@ ${
     ? `    art[o + 25u] = ${hasRest ? 'contacts[c * 5u + 3u].x' : '0.0'}; art[o + 26u] = hertz_w.y; art[o + 27u] = hertz_w.x; art[o + 28u] = depen_cap(a, b);
 `
     : ''
-}  }
+}${
+        hasDiffTape
+          ? `    art[o + DDIFF + 0u] = f32(a + 1); art[o + DDIFF + 1u] = f32(b + 1);
+    st3(o + DDIFF + 2u, p - ld3(lo(u32(body_link(a))) + L_COM));
+    st3(o + DDIFF + 5u, p - ld3(lo(u32(body_link(b))) + L_COM));
+    art[o + DDIFF + 8u] = cslope;
+`
+          : ''
+      }  }
 ${
   hasLoops
     ? `  for (var i = tid; i < NLOOP; i += WG) {
@@ -3413,7 +3429,19 @@ ${
     add_gen_jac(cl, pm, 1.0, ex, ey, ez, ai.z, &J);
     if (pl >= 0) { add_gen_jac(u32(pl), pm, -1.0, ex, ey, ez, ai.z, &J); }
     put_bilateral(A_DENSE + slot * DPS, art_id, &J, 3u, P.beta * (pc - pa) / P.dt);
-    if (revolute) {
+${
+  hasDiffTape
+    ? `    {
+      let ld = A_DENSE + slot * DPS;
+      art[ld + DDIFF + 0u] = select(0.0, f32(link_body(u32(pl)) + 1), pl >= 0);
+      art[ld + DDIFF + 1u] = f32(link_body(cl) + 1);
+      st3(ld + DDIFF + 2u, select(vec3f(0.0), pm - ld3(lo(u32(pl)) + L_COM), pl >= 0));
+      st3(ld + DDIFF + 5u, pm - ld3(lo(cl) + L_COM));
+      art[ld + DDIFF + 8u] = 0.0;
+    }
+`
+    : ''
+}    if (revolute) {
       let ap = qrot(rp, statF[SF_LOOP + i * 5u + 3u].xyz);
       let ac = qrot(rc, statF[SF_LOOP + i * 5u + 4u].xyz);
       var e1 = cross(ap, vec3f(1.0, 0.0, 0.0));
@@ -3426,7 +3454,18 @@ ${
       if (pl >= 0) { add_gen_ang(u32(pl), -1.0, e1, e2, ai.z, &Ja); }
       let err = cross(ap, ac);
       put_bilateral(A_DENSE + (slot + 1u) * DPS, art_id, &Ja, 2u, P.beta * vec3f(dot(e1, err), dot(e2, err), 0.0) / P.dt);
-    }
+${
+  hasDiffTape
+    ? `      {
+        let la = A_DENSE + (slot + 1u) * DPS;
+        art[la + DDIFF + 0u] = select(0.0, f32(link_body(u32(pl)) + 1), pl >= 0);
+        art[la + DDIFF + 1u] = f32(link_body(cl) + 1);
+        st3(la + DDIFF + 2u, e1); st3(la + DDIFF + 5u, e2);
+        art[la + DDIFF + 8u] = 0.0;
+      }
+`
+    : ''
+}    }
   }
 `
     : ''
@@ -3441,7 +3480,7 @@ ${
     J[u32(M0.y)] = 1.0; J[u32(M0.z)] -= M0.w;
     let phi = art[A_Q + u32(M1.x)] - M0.w * art[A_Q + u32(M1.y)] - M1.z;
     put_bilateral(A_DENSE + slot * DPS, u32(M0.x), &J, 1u, vec3f(P.beta * phi / P.dt, 0.0, 0.0));
-  }
+${hasDiffTape ? '    art[A_DENSE + slot * DPS + DDIFF] = f32(i);\n' : ''}  }
 `
           : ''
       }`
@@ -3546,6 +3585,7 @@ export function prepareWGSL(C) {
     hasCables,
     hasRest,
     hertzOn,
+    hasDiffTape,
     ctrlKind,
   } = f;
   const defs = defaultsWGSL(C, PREPARE_DEFAULTS);
@@ -4328,14 +4368,16 @@ ${
       // Shape ke and kd are the pair's: split them over the pair's kept points.
       let kc = contacts[c * 5u + 4u] / f32(max(atomicLoad(&sched[S_USIZE + sp]), 1u));
       var gam = 0.0;
+      var cslope = 0.0;
       if (kc.x > 0.0) {
         let ce = select(0.0, kc.y, phi <= 0.0);
         let den = P.dt * kc.x + ce;
         gam = 1.0 / (P.dt * den);
-        rhsc = kc.x * phi / den;
+        cslope = kc.x / den;
+        rhsc = cslope * phi;
         if (effn > 0.0) { effc = 1.0 / (1.0 / effn + gam); }
       }
-      rows[o + CO] = vec4f(gam, 0.0, 0.0, 0.0);
+      rows[o + CO] = vec4f(gam, cslope, 0.0, 0.0);
     }
 `
     : ''
@@ -4594,7 +4636,7 @@ ${
     }
 `
     : ''
-}    var gam = 0.0;
+}    var gam = 0.0; var cslope = 0.0;
 ${
   hasCompl
     ? `    if (COMPL == 1u) {
@@ -4603,7 +4645,8 @@ ${
         let ce = select(0.0, kc.y, phi <= 0.0);
         let den = P.dt * kc.x + ce;
         gam = 1.0 / (P.dt * den);
-        rhs = kc.x * phi / den;
+        cslope = kc.x / den;
+        rhs = cslope * phi;
         if (effn > 0.0) { effn = 1.0 / (1.0 / effn + gam); }
       }
     }
@@ -4633,7 +4676,15 @@ ${
     art[o + 23u] = gam;
     art[o + 24u] = select(select(1.0, hertz_w.y, phi <= 0.0), 1.0, bounce);
     art[o + 22u] = select(phi, 1e30, bounce);
-  }
+${
+  hasDiffTape
+    ? `    art[o + DDIFF + 0u] = f32(a + 1); art[o + DDIFF + 1u] = f32(b + 1);
+    st3(o + DDIFF + 2u, p - ld3(lo(u32(body_link(a))) + L_COM));
+    st3(o + DDIFF + 5u, p - ld3(lo(u32(body_link(b))) + L_COM));
+    art[o + DDIFF + 8u] = cslope;
+`
+    : ''
+}  }
 ${
   hasLoops
     ? `  // Loop closures (Steel's connect rows): skipped when DIRECT_CLOSURE == 1u (handled by closureBuild/closureSolve).
@@ -4657,7 +4708,19 @@ ${
     add_gen_jac(cl, pm, 1.0, ex, ey, ez, ai.z, &J);
     if (pl >= 0) { add_gen_jac(u32(pl), pm, -1.0, ex, ey, ez, ai.z, &J); }
     put_bilateral(A_DENSE + slot * DPS, art_id, &J, 3u, P.beta * (pc - pa) / P.dt);
-    if (revolute) {
+${
+  hasDiffTape
+    ? `    {
+      let ld = A_DENSE + slot * DPS;
+      art[ld + DDIFF + 0u] = select(0.0, f32(link_body(u32(pl)) + 1), pl >= 0);
+      art[ld + DDIFF + 1u] = f32(link_body(cl) + 1);
+      st3(ld + DDIFF + 2u, select(vec3f(0.0), pm - ld3(lo(u32(pl)) + L_COM), pl >= 0));
+      st3(ld + DDIFF + 5u, pm - ld3(lo(cl) + L_COM));
+      art[ld + DDIFF + 8u] = 0.0;
+    }
+`
+    : ''
+}    if (revolute) {
       let ap = qrot(rp, statF[SF_LOOP + i * 5u + 3u].xyz);
       let ac = qrot(rc, statF[SF_LOOP + i * 5u + 4u].xyz);
       var e1 = cross(ap, vec3f(1.0, 0.0, 0.0));
@@ -4670,7 +4733,18 @@ ${
       if (pl >= 0) { add_gen_ang(u32(pl), -1.0, e1, e2, ai.z, &Ja); }
       let err = cross(ap, ac);
       put_bilateral(A_DENSE + (slot + 1u) * DPS, art_id, &Ja, 2u, P.beta * vec3f(dot(e1, err), dot(e2, err), 0.0) / P.dt);
-    }
+${
+  hasDiffTape
+    ? `      {
+        let la = A_DENSE + (slot + 1u) * DPS;
+        art[la + DDIFF + 0u] = select(0.0, f32(link_body(u32(pl)) + 1), pl >= 0);
+        art[la + DDIFF + 1u] = f32(link_body(cl) + 1);
+        st3(la + DDIFF + 2u, e1); st3(la + DDIFF + 5u, e2);
+        art[la + DDIFF + 8u] = 0.0;
+      }
+`
+    : ''
+}    }
   }
 `
     : ''
@@ -4686,7 +4760,7 @@ ${
     J[u32(M0.y)] = 1.0; J[u32(M0.z)] -= M0.w;
     let phi = art[A_Q + u32(M1.x)] - M0.w * art[A_Q + u32(M1.y)] - M1.z;
     put_bilateral(A_DENSE + slot * DPS, u32(M0.x), &J, 1u, vec3f(P.beta * phi / P.dt, 0.0, 0.0));
-  }
+${hasDiffTape ? '    art[A_DENSE + slot * DPS + DDIFF] = f32(i);\n' : ''}  }
 `
           : ''
       }`

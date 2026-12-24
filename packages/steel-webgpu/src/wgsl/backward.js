@@ -64,6 +64,25 @@ const FALLBACK_SCENE_CONSTS = {
   VLIM_ON: 0,
   VLIM_FREE: 0,
   JFL: 0,
+  DRIVE_SCALED: 0,
+  HERTZ: 0,
+  F_CONTACT_HERTZ: 0,
+  F_CONTACT_DAMPING: 1,
+  SAMPLE_SUBSTEPS: 1,
+  VELITERS: 0,
+  COMPL: 0,
+  CO: 23,
+  DIFF_TAPE: 0,
+  DDIFF: 25,
+  A_DENSE: 0,
+  DPS: 49,
+  MAXDENSE: 1,
+  A_HINV: 0,
+  A_JFL: 0,
+  SF_MIMIC: 0,
+  NLOOP: 0,
+  NMIMIC: 0,
+  DIRECT_CLOSURE: 0,
 };
 
 function mergeTapeConstants(C) {
@@ -99,6 +118,13 @@ const TAPE_ROW_NORMAL: u32 = 0u;
 const TAPE_ROW_T1: u32 = 1u;
 const TAPE_ROW_T2: u32 = 2u;
 const TAPE_ROW_CLOSURE: u32 = 3u;
+const TAPE_ROW_DOF_LIM: u32 = 7u;
+const TAPE_ROW_DOF_VLIM: u32 = 8u;
+const TAPE_ROW_DOF_FRIC: u32 = 9u;
+const TAPE_ROW_FREE_VLIM: u32 = 10u;
+const TAPE_ROW_MIMIC: u32 = 11u;
+const TAPE_ROW_LOOP_POS: u32 = 12u;
+const TAPE_ROW_LOOP_ANG: u32 = 13u;
 
 fn tape_step_fbase(step: u32) -> u32 {
   return min(step, TAPE_MAX_STEPS - 1u) * TAPE_STEP_FLOATS;
@@ -143,8 +169,8 @@ export function tapeCaptureWGSL(C0 = {}) {
     TAPE_HELPERS +
     /* wgsl */ `
 // Capture body poses (pos + quat), COM twists (lin + ang), and post-solve DOF flags
-// (bit 0: row-drive saturation; bit 1: active/locked joint limit; bit 2: active/zero velocity limit;
-// bit 3: unsupported joint friction row) at end of substep.
+// (bit 0: row-drive saturation; bit 2: non-fused pre-step velocity-limit rescaling;
+// bit 3: slipping load-dependent joint friction) at end of substep.
 @compute @workgroup_size(64)
 fn tape_capture_bodies(@builtin(global_invocation_id) gid: vec3u) {
   let idx = gid.x;
@@ -163,21 +189,20 @@ fn tape_capture_bodies(@builtin(global_invocation_id) gid: vec3u) {
         flags |= 1u;
       }
     }
-    let lim = statF[SF_DOF + idx * 5u + 1u];
-    if (art[A_LIM + 2u * idx] > 0.0 || art[A_LIM + 2u * idx + 1u] > 0.0 || (lim.z > 0.5 && lim.y <= lim.x)) {
-      flags |= 2u;
+    if (VLIM_ON == 1u && art[A_VLG + idx] < -0.5) {
+      flags |= 4u;
     }
-    if (VLIM_ON == 1u) {
-      let vlg = art[A_VLG + idx];
-      if (vlg > 1.5 || vlg < -0.5) {
-        flags |= 4u;
+    // Slipping load-dependent joint friction depends on transmitted free-motion force; sticking is exact.
+    if (JFL == 1u) {
+      let loadCoef = statF[SF_DOF + idx * 5u + 3u].w;
+      if (loadCoef > 0.0) {
+        let pv = statF[SF_DOF + idx * 5u + 2u];
+        let fr = pv.y${C.A_BRAKE === undefined ? '' : ' + art[A_BRAKE + idx]'} + art[A_JFL + idx];
+        let limFric = fr * tapeCtrl.dt;
+        if (limFric > F_TAPE_ACTIVE_EPS && abs(art[A_FRIC + idx]) >= (1.0 - F_TAPE_SLIDE_EPS) * limFric) {
+          flags |= 8u;
+        }
       }
-    }
-    // Reject any active joint friction row even at zero impulse (static friction deadzone at rest).
-    let pv = statF[SF_DOF + idx * 5u + 2u];
-    let loadCoef = statF[SF_DOF + idx * 5u + 3u].w;
-    if (pv.y > 0.0 || (JFL == 1u && loadCoef > 0.0) || abs(art[A_FRIC + idx]) > 0.0${C.A_BRAKE === undefined ? '' : ' || art[A_BRAKE + idx] > 0.0'}) {
-      flags |= 8u;
     }
     let di = tape_dof_offset(tapeCtrl.step_index, idx);
     tapeF[di + 7u] = f32(flags);
@@ -214,14 +239,7 @@ fn tape_capture_bodies(@builtin(global_invocation_id) gid: vec3u) {
     tapeF[off + 14u + j] = art[A_BF + b * 8u + j];
     tapeF[off + 17u + j] = art[A_BF + b * 8u + 4u + j];
   }
-  var freeVlimHit = false;
-  if (VLIM_FREE == 1u && body_kind(i32(b)) == 1u) {
-    let g = A_VLG + ND + b * 6u;
-    for (var k = 0u; k < 6u; k = k + 1u) {
-      if (art[g + k] > 1.5) { freeVlimHit = true; }
-    }
-  }
-  tapeF[off + 13u] = select(body_inv_mass(i32(b)), -1.0, freeVlimHit);
+  tapeF[off + 13u] = body_inv_mass(i32(b));
 }
 
 // Capture articulated generalized coordinates, velocities, PD targets, and gains (called right after prepare, before solve/integrate).
@@ -285,6 +303,33 @@ fn contact_material_arm(b: i32, r: vec3f, n: vec3f, phi: f32) -> vec3f {
   return r;
 }
 
+fn tape_hertz_beta() -> f32 {
+  if (HERTZ == 0u || F_CONTACT_HERTZ <= 0.0 || P.dt <= 0.0 || P.iterations == 0u) {
+    return P.beta;
+  }
+  let pi = 3.141592653589793;
+  let samples = f32(max(SAMPLE_SUBSTEPS, 1u));
+  var lo = 0.0;
+  var hi = min(min(pi, 4.0 * pi / samples), 2.0 * pi * F_CONTACT_HERTZ * P.dt);
+  let damping = 2.0 * max(F_CONTACT_DAMPING, 0.0);
+  let relax = f32(VELITERS);
+  var x = hi;
+  for (var it = 0u; it < 30u; it++) {
+    let a = x * (damping + x);
+    let w = a / (1.0 + a);
+    let retained = pow(w, f32(P.iterations));
+    if (x * x * retained <= a * (1.0 - retained) + relax) {
+      if (it == 0u) { break; }
+      lo = x;
+    } else {
+      hi = x;
+    }
+    x = 0.5 * (lo + hi);
+  }
+  let a = x * (damping + x);
+  return select(0.0, x * x / a, a > 1e-12);
+}
+
 // Capture active contact rows (normal + 2 tangents) and classify sticking vs sliding.
 @compute @workgroup_size(64)
 fn tape_capture_rows(@builtin(global_invocation_id) gid: vec3u) {
@@ -296,7 +341,7 @@ fn tape_capture_rows(@builtin(global_invocation_id) gid: vec3u) {
     let ub = tape_step_ubase(tapeCtrl.step_index);
     // Record the unclamped row count so backward_solve_adjoint detects pre-clamp contact overflow.
     tapeU[ub + 0u] = activeContacts * TAPE_CONTACT_STRIDE;
-    tapeU[ub + 1u] = atomicLoad(&sched[S_META + 3u]);  // dense rows, which the tape does not hold
+    tapeU[ub + 1u] = 0u;
   }
   if (c >= nContacts) { return; }
 
@@ -319,15 +364,18 @@ fn tape_capture_rows(@builtin(global_invocation_id) gid: vec3u) {
   let biasN = r1.w;
   var fa = rA; var fb = rB;
   if (EXTRA == 1u) { fa = rows[o + PO].xyz; fb = rows[o + PO + 1u].xyz; }
-  var slope = select(P.beta, F_SPEC, imp.w >= 0.0) / P.dt;
-  if (abs(imp.w) > 1e-9) { slope = biasN / imp.w; }
-  let regN = max(0.0, diagN * (1.0 / max(kInfo.w, 1e-7) - 1.0));
+  let gam = select(0.0, rows[o + CO].x, COMPL == 1u);
+  let cslope = select(0.0, rows[o + CO].y, COMPL == 1u);
+  var slope = select(select(P.beta, tape_hertz_beta(), HERTZ == 1u), F_SPEC, imp.w >= 0.0) / P.dt;
+  if (cslope > 0.0) { slope = cslope; }
+  else if (abs(imp.w) > 1e-9) { slope = biasN / imp.w; }
+  let regN = gam + max(0.0, diagN * (1.0 / max(kInfo.w, 1e-7) - 1.0));
 
   let us = atomicLoad(&sched[S_RUNIT + c]);
   let key = atomicLoad(&sched[S_UKEY + us]);
   let bodyAPlus1 = key & 0xffffu;
   let bodyBPlus1 = key >> 16u;
-  if (biasN <= -depen_cap(i32(bodyAPlus1)-1, i32(bodyBPlus1)-1)) { slope = 0.0; }
+  if (cslope == 0.0 && biasN <= -depen_cap(i32(bodyAPlus1)-1, i32(bodyBPlus1)-1)) { slope = 0.0; }
 
   let lambdaN = imp.x;
   let lambdaT1 = imp.y;
@@ -440,6 +488,215 @@ fn tape_capture_rows(@builtin(global_invocation_id) gid: vec3u) {
       tapeU[uo+3u]=rBase;
     }
   }
+}
+
+fn tape_put_extra_row(
+  step: u32,
+  rowIdx: u32,
+  maxCapRows: u32,
+  dir: vec3f,
+  bias: f32,
+  rA: vec3f,
+  diag: f32,
+  rB: vec3f,
+  lambda: f32,
+  mu: f32,
+  reg: f32,
+  slope: f32,
+  rFlags: f32,
+  armA: vec3f,
+  armB: vec3f,
+  bodyAPlus1: u32,
+  bodyBPlus1: u32,
+  rType: u32,
+  rClass: u32,
+  parentOrMeta: u32,
+) {
+  if (rowIdx >= maxCapRows) { return; }
+  let fo = tape_row_foffset(step, rowIdx);
+  tapeF[fo + 0u] = dir.x;  tapeF[fo + 1u] = dir.y;  tapeF[fo + 2u] = dir.z;  tapeF[fo + 3u] = bias;
+  tapeF[fo + 4u] = rA.x;   tapeF[fo + 5u] = rA.y;   tapeF[fo + 6u] = rA.z;   tapeF[fo + 7u] = max(diag, 1e-8);
+  tapeF[fo + 8u] = rB.x;   tapeF[fo + 9u] = rB.y;   tapeF[fo + 10u] = rB.z;  tapeF[fo + 11u] = lambda;
+  tapeF[fo + 12u] = mu;    tapeF[fo + 13u] = reg;   tapeF[fo + 14u] = slope; tapeF[fo + 15u] = rFlags;
+  tapeF[fo + 16u] = armA.x; tapeF[fo + 17u] = armA.y; tapeF[fo + 18u] = armA.z;
+  tapeF[fo + 19u] = armB.x; tapeF[fo + 20u] = armB.y; tapeF[fo + 21u] = armB.z;
+  let uo = tape_row_uoffset(step, rowIdx);
+  tapeU[uo + 0u] = bodyAPlus1;
+  tapeU[uo + 1u] = bodyBPlus1;
+  tapeU[uo + 2u] = (rType & 0xffffu) | (rClass << 16u);
+  tapeU[uo + 3u] = parentOrMeta;
+}
+
+// Append dense rows (same-articulation self-contacts, loop closures, mimic joints),
+// active articulated DOF rows (velocity limits, joint limits, sticking joint friction),
+// and active free-body velocity limits to the per-step row tape.
+@compute @workgroup_size(1)
+fn tape_capture_extra() {
+  let step = tapeCtrl.step_index;
+  let ub = tape_step_ubase(step);
+  let maxCapRows = min(tapeCtrl.row_count, TAPE_MAX_CONTACTS) * TAPE_CONTACT_STRIDE;
+  var cur = tapeU[ub + 0u];
+  let hertzBeta = select(P.beta, tape_hertz_beta(), HERTZ == 1u);
+
+  // 1. Dense rows (self-contacts, loop closures, mimic joints)
+  let ndenseRaw = atomicLoad(&sched[S_META + 3u]);
+  if (ndenseRaw > MAXDENSE) {
+    cur += (ndenseRaw - MAXDENSE) * 3u;
+  }
+  let ndense = min(ndenseRaw, MAXDENSE);
+  for (var i = 0u; i < ndense; i = i + 1u) {
+    let o = A_DENSE + i * DPS;
+    let nb = u32(round(art[o + 21u]));
+    if (nb == 0u) {
+      // Self-contact between links of the same articulation
+      let lambdaN = art[o + 9u];
+      if (lambdaN <= F_TAPE_ACTIVE_EPS) { continue; }
+      let bodyAPlus1 = u32(round(art[o + DDIFF + 0u]));
+      let bodyBPlus1 = u32(round(art[o + DDIFF + 1u]));
+      let rA = vec3f(art[o + DDIFF + 2u], art[o + DDIFF + 3u], art[o + DDIFF + 4u]);
+      let rB = vec3f(art[o + DDIFF + 5u], art[o + DDIFF + 6u], art[o + DDIFF + 7u]);
+      let cslope = art[o + DDIFF + 8u];
+      let t1Dir = vec3f(art[o + 12u], art[o + 13u], art[o + 14u]);
+      let t2Dir = vec3f(art[o + 15u], art[o + 16u], art[o + 17u]);
+      let nDir = vec3f(art[o + 18u], art[o + 19u], art[o + 20u]);
+      let biasN = art[o + 4u];
+      let effN = art[o + 5u];
+      let diagN = select(1.0 / effN, 1.0, effN <= 1e-12);
+      let invDetT = art[o + 6u] * art[o + 8u] - art[o + 7u] * art[o + 7u];
+      let diagT1 = select(art[o + 8u] / invDetT, diagN, invDetT <= 1e-12);
+      let diagT2 = select(art[o + 6u] / invDetT, diagN, invDetT <= 1e-12);
+      let lambdaT1 = art[o + 10u];
+      let lambdaT2 = art[o + 11u];
+      let mu = max(art[o + 3u], 0.0);
+      let phi = art[o + 22u];
+      let gam = select(0.0, art[o + 23u], COMPL == 1u);
+      let wrow = art[o + 24u];
+      var slope = select(hertzBeta, F_SPEC, phi >= 0.0) / P.dt;
+      if (cslope > 0.0) { slope = cslope; }
+      else if (abs(phi) > 1e-9) { slope = biasN / phi; }
+      if (cslope == 0.0 && biasN <= -depen_cap(i32(bodyAPlus1) - 1, i32(bodyBPlus1) - 1)) { slope = 0.0; }
+      let regN = gam + max(0.0, diagN * (1.0 / max(wrow, 1e-7) - 1.0));
+      let radius = mu * max(lambdaN, 0.0);
+      let magT = length(vec2f(lambdaT1, lambdaT2));
+      var tClass = TAPE_CLASS_INACTIVE;
+      if (radius > F_TAPE_ACTIVE_EPS) {
+        tClass = select(TAPE_CLASS_STICKING, TAPE_CLASS_SLIDING, magT >= (1.0 - F_TAPE_SLIDE_EPS) * radius && magT > 1e-7);
+      }
+      let armA = contact_material_arm(i32(bodyAPlus1) - 1, rA, nDir, phi);
+      let armB = contact_material_arm(i32(bodyBPlus1) - 1, rB, nDir, phi);
+      let rBase = cur;
+      tape_put_extra_row(step, rBase, maxCapRows, nDir, biasN, rA, diagN, rB, lambdaN, mu, regN, slope, 0.0, armA, armB, bodyAPlus1, bodyBPlus1, TAPE_ROW_NORMAL, TAPE_CLASS_NORMAL, rBase);
+      tape_put_extra_row(step, rBase + 1u, maxCapRows, t1Dir, 0.0, rA, diagT1, rB, lambdaT1, mu, 0.0, 0.0, 0.0, armA, armB, bodyAPlus1, bodyBPlus1, TAPE_ROW_T1, tClass, rBase);
+      tape_put_extra_row(step, rBase + 2u, maxCapRows, t2Dir, 0.0, rA, diagT2, rB, lambdaT2, mu, 0.0, 0.0, 0.0, armA, armB, bodyAPlus1, bodyBPlus1, TAPE_ROW_T2, tClass, rBase);
+      cur += 3u;
+    } else if (nb == 3u) {
+      // Loop closure positional bilateral rows (ex, ey, ez)
+      let bodyAPlus1 = u32(round(art[o + DDIFF + 0u]));
+      let bodyBPlus1 = u32(round(art[o + DDIFF + 1u]));
+      let rA = vec3f(art[o + DDIFF + 2u], art[o + DDIFF + 3u], art[o + DDIFF + 4u]);
+      let rB = vec3f(art[o + DDIFF + 5u], art[o + DDIFF + 6u], art[o + DDIFF + 7u]);
+      let bias3 = vec3f(art[o + 4u], art[o + 22u], art[o + 23u]);
+      let diff = select(vec3f(0.0), bias3 * (P.dt / P.beta), P.beta > 1e-9);
+      let armA = rA - 0.5 * diff;
+      let armB = rB + 0.5 * diff;
+      let slope = P.beta / P.dt;
+      for (var r = 0u; r < 3u; r = r + 1u) {
+        var dir = vec3f(0.0); dir[r] = 1.0;
+        let eff = art[o + 5u + r];
+        let diag = select(1.0 / eff, 1.0, eff <= 1e-12);
+        tape_put_extra_row(step, cur, maxCapRows, dir, bias3[r], rA, diag, rB, art[o + 9u + r], 0.0, 0.0, slope, 0.0, armA, armB, bodyAPlus1, bodyBPlus1, TAPE_ROW_LOOP_POS, TAPE_CLASS_BILATERAL, cur);
+        cur += 1u;
+      }
+    } else if (nb == 2u) {
+      // Revolute loop closure angular bilateral rows (e1, e2)
+      let bodyAPlus1 = u32(round(art[o + DDIFF + 0u]));
+      let bodyBPlus1 = u32(round(art[o + DDIFF + 1u]));
+      let e1 = vec3f(art[o + DDIFF + 2u], art[o + DDIFF + 3u], art[o + DDIFF + 4u]);
+      let e2 = vec3f(art[o + DDIFF + 5u], art[o + DDIFF + 6u], art[o + DDIFF + 7u]);
+      let slope = P.beta / P.dt;
+      for (var r = 0u; r < 2u; r = r + 1u) {
+        let dir = select(e2, e1, r == 0u);
+        let bias = select(art[o + 22u], art[o + 4u], r == 0u);
+        let eff = art[o + 5u + r];
+        let diag = select(1.0 / eff, 1.0, eff <= 1e-12);
+        tape_put_extra_row(step, cur, maxCapRows, dir, bias, vec3f(0.0), diag, vec3f(0.0), art[o + 9u + r], 0.0, 0.0, slope, 1.0, vec3f(0.0), vec3f(0.0), bodyAPlus1, bodyBPlus1, TAPE_ROW_LOOP_ANG, TAPE_CLASS_BILATERAL, cur);
+        cur += 1u;
+      }
+    } else if (nb == 1u) {
+      // Mimic joint bilateral row
+      let mimicIdx = u32(round(art[o + DDIFF + 0u]));
+      let eff = art[o + 5u];
+      let diag = select(1.0 / eff, 1.0, eff <= 1e-12);
+      tape_put_extra_row(step, cur, maxCapRows, vec3f(0.0), art[o + 4u], vec3f(0.0), diag, vec3f(0.0), art[o + 9u], 0.0, 0.0, P.beta / P.dt, 0.0, vec3f(0.0), vec3f(0.0), 0u, 0u, TAPE_ROW_MIMIC, TAPE_CLASS_BILATERAL, mimicIdx);
+      cur += 1u;
+    }
+  }
+
+  // 2. Articulated DOF constraint rows (priority: velocity limit > joint limit > sticking joint friction)
+  let nDofs = min(tapeCtrl.dof_count, min(ND, TAPE_MAX_DOFS));
+  for (var d = 0u; d < nDofs; d = d + 1u) {
+    let diag = max(art[A_HINV + d], 1e-8);
+    if (VLIM_ON == 1u && art[A_VLG + d] > 1.5) {
+      tape_put_extra_row(step, cur, maxCapRows, vec3f(1.0, 0.0, 0.0), 0.0, vec3f(0.0), diag, vec3f(0.0), 0.0, 0.0, 0.0, 0.0, 0.0, vec3f(0.0), vec3f(0.0), 0u, 0u, TAPE_ROW_DOF_VLIM, TAPE_CLASS_BILATERAL, d);
+      cur += 1u;
+      continue;
+    }
+    let lim = statF[SF_DOF + d * 5u + 1u];
+    let lam0 = art[A_LIM + 2u * d];
+    let lam1 = art[A_LIM + 2u * d + 1u];
+    let locked = lim.z > 0.5 && lim.y <= lim.x;
+    if (locked || lam0 > F_TAPE_ACTIVE_EPS || lam1 > F_TAPE_ACTIVE_EPS) {
+      let q0 = tapeF[tape_dof_offset(step, d) + 0u];
+      var sg = 1.0;
+      var gap = q0 - lim.x;
+      var lam = lam0;
+      var slope = 1.0 / P.dt;
+      if (locked) {
+        let negGap = -abs(gap);
+        slope = select(select(P.beta / P.dt, 0.0, P.beta * negGap / P.dt <= -P.max_depen), 1.0 / P.dt, abs(gap) < 1e-9);
+      } else if (lam0 >= lam1) {
+        sg = 1.0; gap = q0 - lim.x; lam = lam0;
+        slope = select(select(P.beta / P.dt, 0.0, P.beta * gap / P.dt <= -P.max_depen), 1.0 / P.dt, gap >= 0.0);
+      } else {
+        sg = -1.0; gap = lim.y - q0; lam = lam1;
+        slope = select(select(P.beta / P.dt, 0.0, P.beta * gap / P.dt <= -P.max_depen), 1.0 / P.dt, gap >= 0.0);
+      }
+      tape_put_extra_row(step, cur, maxCapRows, vec3f(sg, 0.0, 0.0), 0.0, vec3f(0.0), diag, vec3f(0.0), lam, 0.0, 0.0, slope, 0.0, vec3f(0.0), vec3f(0.0), 0u, 0u, TAPE_ROW_DOF_LIM, TAPE_CLASS_BILATERAL, d);
+      cur += 1u;
+      continue;
+    }
+    let pv = statF[SF_DOF + d * 5u + 2u];
+    var fr = pv.y${C.A_BRAKE === undefined ? '' : ' + art[A_BRAKE + d]'};
+    if (JFL == 1u) { fr += art[A_JFL + d]; }
+    let limFric = fr * tapeCtrl.dt;
+    if (limFric > F_TAPE_ACTIVE_EPS && abs(art[A_FRIC + d]) < (1.0 - F_TAPE_SLIDE_EPS) * limFric) {
+      tape_put_extra_row(step, cur, maxCapRows, vec3f(1.0, 0.0, 0.0), 0.0, vec3f(0.0), diag, vec3f(0.0), art[A_FRIC + d], 0.0, 0.0, 0.0, 0.0, vec3f(0.0), vec3f(0.0), 0u, 0u, TAPE_ROW_DOF_FRIC, TAPE_CLASS_BILATERAL, d);
+      cur += 1u;
+    }
+  }
+
+  // 3. Active free-body velocity limits
+  if (VLIM_FREE == 1u) {
+    let nBodies = min(tapeCtrl.body_count, min(NB, TAPE_MAX_BODIES));
+    for (var b = 0u; b < nBodies; b = b + 1u) {
+      if (body_kind(i32(b)) != 1u || (body_flags(i32(b)) & 1u) != 0u) { continue; }
+      let g = A_VLG + ND + b * 6u;
+      let invM = max(body_inv_mass(i32(b)), 1e-8);
+      let q = poses[b * 2u + 1u];
+      let R = qmat(q);
+      let invI = R * body_inv_inertia(i32(b)) * transpose(R);
+      for (var k = 0u; k < 6u; k = k + 1u) {
+        if (art[g + k] <= 1.5) { continue; }
+        let isAng = k >= 3u;
+        var dir = vec3f(0.0); dir[k % 3u] = 1.0;
+        let diag = select(invM, max(dot(dir, invI * dir), 1e-8), isAng);
+        tape_put_extra_row(step, cur, maxCapRows, dir, 0.0, vec3f(0.0), diag, vec3f(0.0), 0.0, 0.0, 0.0, 0.0, select(0.0, 1.0, isAng), vec3f(0.0), vec3f(0.0), 0u, b + 1u, TAPE_ROW_FREE_VLIM, TAPE_CLASS_BILATERAL, k);
+        cur += 1u;
+      }
+    }
+  }
+
+  tapeU[ub + 0u] = cur;
 }
 `
   );
@@ -724,31 +981,17 @@ fn backward_solve_adjoint(@builtin(local_invocation_id) lid: vec3u) {
   // Compact active row indices on thread 0 (single writer for all ADJ_OFF_OVERFLOW flags):
   //   ADJ_OFF_OVERFLOW + 0u: active rows > ADJ_MAX_ACTIVE
   //   ADJ_OFF_OVERFLOW + 1u: missing articulated link mapping
-  //   ADJ_OFF_OVERFLOW + 2u: pre-clamp contact tape overflow (rawRows > maxCapRows)
-  //   ADJ_OFF_OVERFLOW + 3u: unsupported active/locked joint limit on articulated DOF
-  //   ADJ_OFF_OVERFLOW + 4u: unsupported active velocity limit (joint or free-body)
-  //   ADJ_OFF_OVERFLOW + 5u: unsupported joint friction row on articulated DOF
-  //   ADJ_OFF_OVERFLOW + 7u: contact inside one articulation (dense rows, not taped)
+  //   ADJ_OFF_OVERFLOW + 2u: pre-clamp contact/extra tape overflow (rawRows > maxCapRows)
+  //   ADJ_OFF_OVERFLOW + 4u: unsupported non-fused velocity-limit pre-step rescaling (FUSE_VLIM == 0)
+  //   ADJ_OFF_OVERFLOW + 5u: unsupported slipping load-dependent joint friction (JFL == 1)
   //   ADJ_OFF_OVERFLOW + 6u: unsupported contact patch friction (pooled load, anchored across steps)
   if (tid == 0u) {
     if (rawRows > maxCapRows) {
       adjointF[ADJ_OFF_OVERFLOW + 2u] = max(adjointF[ADJ_OFF_OVERFLOW + 2u], f32(rawRows / TAPE_CONTACT_STRIDE));
     }
-    if (tapeU[ub + 1u] > 0u) { adjointF[ADJ_OFF_OVERFLOW + 7u] = 1.0; }
-    if (VLIM_FREE == 1u) {
-      let nBodies = min(tapeU[ub + 2u], min(NB, TAPE_MAX_BODIES));
-      for (var b = 0u; b < nBodies; b = b + 1u) {
-        if (tapeF[tape_body_offset(step, b) + 13u] < -0.5) {
-          adjointF[ADJ_OFF_OVERFLOW + 4u] = 1.0;
-        }
-      }
-    }
     let nDofs = min(tapeU[ub + 3u], min(ND, TAPE_MAX_DOFS));
     for (var d = 0u; d < nDofs; d = d + 1u) {
       let dofFlags = u32(round(tapeF[tape_dof_offset(step, d) + 7u]));
-      if ((dofFlags & 2u) != 0u) {
-        adjointF[ADJ_OFF_OVERFLOW + 3u] = 1.0;
-      }
       if ((dofFlags & 4u) != 0u) {
         adjointF[ADJ_OFF_OVERFLOW + 4u] = 1.0;
       }
@@ -906,7 +1149,7 @@ fn backward_solve_adjoint(@builtin(local_invocation_id) lid: vec3u) {
       let aos = adj_row_offset(row - 1u);
       sb -= adjointF[aos + 7u] * adjointF[aos + 0u];
     }
-    if(TAPE_CONTACT_STRIDE==6u && rType!=TAPE_ROW_NORMAL){
+    if(TAPE_CONTACT_STRIDE==6u && (rType==TAPE_ROW_T1 || rType==TAPE_ROW_T2 || (rType>=4u && rType<=6u))){
       let parent=tapeU[ui+3u];
       for(var j=1u;j<6u;j++){
         let aoj=adj_row_offset(parent+j);
@@ -929,9 +1172,16 @@ fn backward_solve_adjoint(@builtin(local_invocation_id) lid: vec3u) {
         adjointF[ADJ_OFF_DQD + d] += sb * adjointF[ADJ_OFF_J + row * ND + d];
       }
       let ui = tape_row_uoffset(step, row);
+      let rType = tapeU[ui + 2u] & 0xffffu;
       let aBody = i32(tapeU[ui + 0u]) - 1;
       let bBody = i32(tapeU[ui + 1u]) - 1;
       let fi = tape_row_foffset(step, row);
+      if ((rType == TAPE_ROW_DOF_LIM || rType == TAPE_ROW_MIMIC) && tapeF[fi + 14u] != 0.0) {
+        let qScale = sb * tapeF[fi + 14u];
+        for (var d = 0u; d < ND; d++) {
+          adjointF[ADJ_OFF_DQ + d] += qScale * adjointF[ADJ_OFF_J + row * ND + d];
+        }
+      }
       let dir = vec3f(tapeF[fi + 0u], tapeF[fi + 1u], tapeF[fi + 2u]);
       let rA = vec3f(tapeF[fi + 4u], tapeF[fi + 5u], tapeF[fi + 6u]);
       let rB = vec3f(tapeF[fi + 8u], tapeF[fi + 9u], tapeF[fi + 10u]);
@@ -1029,12 +1279,41 @@ fn backward_pullback_dofs(@builtin(global_invocation_id) gid: vec3u) {
       let damp = dof_passive(d).x;
 
       // Determine whether this DOF's drive saturated at effortLimit during the forward substep.
-      var effKp = kp;
-      var effKd = kd;
+      let dq1 = adjointF[ADJ_OFF_DQ + d];
+      let dqd1 = rhs[i];
+      let wi = w[i];
+      adjointF[ADJ_OFF_SCRATCH + d] = wi;
+      let hist = ADJ_OFF_HISTORY + 3u * step * ND;
+      adjointF[hist + d] = dt * wi;
+      let springKe = dof_spring(d).x;
+
+      var dTgtQStep = dt * kp * wi;
+      var dTgtQdStep = dt * kd * wi;
+      var dqDrive = -dt * kp * wi;
+      var dqdDrive = -(dt * kd + dt * dt * kp) * wi;
+
       if (DRIVE_ROWS == 2u) {
         if ((u32(round(tapeF[off + 7u])) & 1u) != 0u) {
-          effKp = 0.0;
-          effKd = 0.0;
+          dTgtQStep = 0.0;
+          dTgtQdStep = 0.0;
+          dqDrive = 0.0;
+          dqdDrive = 0.0;
+        }
+      } else if (DRIVE_SCALED == 1u && (dr.y > 0.0 || dr.z > 0.0) && dr.w > 0.0) {
+        let q = art[A_Q + qs + r];
+        let qd = art[A_QD + d];
+        let err = art[A_TGT + d] - q;
+        let tv = art[A_TGTV + d];
+        let u0 = kp * (err - dt * qd) + kd * (tv - qd);
+        if (abs(u0) > dr.w) {
+          let driveK = dt * dt * kp + dt * kd;
+          let scaledK = driveK * dr.w / abs(u0);
+          let qd1 = tapeF[off + 8u];
+          let du0Bar = wi * (qd1 - qd) * (scaledK / u0);
+          dTgtQStep = kp * du0Bar;
+          dTgtQdStep = kd * du0Bar;
+          dqDrive = -kp * du0Bar;
+          dqdDrive = -(dt * kp + kd) * du0Bar;
         }
       } else if ((dr.y > 0.0 || dr.z > 0.0) && dr.w > 0.0) {
         let m = max(sdot(ldS(l, r), ldU(l, r)) + dr.x + dt * damp, 1e-9);
@@ -1045,26 +1324,20 @@ fn backward_pullback_dofs(@builtin(global_invocation_id) gid: vec3u) {
         let qdn = (m * qd + dt * (dr.y * err + dr.z * tv)) / (m + dt * dr.z + dt * dt * dr.y);
         let ti = dr.y * (err - dt * qdn) + dr.z * (tv - qdn);
         if (abs(ti) > dr.w) {
-          effKp = 0.0;
-          effKd = 0.0;
+          dTgtQStep = 0.0;
+          dTgtQdStep = 0.0;
+          dqDrive = 0.0;
+          dqdDrive = 0.0;
         }
       }
 
-      let dq1 = adjointF[ADJ_OFF_DQ + d];
-      let dqd1 = rhs[i];
-      let wi = w[i];
-      adjointF[ADJ_OFF_SCRATCH + d] = wi;
-      let hist = ADJ_OFF_HISTORY + 3u * step * ND;
-      adjointF[hist + d] = dt * wi;
-      adjointF[hist + ND + d] = dt * effKp * wi;
-      adjointF[hist + 2u * ND + d] = dt * effKd * wi;
-      let springKe = dof_spring(d).x;
-
-      adjointF[ADJ_OFF_DQ + d] = dq1 - dt * (effKp + springKe) * wi;
-      adjointF[ADJ_OFF_DQD + d] = dqd1 - (dt * (damp + effKd) + dt * dt * effKp) * wi;
+      adjointF[hist + ND + d] = dTgtQStep;
+      adjointF[hist + 2u * ND + d] = dTgtQdStep;
+      adjointF[ADJ_OFF_DQ + d] = dq1 + dqDrive - dt * springKe * wi;
+      adjointF[ADJ_OFF_DQD + d] = dqd1 - dt * damp * wi + dqdDrive;
       adjointF[ADJ_OFF_DTAU + d] += dt * wi;
-      adjointF[ADJ_OFF_DTGTQ + d] += dt * effKp * wi;
-      adjointF[ADJ_OFF_DTGTQD + d] += dt * effKd * wi;
+      adjointF[ADJ_OFF_DTGTQ + d] += dTgtQStep;
+      adjointF[ADJ_OFF_DTGTQD + d] += dTgtQdStep;
     }
   }
 }

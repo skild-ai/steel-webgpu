@@ -86,6 +86,7 @@ export interface StepTapeMeta {
   kd?: ArrayLike<number>;
   targetQ?: ArrayLike<number>;
   targetQd?: ArrayLike<number>;
+  effortLimit?: ArrayLike<number>;
   tau?: ArrayLike<number>;
   bodyPoses0?: ArrayLike<number>;
   bodyVel0?: ArrayLike<number>;
@@ -97,7 +98,7 @@ export interface StepTapeMeta {
   pinchBlocks?: Record<string, any>[];
   cables?: CableTapeRecord[];
   integrationMode?: 'semi_implicit' | 'explicit';
-  pdMode?: 'implicit' | 'explicit';
+  pdMode?: 'implicit' | 'explicit' | 'scaled';
 }
 
 export interface StepTape {
@@ -114,6 +115,7 @@ export interface StepTape {
   kd: Float64Array;
   targetQ: Float64Array;
   targetQd: Float64Array;
+  effortLimit: Float64Array;
   tau: Float64Array;
   bodyPoses0: Float64Array;
   bodyVel0: Float64Array;
@@ -125,7 +127,7 @@ export interface StepTape {
   pinchBlocks: Record<string, any>[];
   cables: CableTapeRecord[];
   integrationMode: 'semi_implicit' | 'explicit';
-  pdMode: 'implicit' | 'explicit';
+  pdMode: 'implicit' | 'explicit' | 'scaled';
 }
 
 export interface UpstreamGrad {

@@ -419,7 +419,7 @@ describe('prepareWGSL & solveWGSL generation', () => {
       expect(code).toContain('var fr = pv.y + art[A_BRAKE + d]');
       expect(code).toContain('-fr * P.dt, fr * P.dt');
     }
-    expect(tapeCaptureWGSL(C)).toContain('art[A_BRAKE + idx] > 0.0');
+    expect(tapeCaptureWGSL(C)).toContain('art[A_BRAKE + d]');
     expect(prepareWGSL(legacyC())).not.toContain('A_BRAKE');
     expect(solveWGSL(legacyC())).not.toContain('A_BRAKE');
   });

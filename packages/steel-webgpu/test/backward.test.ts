@@ -17,6 +17,7 @@ import {
 import { solveClosureBlockCPU } from '../src/closure.js';
 import { solvePinchBlockAPGCPU } from '../src/pinch.js';
 import { backwardAdjointWGSL, tapeCaptureWGSL } from '../src/wgsl/backward.js';
+import { prepareSplitStages, prepareWGSL } from '../src/wgsl/prepare.js';
 import { Sim } from '../src/sim.js';
 
 function quatMul(a: number[], b: number[]): number[] {
@@ -41,7 +42,21 @@ function relErr(a: number, b: number, floor = 1e-6): number {
   return Math.abs(a - b) / Math.max(Math.abs(a), Math.abs(b), floor);
 }
 
+const WGSL_RESERVED = new Set(
+  `NULL Self abstract active alignas alignof as asm asm_fragment async attribute auto await become cast catch class co_await co_return co_yield
+  coherent column_major common compile compile_fragment concept const_cast consteval constexpr constinit crate debugger decltype delete demote
+  demote_to_helper do dynamic_cast enum explicit export extends extern external fallthrough filter final finally friend from fxgroup get goto
+  groupshared highp impl implements import inline instanceof interface layout lowp macro macro_rules match mediump meta mod module move mut
+  mutable namespace new nil noexcept noinline nointerpolation non_coherent noncoherent noperspective null nullptr of operator package packoffset
+  partial pass patch pixelfragment precise precision premerge priv protected pub public readonly ref regardless register reinterpret_cast require
+  resource restrict self set shared sizeof smooth snorm static static_assert static_cast std subroutine super target template this thread_local
+  throw trait try type typedef typeid typename typeof union unless unorm unsafe unsized use using varying virtual volatile wgsl where with
+  writeonly yield`.split(/\s+/),
+);
+
 function assertCleanWGSL(wgsl: string) {
+  const declared = [...wgsl.matchAll(/\b(?:let|var(?:<[^>]*>)?|const|fn|struct)\s+([A-Za-z_]\w*)/g)].map((m) => m[1]);
+  expect(declared.filter((name) => WGSL_RESERVED.has(name))).toEqual([]);
   expect(wgsl).not.toMatch(/\bundefined\b/);
   expect(wgsl).not.toMatch(/\bNaN\b/);
   expect(wgsl).not.toContain('[object Object]');
@@ -1073,18 +1088,207 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     expect(adjointRowDrive).toContain('const DRIVE_ROWS: u32 = 2u;');
     expect(adjointRowDrive).toContain('if (DRIVE_ROWS == 2u)');
     expect(adjointRowDrive).toContain('if (art[A_DRV + d] < 0.5)');
-    // Pre-clamp contact overflow, articulated-contact, joint-limit, velocity-limit, and joint-friction rejection
-    expect(capture).toContain('art[A_LIM + 2u * idx] > 0.0 || art[A_LIM + 2u * idx + 1u] > 0.0');
-    expect(capture).toContain('let vlg = art[A_VLG + idx];');
-    expect(capture).toContain('pv.y > 0.0 || (JFL == 1u && loadCoef > 0.0) || abs(art[A_FRIC + idx]) > 0.0');
+    // Extra row capture (self-contacts, loop closures, mimic joints, joint/velocity limits, sticking joint friction)
+    expect(capture).toContain('fn tape_capture_extra()');
+    expect(capture).toContain('TAPE_ROW_DOF_LIM');
+    expect(capture).toContain('TAPE_ROW_DOF_VLIM');
+    expect(capture).toContain('TAPE_ROW_DOF_FRIC');
+    expect(capture).toContain('TAPE_ROW_FREE_VLIM');
+    expect(capture).toContain('TAPE_ROW_MIMIC');
+    expect(capture).toContain('TAPE_ROW_LOOP_POS');
+    expect(capture).toContain('TAPE_ROW_LOOP_ANG');
+    // Pre-clamp contact overflow, articulated-contact, non-fused vlim, and slipping JFL rejection
     expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 2u]');
     expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 1u] = 1.0;');
-    expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 3u] = 1.0;');
     expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 4u] = 1.0;');
     expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 5u] = 1.0;');
     // All ADJ_OFF_OVERFLOW writes are single-writer (tid == 0u in backward_solve_adjoint), never in backward_pullback_dofs.
     const pullbackSection = adjoint.slice(adjoint.indexOf('fn backward_pullback_dofs('));
     expect(pullbackSection).not.toContain('ADJ_OFF_OVERFLOW');
+
+    // Validate WGSL generation across all newly supported flag combinations
+    const flagCombos: Array<Record<string, number>> = [
+      { HERTZ: 1, F_CONTACT_HERTZ: 30, F_CONTACT_DAMPING: 1 },
+      { COMPL: 1, CO: 23 },
+      { HERTZ: 1, F_CONTACT_HERTZ: 30, COMPL: 1, CO: 23 },
+      { DRIVE_SCALED: 1 },
+      { NLOOP: 2, NMIMIC: 2, DIFF_TAPE: 1, DDIFF: 25, DHDR: 34, DPS: 34 + 6 * 12, MAXDENSE: 16 },
+      { VLIM_ON: 1, VLIM_FREE: 1, JFL: 1 },
+      {
+        HERTZ: 1,
+        F_CONTACT_HERTZ: 30,
+        COMPL: 1,
+        CO: 23,
+        DRIVE_SCALED: 1,
+        NLOOP: 2,
+        NMIMIC: 2,
+        DIFF_TAPE: 1,
+        DDIFF: 25,
+        DHDR: 34,
+        DPS: 34 + 6 * 12,
+        MAXDENSE: 16,
+        VLIM_ON: 1,
+        VLIM_FREE: 1,
+        JFL: 1,
+        ANG: 1,
+        ANG_ART: 1,
+      },
+    ];
+    for (const flags of flagCombos) {
+      const ang = (flags.ANG ?? 0) === 1;
+      const ly = tapeBufferLayout(8, 32, 16, 16, ang);
+      const cfg = { ...C, ...ly.constants, ...flags };
+      assertCleanWGSL(tapeCaptureWGSL(cfg));
+      assertCleanWGSL(backwardAdjointWGSL(cfg));
+    }
+    // Prepare shaders with DIFF_TAPE: 1 + COMPL: 1 + NLOOP + NMIMIC generate clean WGSL
+    const prepCfg = {
+      ...C,
+      NB: 16,
+      NBP: 16,
+      NBP2: 32,
+      NCOLW: 1,
+      NCOL: 32,
+      NBATCH: 4,
+      RH: 64,
+      NS: 8,
+      NA: 1,
+      NAP: 1,
+      NL: 4,
+      NLP: 4,
+      ND: 4,
+      NDP: 4,
+      NDA: 4,
+      JDIM: 12,
+      MAXLP: 4,
+      MAXPATH: 4,
+      JM: 3,
+      MAXP: 64,
+      MAXC: 64,
+      MAXU: 32,
+      UH: 64,
+      WH: 64,
+      AH: 64,
+      PWG: 64,
+      CSB: 64,
+      MO: 20,
+      PO: 19,
+      FMO: 23,
+      TO: 23,
+      EO: 23,
+      CO: 23,
+      COMPL: 1,
+      HERTZ: 1,
+      F_CONTACT_HERTZ: 30,
+      DIFF_TAPE: 1,
+      DDIFF: 25,
+      DHDR: 34,
+      DPS: 58,
+      MAXDENSE: 16,
+      NLOOP: 1,
+      NMIMIC: 1,
+      DIRECT_CLOSURE: 0,
+      SF_BODY: 0,
+      SF_SHAPE: 16,
+      SF_HAABB: 32,
+      SF_VERTS: 40,
+      SF_FPLANE: 48,
+      SF_LINK: 56,
+      SF_DOF: 80,
+      SF_PATH: 100,
+      SF_LOOP: 104,
+      SF_MIMIC: 110,
+      SF_CTRL: 112,
+      SU_HULL: 0,
+      SU_FACE: 4,
+      SU_FV: 8,
+      SU_ART: 12,
+      SU_LINK: 16,
+      SU_ACON: 20,
+      P_BODY: 0,
+      P_SHAPE: 32,
+      P_PREV: 48,
+      S_META: 0,
+      S_KEY: 16,
+      S_UKEY: 32,
+      S_USIZE: 48,
+      S_USTART: 64,
+      S_UCOL: 80,
+      S_RCON: 96,
+      S_RUNIT: 112,
+      S_CSLOT: 128,
+      S_CLOCAL: 144,
+      S_PCOL: 160,
+      S_CSTART: 176,
+      S_PORD: 192,
+      S_OVF: 208,
+      S_SHCNT: 224,
+      S_UWORK: 240,
+      S_LEAD: 256,
+      S_ULAST: 272,
+      A_Q: 0,
+      A_QD: 4,
+      A_QDH: 8,
+      A_INT: 12,
+      A_TGT: 16,
+      A_TGTV: 20,
+      A_LIM: 24,
+      A_DRV: 32,
+      A_JFL: 36,
+      A_JF: 40,
+      A_BF: 44,
+      A_SLP: 172,
+      A_LG: 240,
+      A_VLG: 244,
+      A_AVL: 344,
+      A_RL: 345,
+      A_RLN: 349,
+      A_HINV: 350,
+      A_FRIC: 354,
+      A_DENSE: 358,
+      A_LINK: 1300,
+      JT_PRISMATIC: 0,
+      JT_REVOLUTE: 1,
+      JT_BALL: 2,
+      JT_FREE: 4,
+      JT_D6: 6,
+      FRICTION_COMBINE: 0,
+      RESTITUTION_COMBINE: 0,
+      F_CFM: 1e-6,
+      F_OMEGA: 1,
+      F_SPEC: 1,
+      F_GAP_GATE: 1e30,
+      F_FGAP: 1e30,
+      F_FSCALE: 1,
+      F_REST_SPEED: 0.5,
+      F_ANCHOR_BETA: 0,
+      F_BP_CELL: 0.06,
+      F_VLIM_FRAC: 0,
+      F_JL_GAP: 0.05,
+      F_JL_SPEED: 2,
+      PATCH: 0,
+      EXTRA: 0,
+      SHARED: 0,
+      FSHARED: 0,
+      REST: 0,
+      SLEEP: 0,
+      TORS: 0,
+      ANG: 0,
+      ANG_ART: 0,
+      FMODE: 0,
+      VLIM_ON: 0,
+      VLIM_FREE: 0,
+      LONGEST_FIRST: 0,
+      SG: 0,
+      SG32: 0,
+      FUSE_VLIM: 1,
+      DRIVE_ROWS: 0,
+      JFL: 0,
+      TGT_HELD: 0,
+      NEST: 0,
+    };
+    assertCleanWGSL(prepareWGSL(prepCfg));
+    for (const st of prepareSplitStages(prepCfg)) assertCleanWGSL(st.code);
   });
 
   it('rejects incomplete backward passes on tape step, contact, active-row, articulated-contact, loop-closure, mimic, joint-limit, velocity-limit, and friction overflows', async () => {
@@ -1180,25 +1384,26 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     const simArtContact = makeMockSim(false, 0, 1, 0);
     await expect(Sim.prototype.backward.call(simArtContact, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/articulated bodies/i);
 
-    // Loop closures (dense NLOOP or direct NCLOS) must reject explicitly instead of returning unconstrained gradients.
-    const simLoop = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 1, NCLOS: 0 });
-    await expect(Sim.prototype.backward.call(simLoop, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/loop closures/i);
-    const simDirectClos = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 1 });
-    await expect(Sim.prototype.backward.call(simDirectClos, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/loop closures/i);
+    // Direct loop closures (NCLOS > 0 / DIRECT_CLOSURE == 1) must still reject explicitly.
+    const simDirectClos = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 1, DIRECT_CLOSURE: 1 });
+    await expect(Sim.prototype.backward.call(simDirectClos, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/direct loop closures/i);
 
-    // Active joint limit, velocity limit, joint friction, and mimic joints must reject explicitly.
-    const simJointLim = makeMockSim(false, 0, 0, 0, 1);
-    await expect(Sim.prototype.backward.call(simJointLim, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/active joint limits/i);
+    // Dense loop closures (NLOOP > 0), mimic joints, contact_hertz, drive_mode="scaled", and contact_compliance are now supported!
+    for (const cfg of [{ NLOOP: 1, NCLOS: 0, DIRECT_CLOSURE: 0 }, { NMIMIC: 1 }, { HERTZ: 1 }, { DRIVE_SCALED: 1 }]) {
+      const simSupported = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0, ...cfg });
+      const resSup = await Sim.prototype.backward.call(simSupported, { dJointQd: [1, 0, 0, 0] });
+      expect(resSup.steps).toBe(4);
+    }
+    const simCompliant = { ...makeMockSim(false, 0), solver: { contact_compliance: true } };
+    expect((await Sim.prototype.backward.call(simCompliant, { dJointQd: [1, 0, 0, 0] })).steps).toBe(4);
+
+    // Non-fused velocity limit rescaling, slipping load-dependent joint friction, and patch friction must still reject.
     const simVelLim = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0 }, 1, 0);
-    await expect(Sim.prototype.backward.call(simVelLim, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/active velocity limits/i);
+    await expect(Sim.prototype.backward.call(simVelLim, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/non-fused velocity limit/i);
     const simFric = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0 }, 0, 1);
-    await expect(Sim.prototype.backward.call(simFric, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/joint friction/i);
+    await expect(Sim.prototype.backward.call(simFric, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/load-dependent joint friction/i);
     const simPatch = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0 }, 0, 0, 1);
     await expect(Sim.prototype.backward.call(simPatch, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/friction_anchor_beta to 0/i);
-    const simMimic = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 1 });
-    await expect(Sim.prototype.backward.call(simMimic, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/mimic joints/i);
-    const simHertz = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0, HERTZ: 1 });
-    await expect(Sim.prototype.backward.call(simHertz, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/contact_hertz/i);
     for (const [flags, name] of [
       [{ VELITERS: 2 }, /velocity_iterations/],
       [{ HAS_CABLES: 1 }, /cables/],
@@ -1210,14 +1415,8 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
       const sim = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0, ...flags });
       await expect(Sim.prototype.backward.call(sim, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(name);
     }
-    const simCompliant = { ...makeMockSim(false, 0), solver: { contact_compliance: true } };
-    await expect(Sim.prototype.backward.call(simCompliant, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/contact_compliance/);
     const simBounce = { ...makeMockSim(false, 0, 0, 0, 0, { REST: 1 }), scene: { json: { fps: 60, shapes: [{ restitution: 0.5 }] } } };
     await expect(Sim.prototype.backward.call(simBounce, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/restitution/);
-    const simSelf = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0 }, 0, 0, 0, 1);
-    await expect(Sim.prototype.backward.call(simSelf, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/links of one articulation/);
-    const simScaled = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0, DRIVE_SCALED: 1 });
-    await expect(Sim.prototype.backward.call(simScaled, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/drive_mode="scaled"/i);
 
     // Unconstrained (or inactive-limit) rollout succeeds cleanly.
     const simOk = makeMockSim(false, 0, 0, 0, 0);
@@ -1309,5 +1508,391 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     const res = backwardStepCPU(tape, { dqd1: new Float64Array([1.0]) });
     expect(res.dtau[0]).toBeCloseTo(dt / 2.0, 10);
     expect(res.dqd0[0]).toBeCloseTo(1.0, 10);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. Parity Feature Analytic / Central-FD Verification
+//    (contact_hertz, contact_compliance, drive_mode="scaled", self-contact,
+//     active joint limits, velocity limits, joint friction, mimic joints)
+// ---------------------------------------------------------------------------
+
+describe('backward parity — exact FD verification of newly supported features', () => {
+  it('matches central FD for contact_hertz, contact_compliance, and combined Hertz + compliance', () => {
+    const dt = 0.01;
+    const massDiag = [2.0, 2.0, 2.0, 0.5, 0.5, 0.5];
+    const r = 0.5;
+    const J_n = [0, 0, 1, 0, 0, 0];
+
+    function forwardCompliantOrHertz(q0: number[], qd0: number[], tau: number[], cfg: { hertzBeta?: number; hertzW?: number; ke?: number; kd?: number }) {
+      const qdFree = qd0.map((v, i) => v + (dt * tau[i]) / massDiag[i]);
+      const phi = q0[2] - r;
+      const diag0 = 1 / massDiag[2];
+      let gam = 0;
+      let slope = (cfg.hertzBeta ?? 0.2) / dt;
+      let eff = 1 / diag0;
+      if ((cfg.ke ?? 0) > 0) {
+        const ce = phi <= 0 ? (cfg.kd ?? 0) : 0;
+        const den = dt * cfg.ke! + ce;
+        gam = 1 / (dt * den);
+        slope = cfg.ke! / den;
+        eff = 1 / (diag0 + gam);
+      }
+      const w = cfg.hertzW ?? 1.0;
+      const diagN = 1 / eff;
+      const regN = gam + diagN * (1 / w - 1);
+      const biasN = slope * phi;
+      // Fixed point of solve.js: (J qd1 + biasN + regN * lambdaN) = 0 with qd1 = qdFree + diag0 * lambdaN
+      const lambdaN = Math.max(0, -(qdFree[2] + biasN) / (diag0 + regN));
+      const qd1 = Float64Array.from(qdFree);
+      qd1[2] += diag0 * lambdaN;
+      const q1 = Float64Array.from(q0, (v, i) => v + dt * qd1[i]);
+      const tape = createStepTape({
+        dt,
+        nDofs: 6,
+        massDiag,
+        q0,
+        qd0,
+        qdFree,
+        q1,
+        qd1,
+        tau,
+        contacts: [
+          {
+            normal: [0, 0, 1],
+            J_n,
+            lambdaN,
+            mu: 0,
+            biasN,
+            regN,
+            diagN: diag0,
+            dbDq0N: [0, 0, slope, 0, 0, 0],
+          },
+        ],
+      });
+      return { q1, qd1, lambdaN, tape };
+    }
+
+    const q0 = [0.1, -0.2, 0.47, 0, 0, 0];
+    const qd0 = [0.2, -0.3, -1.2, 0.1, -0.1, 0.05];
+    const tau = [0.3, -0.2, -19.62, 0.05, -0.05, 0.02];
+    const wQ = [0.4, -0.3, 1.5, 0.1, -0.2, 0.3];
+    const wQd = [-0.2, 0.5, 1.2, -0.1, 0.2, -0.1];
+    const eps = 1e-6;
+
+    for (const cfg of [
+      { hertzBeta: 0.35, hertzW: 0.72 }, // contact_hertz only
+      { ke: 5000, kd: 40 }, // contact_compliance only
+      { hertzBeta: 0.35, hertzW: 0.8, ke: 4000, kd: 30 }, // combined Hertz + compliance
+    ]) {
+      const fwd = forwardCompliantOrHertz(q0, qd0, tau, cfg);
+      expect(fwd.lambdaN).toBeGreaterThan(0);
+      const bw = backwardStepCPU(fwd.tape, { dq1: wQ, dqd1: wQd });
+      const loss = (q: number[], v: number[], f: number[]) => {
+        const o = forwardCompliantOrHertz(q, v, f, cfg);
+        let L = 0;
+        for (let i = 0; i < 6; i++) L += wQ[i] * o.q1[i] + wQd[i] * o.qd1[i];
+        return L;
+      };
+      for (const i of [0, 2]) {
+        const qp = [...q0];
+        qp[i] += eps;
+        const qm = [...q0];
+        qm[i] -= eps;
+        expect(relErr(bw.dq0[i], (loss(qp, qd0, tau) - loss(qm, qd0, tau)) / (2 * eps))).toBeLessThan(1e-5);
+
+        const vp = [...qd0];
+        vp[i] += eps;
+        const vm = [...qd0];
+        vm[i] -= eps;
+        expect(relErr(bw.dqd0[i], (loss(q0, vp, tau) - loss(q0, vm, tau)) / (2 * eps))).toBeLessThan(1e-5);
+
+        const tp = [...tau];
+        tp[i] += eps;
+        const tm = [...tau];
+        tm[i] -= eps;
+        expect(relErr(bw.dtau[i], (loss(q0, qd0, tp) - loss(q0, qd0, tm)) / (2 * eps))).toBeLessThan(1e-5);
+      }
+    }
+  });
+
+  it('matches central FD for drive_mode="scaled" in both unsaturated and effort-saturated regimes', () => {
+    const dt = 0.015;
+    const M = [1.4, 0.35, 0.35, 0.9]; // coupled 2-DOF mass matrix
+    const kp = [80, 120];
+    const kd = [4.0, 6.0];
+    const effortLimit = [50, 8.0]; // DOF 0 unsaturated, DOF 1 saturated!
+
+    function forwardScaledDrive(q0: number[], qd0: number[], tau: number[], targetQ: number[], targetQd: number[]) {
+      const H = Float64Array.from(M);
+      const rhs = new Float64Array(2);
+      for (let d = 0; d < 2; d++) {
+        const driveK = dt * dt * kp[d] + dt * kd[d];
+        let u0 = kp[d] * (targetQ[d] - q0[d] - dt * qd0[d]) + kd[d] * (targetQd[d] - qd0[d]);
+        let scaledK = driveK;
+        if (effortLimit[d] > 0 && Math.abs(u0) > effortLimit[d]) {
+          scaledK *= effortLimit[d] / Math.abs(u0);
+          u0 = Math.sign(u0) * effortLimit[d];
+        }
+        H[d * 2 + d] += scaledK;
+        // Forward ABA equation: H * (qd1 - qd0) = dt * (tau + u0)
+        rhs[d] = dt * (tau[d] + u0);
+      }
+      const dqVel = solveSPD(H, rhs, 2);
+      const qd1 = new Float64Array([qd0[0] + dqVel[0], qd0[1] + dqVel[1]]);
+      const q1 = new Float64Array([q0[0] + dt * qd1[0], q0[1] + dt * qd1[1]]);
+      const tape = createStepTape({
+        dt,
+        nDofs: 2,
+        M,
+        q0,
+        qd0,
+        qdFree: qd1,
+        q1,
+        qd1,
+        kp,
+        kd,
+        targetQ,
+        targetQd,
+        effortLimit,
+        tau,
+        pdMode: 'scaled',
+      });
+      return { q1, qd1, tape };
+    }
+
+    const q0 = [0.2, -0.3];
+    const qd0 = [0.5, -0.4];
+    const tau = [1.2, -0.9];
+    const targetQ = [0.35, 0.8]; // DOF 1: u0 ~ 120*(1.1) + 6*(0.7) >> 8.0 => saturated!
+    const targetQd = [0.1, 0.3];
+    const wQ = [0.8, -1.1];
+    const wQd = [-0.6, 0.9];
+
+    const fwd = forwardScaledDrive(q0, qd0, tau, targetQ, targetQd);
+    const bw = backwardStepCPU(fwd.tape, { dq1: wQ, dqd1: wQd });
+    const loss = (q: number[], v: number[], f: number[], tq: number[], tv: number[]) => {
+      const o = forwardScaledDrive(q, v, f, tq, tv);
+      return wQ[0] * o.q1[0] + wQ[1] * o.q1[1] + wQd[0] * o.qd1[0] + wQd[1] * o.qd1[1];
+    };
+
+    const eps = 1e-6;
+    for (let i = 0; i < 2; i++) {
+      const p1 = [...q0];
+      p1[i] += eps;
+      const p2 = [...q0];
+      p2[i] -= eps;
+      expect(relErr(bw.dq0[i], (loss(p1, qd0, tau, targetQ, targetQd) - loss(p2, qd0, tau, targetQ, targetQd)) / (2 * eps))).toBeLessThan(1e-5);
+
+      const v1 = [...qd0];
+      v1[i] += eps;
+      const v2 = [...qd0];
+      v2[i] -= eps;
+      expect(relErr(bw.dqd0[i], (loss(q0, v1, tau, targetQ, targetQd) - loss(q0, v2, tau, targetQ, targetQd)) / (2 * eps))).toBeLessThan(1e-5);
+
+      const f1 = [...tau];
+      f1[i] += eps;
+      const f2 = [...tau];
+      f2[i] -= eps;
+      expect(relErr(bw.dtau[i], (loss(q0, qd0, f1, targetQ, targetQd) - loss(q0, qd0, f2, targetQ, targetQd)) / (2 * eps))).toBeLessThan(1e-5);
+
+      const tq1 = [...targetQ];
+      tq1[i] += eps;
+      const tq2 = [...targetQ];
+      tq2[i] -= eps;
+      expect(relErr(bw.dTargetQ[i], (loss(q0, qd0, tau, tq1, targetQd) - loss(q0, qd0, tau, tq2, targetQd)) / (2 * eps))).toBeLessThan(1e-5);
+
+      const tv1 = [...targetQd];
+      tv1[i] += eps;
+      const tv2 = [...targetQd];
+      tv2[i] -= eps;
+      expect(relErr(bw.dTargetQd[i], (loss(q0, qd0, tau, targetQ, tv1) - loss(q0, qd0, tau, targetQ, tv2)) / (2 * eps))).toBeLessThan(1e-5);
+    }
+  });
+
+  it('matches central FD for self-contact (J_B - J_A), active joint limits, velocity limits, sticking/slipping joint friction, and mimic joints', () => {
+    const dt = 0.01;
+    // Coupled 3-DOF articulation mass matrix
+    const M = [2.0, 0.4, 0.1, 0.4, 1.5, 0.3, 0.1, 0.3, 1.1];
+    const eps = 1e-5;
+    function testCoupledConstraints(
+      name: string,
+      forwardFn: (q0: number[], qd0: number[], tau: number[]) => { q1: Float64Array; qd1: Float64Array; tape: ReturnType<typeof createStepTape> },
+      q0: number[],
+      qd0: number[],
+      tau: number[],
+    ) {
+      const wQ = [0.7, -0.5, 1.1];
+      const wQd = [-0.4, 0.9, 0.6];
+      const fwd = forwardFn(q0, qd0, tau);
+      const bw = backwardStepCPU(fwd.tape, { dq1: wQ, dqd1: wQd });
+      const loss = (q: number[], v: number[], f: number[]) => {
+        const o = forwardFn(q, v, f);
+        let L = 0;
+        for (let i = 0; i < 3; i++) L += wQ[i] * o.q1[i] + wQd[i] * o.qd1[i];
+        return L;
+      };
+      for (let i = 0; i < 3; i++) {
+        const qp = [...q0];
+        qp[i] += eps;
+        const qm = [...q0];
+        qm[i] -= eps;
+        expect(relErr(bw.dq0[i], (loss(qp, qd0, tau) - loss(qm, qd0, tau)) / (2 * eps)), `${name} dq0[${i}]`).toBeLessThan(1e-5);
+
+        const vp = [...qd0];
+        vp[i] += eps;
+        const vm = [...qd0];
+        vm[i] -= eps;
+        expect(relErr(bw.dqd0[i], (loss(q0, vp, tau) - loss(q0, vm, tau)) / (2 * eps)), `${name} dqd0[${i}]`).toBeLessThan(1e-5);
+
+        const tp = [...tau];
+        tp[i] += eps;
+        const tm = [...tau];
+        tm[i] -= eps;
+        expect(relErr(bw.dtau[i], (loss(q0, qd0, tp) - loss(q0, qd0, tm)) / (2 * eps), 1e-4), `${name} dtau[${i}]`).toBeLessThan(1e-5);
+      }
+    }
+
+    // 1. Self-contact between two links of the same articulation: J = J_B - J_A
+    testCoupledConstraints(
+      'self-contact',
+      (q0, qd0, tau) => {
+        const rhsFree = new Float64Array(3);
+        for (let i = 0; i < 3; i++) {
+          let s = dt * tau[i];
+          for (let j = 0; j < 3; j++) s += M[i * 3 + j] * qd0[j];
+          rhsFree[i] = s;
+        }
+        const qdFree = solveSPD(M, rhsFree, 3);
+        const JA = [1.0, 0.0, 0.0];
+        const JB = [1.0, 0.6, -0.8];
+        const Jn = [JB[0] - JA[0], JB[1] - JA[1], JB[2] - JA[2]]; // [0, 0.6, -0.8]
+        const Yn = solveSPD(M, Jn, 3);
+        const g = Jn[0] * Yn[0] + Jn[1] * Yn[1] + Jn[2] * Yn[2];
+        const beta = 0.25;
+        const phi = Jn[0] * q0[0] + Jn[1] * q0[1] + Jn[2] * q0[2];
+        const biasN = (beta / dt) * phi;
+        const jv = Jn[0] * qdFree[0] + Jn[1] * qdFree[1] + Jn[2] * qdFree[2];
+        const lambdaN = Math.max(0, -(jv + biasN) / g);
+        const qd1 = Float64Array.from(qdFree, (v, i) => v + Yn[i] * lambdaN);
+        const q1 = Float64Array.from(q0, (v, i) => v + dt * qd1[i]);
+        const tape = createStepTape({
+          dt,
+          nDofs: 3,
+          M,
+          q0,
+          qd0,
+          qdFree,
+          q1,
+          qd1,
+          tau,
+          contacts: [{ J_n: Jn, lambdaN, mu: 0, biasN, dbDq0N: Jn.map((v) => (beta / dt) * v) }],
+        });
+        return { q1, qd1, tape };
+      },
+      [0.1, -0.2, 0.15],
+      [0.3, -1.5, 1.2],
+      [0.5, -2.0, 1.5],
+    );
+
+    // 2. Active joint limit (upper limit on DOF 1, sg = -1) + mimic joint (DOF 2 = 0.5 * DOF 0 + 0.1)
+    testCoupledConstraints(
+      'joint-limit+mimic',
+      (q0, qd0, tau) => {
+        const rhsFree = new Float64Array(3);
+        for (let i = 0; i < 3; i++) {
+          let s = dt * tau[i];
+          for (let j = 0; j < 3; j++) s += M[i * 3 + j] * qd0[j];
+          rhsFree[i] = s;
+        }
+        const qdFree = solveSPD(M, rhsFree, 3);
+        const beta = 0.2;
+        // Row 0: upper joint limit on DOF 1 (q1 <= 0.5, currently at q0[1] = 0.55 => gap = -0.05 < 0)
+        const J0 = [0, -1, 0];
+        const b0 = (beta / dt) * (0.5 - q0[1]);
+        const db0 = [0, -beta / dt, 0];
+        // Row 1: mimic joint q2 - 0.5 * q0 - 0.1 = 0
+        const J1 = [-0.5, 0, 1.0];
+        const b1 = (beta / dt) * (q0[2] - 0.5 * q0[0] - 0.1);
+        const db1 = [(-0.5 * beta) / dt, 0, beta / dt];
+        const Y0 = solveSPD(M, J0, 3);
+        const Y1 = solveSPD(M, J1, 3);
+        const G = [
+          J0[0] * Y0[0] + J0[1] * Y0[1] + J0[2] * Y0[2],
+          J0[0] * Y1[0] + J0[1] * Y1[1] + J0[2] * Y1[2],
+          J1[0] * Y0[0] + J1[1] * Y0[1] + J1[2] * Y0[2],
+          J1[0] * Y1[0] + J1[1] * Y1[1] + J1[2] * Y1[2],
+        ];
+        const rhsC = [-(J0[0] * qdFree[0] + J0[1] * qdFree[1] + J0[2] * qdFree[2] + b0), -(J1[0] * qdFree[0] + J1[1] * qdFree[1] + J1[2] * qdFree[2] + b1)];
+        const lam = solveSPD(G, rhsC, 2);
+        expect(lam[0]).toBeGreaterThan(0);
+        const qd1 = Float64Array.from(qdFree, (v, i) => v + Y0[i] * lam[0] + Y1[i] * lam[1]);
+        const q1 = Float64Array.from(q0, (v, i) => v + dt * qd1[i]);
+        const tape = createStepTape({
+          dt,
+          nDofs: 3,
+          M,
+          q0,
+          qd0,
+          qdFree,
+          q1,
+          qd1,
+          tau,
+          closures: [
+            { J: J0, lambda: lam[0], bias: b0, dbDq0: db0 },
+            { J: J1, lambda: lam[1], bias: b1, dbDq0: db1 },
+          ],
+        });
+        return { q1, qd1, tape };
+      },
+      [0.2, 0.55, 0.18],
+      [0.4, 2.0, -0.3],
+      [0.6, 5.0, -0.5],
+    );
+
+    // 3. Active velocity limit (DOF 0 clamped to vMax = 1.0) + sticking joint friction (DOF 1 -> qd1[1] = 0)
+    //    + slipping joint friction (DOF 2 -> constant impulse -fr * dt, zero Jacobian row)
+    testCoupledConstraints(
+      'vlim+sticking-and-slipping-fric',
+      (q0, qd0, tau) => {
+        const slipForce = 1.5; // constant slipping friction opposing positive motion on DOF 2
+        const rhsFree = new Float64Array(3);
+        for (let i = 0; i < 3; i++) {
+          let s = dt * (tau[i] - (i === 2 ? slipForce : 0));
+          for (let j = 0; j < 3; j++) s += M[i * 3 + j] * qd0[j];
+          rhsFree[i] = s;
+        }
+        const qdFree = solveSPD(M, rhsFree, 3);
+        const vMax = 1.0;
+        const J0 = [1, 0, 0]; // vlim: qd1[0] - vMax = 0
+        const J1 = [0, 1, 0]; // sticking friction: qd1[1] = 0
+        const Y0 = solveSPD(M, J0, 3);
+        const Y1 = solveSPD(M, J1, 3);
+        const G = [Y0[0], Y1[0], Y0[1], Y1[1]];
+        const rhsC = [-(qdFree[0] - vMax), -qdFree[1]];
+        const lam = solveSPD(G, rhsC, 2);
+        const qd1 = Float64Array.from(qdFree, (v, i) => v + Y0[i] * lam[0] + Y1[i] * lam[1]);
+        const q1 = Float64Array.from(q0, (v, i) => v + dt * qd1[i]);
+        const tape = createStepTape({
+          dt,
+          nDofs: 3,
+          M,
+          q0,
+          qd0,
+          qdFree,
+          q1,
+          qd1,
+          tau,
+          closures: [
+            { J: J0, lambda: lam[0], bias: -vMax },
+            { J: J1, lambda: lam[1], bias: 0 },
+          ],
+        });
+        return { q1, qd1, tape };
+      },
+      [0.1, -0.2, 0.3],
+      [2.5, 0.05, 3.0],
+      [3.0, 0.2, 4.0],
+    );
   });
 });
