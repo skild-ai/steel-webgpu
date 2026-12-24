@@ -732,3 +732,44 @@ describe('Sim GPU pinch_blocks wiring and incompatibility guards', () => {
     expect(sim.pinchStatus.downgrades[0]).toContain('pinchBlocks:');
   });
 });
+
+describe('loop closures packed by Sim', () => {
+  const loopScene = (add: (b: SceneBuilder, tip: number) => void) => {
+    const b = new SceneBuilder();
+    const arm = b.addBody({ mass: 1 });
+    b.addJointRevolute(-1, arm, { axis: [0, 1, 0] });
+    const tip = b.addBody({ mass: 1 });
+    b.addJointRevolute(arm, tip, { axis: [0, 1, 0] });
+    add(b, tip);
+    return b.finalize();
+  };
+
+  test('a distance loop is a rigid rod or an error, never a silent substitute', () => {
+    const { device } = createMockDevice();
+    const make = (minDistance: number, maxDistance: number, direct_loop_closure: boolean) =>
+      new Sim(
+        device,
+        loopScene((b, tip) => b.addJointDistance(-1, tip, { minDistance, maxDistance })),
+        { solver: { direct_loop_closure } },
+      );
+    expect(() => make(1, 1, true)).not.toThrow();
+    expect(() => make(0.2, 1, true)).toThrow(/equal positive minDistance and maxDistance/);
+    expect(() => make(-1, 1, true)).toThrow(/equal positive minDistance and maxDistance/);
+    expect(() => make(1, 1, false)).toThrow(/need direct_loop_closure/);
+  });
+
+  test('a damped ball loop takes a second dense slot that carries its inertia and damping', () => {
+    const { device } = createMockDevice();
+    const loop = (extra: object) => {
+      const sim = new Sim(
+        device,
+        loopScene((b, tip) => b.addLoopClosure({ type: 'ball', parent: -1, child: tip, ...extra })),
+        { solver: { direct_loop_closure: false } },
+      ) as any;
+      const o = sim.layout.SF.SF_LOOP * 4;
+      return [sim.statF[o + 3], sim.statF[o + 7], sim.statF[o + 11]];
+    };
+    expect(loop({})).toEqual([0, 0, 0]);
+    expect(loop({ relativeInertia: 0.5, relativeDamping: 0.25 })).toEqual([4, 0.5, 0.25]);
+  });
+});

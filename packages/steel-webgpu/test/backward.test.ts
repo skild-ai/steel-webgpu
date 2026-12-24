@@ -1097,6 +1097,8 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     expect(capture).toContain('TAPE_ROW_MIMIC');
     expect(capture).toContain('TAPE_ROW_LOOP_POS');
     expect(capture).toContain('TAPE_ROW_LOOP_ANG');
+    expect(capture).toContain('TAPE_ROW_LOOP_SLIDE');
+    expect(capture).toContain('TAPE_ROW_LOOP_HINGE');
     // Pre-clamp contact overflow, articulated-contact, non-fused vlim, and slipping JFL rejection
     expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 2u]');
     expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 1u] = 1.0;');

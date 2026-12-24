@@ -1916,7 +1916,8 @@ fn art_dense(a: u32, mode: u32, lane: u32, it: u32, ph: u32) -> bool {
         for (var k = k0; k < ai.w; k += ks) { part += art[jo + r * NDA + k] * aqd[ai.z + k]; }
         let jv = lane_sum(part);
         let rhs = select(select(select(art[o + 23u], art[o + 22u], r == 1u), art[o + 4u], r == 0u), 0.0, vpass);
-        let dl = -F_OMEGA * (jv + rhs) * art[o + 5u + r];
+        // art[o + 1u]: compliance of a damped ball loop's angular rows, zero for rigid rows.
+        let dl = -F_OMEGA * (jv + rhs + art[o + 1u] * nlam[r]) * art[o + 5u + r];
         nlam[r] += dl;
         for (var k = k0; k < ai.w; k += ks) {
           let dq = art[yo + r * NDA + k] * dl;
@@ -2071,7 +2072,7 @@ ${hasVpass ? '        if (vpass) { pd = P.dt * art[A_SNAP + NB * 8u + d]; }\n' :
           ${hasPrepAmort ? 'let p = p0 + vec3f(dof_moved(d), dof_moved(d + 1u), dof_moved(d + 2u));' : 'let p = p0;'}
           let dist = length(p);
           let dir = select(vec3f(1.0, 0.0, 0.0), p / dist, dist > 1e-7);
-          let has_bound = select(lim.y < 1e5, lim.x > -1e5, side == 0u);
+          let has_bound = select((lim.y < 1e5), (lim.x > -1e5), side == 0u);
           if (has_bound) {
             let sg = select(-1.0, 1.0, side == 0u);
             let gap = select(lim.y - dist, dist - lim.x, side == 0u);
@@ -2664,6 +2665,8 @@ ${
       let nb = u32(art[o + 21u]);
       if (nb > 0u) {
         // Bilateral rows: the error moves by dt * J v, so its bias moves by beta * J v.
+        // Compliant (damped) rows hold no position error.
+        if (art[o + 1u] > 0.0) { continue; }
         for (var r = 0u; r < nb; r++) {
           var jv = 0.0;
           for (var k = 0u; k < ai.w; k++) { jv += art[o + DHDR + r * NDA + k] * ${hasVpass ? 'art[A_SNAP + NB * 8u + ai.z + k]' : 'aqd[ai.z + k]'}; }

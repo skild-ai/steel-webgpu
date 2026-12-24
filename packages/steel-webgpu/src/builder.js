@@ -741,7 +741,11 @@ export class SceneBuilder {
       const scalar = j.type === JT.REVOLUTE || j.type === JT.PRISMATIC || j.type === JT.D6;
       let q = [];
       if (j.type === JT.FREE) q = [...this.bodies[j.child].xform];
-      else if (j.type === JT.DISTANCE) q = j.q ? [...j.q] : (j.parent < 0 ? [...this.bodies[j.child].xform] : [0, 0, 0, 0, 0, 0, 1]);
+      else if (j.type === JT.DISTANCE) {
+        // Without q, the joint starts where the two bodies were placed.
+        const Xwp = j.parent >= 0 ? this.bodies[j.parent].xform : IDENTITY;
+        q = j.q ? [...j.q] : tmul(tinv(tmul(Xwp, j.Xp)), tmul(this.bodies[j.child].xform, j.Xc));
+      }
       else if (j.type === JT.BALL) q = j.q ?? [0, 0, 0, 1];
       else if (scalar) q = [j.q ?? 0].flat().concat(new Array(ndof).fill(0)).slice(0, ndof);
       J.type.push(j.type); J.parent.push(j.parent); J.child.push(j.child);
@@ -749,7 +753,10 @@ export class SceneBuilder {
       J.dof_dim.push([j.linear, ndof - j.linear]);
       J.q.push(...q); J.target_q.push(...(scalar ? j.dofs.map((d) => d.targetPos) : q.map(() => 0)));
       J.q_start.push(J.q.length);
-      J.qd.push(...(j.type === JT.FREE || (j.type === JT.DISTANCE && j.parent < 0) ? this.bodies[j.child].twist : new Array(ndof).fill(0)));
+      const twist = this.bodies[j.child].twist, toJoint = qconj(j.Xp.slice(3));
+      if (j.type === JT.FREE) J.qd.push(...twist);
+      else if (j.type === JT.DISTANCE && j.parent < 0) J.qd.push(...qrot(toJoint, twist.slice(0, 3)), ...qrot(toJoint, twist.slice(3)));
+      else J.qd.push(...new Array(ndof).fill(0));
       j.axes.forEach((ax, a) => {
         const d = j.dofs[a];
         J.axis.push(ax); J.armature.push(d.armature); J.ke.push(d.targetKe); J.kd.push(d.targetKd);

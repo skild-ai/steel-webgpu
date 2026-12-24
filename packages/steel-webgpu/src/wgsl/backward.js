@@ -127,6 +127,8 @@ const TAPE_ROW_FREE_VLIM: u32 = 10u;
 const TAPE_ROW_MIMIC: u32 = 11u;
 const TAPE_ROW_LOOP_POS: u32 = 12u;
 const TAPE_ROW_LOOP_ANG: u32 = 13u;
+const TAPE_ROW_LOOP_SLIDE: u32 = 14u;  // across a slide axis carried by the parent
+const TAPE_ROW_LOOP_HINGE: u32 = 15u;  // across a hinge axis carried by the parent
 
 fn tape_step_fbase(step: u32) -> u32 {
   return min(step, TAPE_MAX_STEPS - 1u) * TAPE_STEP_FLOATS;
@@ -591,37 +593,34 @@ fn tape_capture_extra() {
       tape_put_extra_row(step, rBase + 1u, maxCapRows, t1Dir, 0.0, rA, diagT1, rB, lambdaT1, mu, 0.0, 0.0, 0.0, armA, armB, bodyAPlus1, bodyBPlus1, TAPE_ROW_T1, tClass, rBase);
       tape_put_extra_row(step, rBase + 2u, maxCapRows, t2Dir, 0.0, rA, diagT2, rB, lambdaT2, mu, 0.0, 0.0, 0.0, armA, armB, bodyAPlus1, bodyBPlus1, TAPE_ROW_T2, tClass, rBase);
       cur += 3u;
-    } else if (nb == 3u) {
-      // Loop closure positional bilateral rows (ex, ey, ez)
+    } else if (nb >= 2u) {
+      // Loop closure rows; prepare stores their kind in DDIFF + 8.
       let bodyAPlus1 = u32(round(art[o + DDIFF + 0u]));
       let bodyBPlus1 = u32(round(art[o + DDIFF + 1u]));
-      let rA = vec3f(art[o + DDIFF + 2u], art[o + DDIFF + 3u], art[o + DDIFF + 4u]);
-      let rB = vec3f(art[o + DDIFF + 5u], art[o + DDIFF + 6u], art[o + DDIFF + 7u]);
+      let m0 = vec3f(art[o + DDIFF + 2u], art[o + DDIFF + 3u], art[o + DDIFF + 4u]);
+      let m1 = vec3f(art[o + DDIFF + 5u], art[o + DDIFF + 6u], art[o + DDIFF + 7u]);
+      let kind = u32(round(art[o + DDIFF + 8u]));
       let bias3 = vec3f(art[o + 4u], art[o + 22u], art[o + 23u]);
-      let diff = select(vec3f(0.0), bias3 * (P.dt / P.beta), P.beta > 1e-9);
-      let armA = rA - 0.5 * diff;
-      let armB = rB + 0.5 * diff;
-      let slope = P.beta / P.dt;
-      for (var r = 0u; r < 3u; r = r + 1u) {
+      let soft = art[o + 1u];
+      let slope = select(P.beta / P.dt, 0.0, soft > 0.0);
+      let angular = kind >= 2u;
+      var gap = select(vec3f(0.0), bias3 * (P.dt / P.beta), P.beta > 1e-9);
+      if (kind == 1u) { gap = vec3f(art[o + 18u], art[o + 19u], art[o + 20u]); }
+      let rA = select(m0, vec3f(0.0), angular);
+      let rB = select(m1, vec3f(0.0), angular);
+      let armA = select(m0 - 0.5 * gap, vec3f(0.0), angular);
+      let armB = select(m1 + 0.5 * gap, vec3f(0.0), angular);
+      var rType = TAPE_ROW_LOOP_POS;
+      if (kind == 1u) { rType = TAPE_ROW_LOOP_SLIDE; }
+      if (kind == 2u) { rType = TAPE_ROW_LOOP_HINGE; }
+      if (kind == 3u) { rType = TAPE_ROW_LOOP_ANG; }
+      for (var r = 0u; r < nb; r = r + 1u) {
         var dir = vec3f(0.0); dir[r] = 1.0;
+        if (kind == 1u) { let e = o + 12u + 3u * r; dir = vec3f(art[e], art[e + 1u], art[e + 2u]); }
+        if (kind == 2u) { dir = select(m1, m0, r == 0u); }
         let eff = art[o + 5u + r];
-        let diag = select(1.0 / eff, 1.0, eff <= 1e-12);
-        tape_put_extra_row(step, cur, maxCapRows, dir, bias3[r], rA, diag, rB, art[o + 9u + r], 0.0, 0.0, slope, 0.0, armA, armB, bodyAPlus1, bodyBPlus1, TAPE_ROW_LOOP_POS, TAPE_CLASS_BILATERAL, cur);
-        cur += 1u;
-      }
-    } else if (nb == 2u) {
-      // Revolute loop closure angular bilateral rows (e1, e2)
-      let bodyAPlus1 = u32(round(art[o + DDIFF + 0u]));
-      let bodyBPlus1 = u32(round(art[o + DDIFF + 1u]));
-      let e1 = vec3f(art[o + DDIFF + 2u], art[o + DDIFF + 3u], art[o + DDIFF + 4u]);
-      let e2 = vec3f(art[o + DDIFF + 5u], art[o + DDIFF + 6u], art[o + DDIFF + 7u]);
-      let slope = P.beta / P.dt;
-      for (var r = 0u; r < 2u; r = r + 1u) {
-        let dir = select(e2, e1, r == 0u);
-        let bias = select(art[o + 22u], art[o + 4u], r == 0u);
-        let eff = art[o + 5u + r];
-        let diag = select(1.0 / eff, 1.0, eff <= 1e-12);
-        tape_put_extra_row(step, cur, maxCapRows, dir, bias, vec3f(0.0), diag, vec3f(0.0), art[o + 9u + r], 0.0, 0.0, slope, 1.0, vec3f(0.0), vec3f(0.0), bodyAPlus1, bodyBPlus1, TAPE_ROW_LOOP_ANG, TAPE_CLASS_BILATERAL, cur);
+        let diag = select(1.0 / eff - soft, 1.0, eff <= 1e-12);
+        tape_put_extra_row(step, cur, maxCapRows, dir, bias3[r], rA, diag, rB, art[o + 9u + r], 0.0, soft, slope, select(0.0, 1.0, angular), armA, armB, bodyAPlus1, bodyBPlus1, rType, TAPE_CLASS_BILATERAL, cur);
         cur += 1u;
       }
     } else if (nb == 1u) {
@@ -648,13 +647,22 @@ fn tape_capture_extra() {
     let lam1 = art[A_LIM + 2u * d + 1u];
     let locked = lim.z > 0.5 && lim.y <= lim.x;
     if (locked || lam0 > F_TAPE_ACTIVE_EPS || lam1 > F_TAPE_ACTIVE_EPS) {
-      let q0 = tapeF[tape_dof_offset(step, d) + 0u];
+      var q0 = tapeF[tape_dof_offset(step, d) + 0u];
+      // A distance joint limits the length of its three linear coordinates, along their direction.
+      let radial = u32(statF[SF_LINK + u32(lim.w) * 6u].x) == JT_DISTANCE;
+      var dir = vec3f(1.0, 0.0, 0.0);
+      if (radial) {
+        let p = vec3f(q0, tapeF[tape_dof_offset(step, d + 1u)], tapeF[tape_dof_offset(step, d + 2u)]);
+        q0 = length(p);
+        if (q0 > 1e-7) { dir = p / q0; }
+      }
       var sg = 1.0;
       var gap = q0 - lim.x;
       var lam = lam0;
       var slope = 1.0 / P.dt;
       if (locked) {
         let negGap = -abs(gap);
+        lam = lam0 - lam1;
         slope = select(select(P.beta / P.dt, 0.0, P.beta * negGap / P.dt <= -P.max_depen), 1.0 / P.dt, abs(gap) < 1e-9);
       } else if (lam0 >= lam1) {
         sg = 1.0; gap = q0 - lim.x; lam = lam0;
@@ -663,7 +671,7 @@ fn tape_capture_extra() {
         sg = -1.0; gap = lim.y - q0; lam = lam1;
         slope = select(select(P.beta / P.dt, 0.0, P.beta * gap / P.dt <= -P.max_depen), 1.0 / P.dt, gap >= 0.0);
       }
-      tape_put_extra_row(step, cur, maxCapRows, vec3f(sg, 0.0, 0.0), 0.0, vec3f(0.0), diag, vec3f(0.0), lam, 0.0, 0.0, slope, 0.0, vec3f(0.0), vec3f(0.0), 0u, 0u, TAPE_ROW_DOF_LIM, TAPE_CLASS_BILATERAL, d);
+      tape_put_extra_row(step, cur, maxCapRows, sg * dir, 0.0, vec3f(sg * q0, 0.0, 0.0), diag, vec3f(0.0), lam, 0.0, 0.0, slope, 0.0, vec3f(0.0), vec3f(0.0), 0u, 0u, TAPE_ROW_DOF_LIM, TAPE_CLASS_BILATERAL, d);
       cur += 1u;
       continue;
     }

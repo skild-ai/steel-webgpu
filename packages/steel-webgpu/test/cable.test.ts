@@ -1738,6 +1738,9 @@ describe('SceneBuilder cable compilation (world anchors, explicit frames, wake o
     expect(hooks).toContain('fn rod_s_anchor_solve(');
     expect(hooks).toContain('fn rod_s_react()');
     expect(hooks).toContain('A_ROD_ANC_IMP');
+    // The root's inertia lives beside the reaction impulse: prepare overwrites A_ROD_ACC with contact shares.
+    expect(rodTreeFactorWGSL(cfg)).toContain('A_ROD_ANC_IMP + a * 48u + 12u');
+    expect(hooks).toContain('let ib = ao + 12u;');
     expect(solveWGSL(cfg, { rodHooks: hooks })).toContain('rod_s_react();');
     const prep = prepareWGSL(cfg);
     expect(prep).toContain('for (var a = tid; a < ROD_NA; a += WG)');

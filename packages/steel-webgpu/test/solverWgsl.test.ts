@@ -877,7 +877,9 @@ describe('prepareWGSL & solveWGSL generation', () => {
     expect(prepMono).toContain('link_type(l) == JT_DISTANCE');
     expect(prepMono).toContain('link_type(ai.x) != JT_FREE && link_type(ai.x) != JT_DISTANCE');
     expect(prepMono).toContain('if (lkind == 3u)');
-    expect(prepMono).toContain('else if (lkind == 2u || lkind == 3u)');
+    expect(prepMono).toContain('if (lkind == 4u)');
+    // `a < b, c > d` parses as a template list in Tint, which naga accepts.
+    expect(solveMono).not.toMatch(/\(\w+(\.\w+)? < [^()]*, [^()]* > /);
     expect(solveMono).toContain('if (link_type(l) == JT_DISTANCE)');
     expect(solveMono).toContain('t == JT_FREE || t == JT_DISTANCE');
     for (const st of [...prepareSplitStages(C), ...solveSplitStages(C)]) {

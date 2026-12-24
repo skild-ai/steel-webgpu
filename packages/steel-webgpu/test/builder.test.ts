@@ -71,3 +71,20 @@ test('addLoopClosure supports prismatic closures and damped ball closures', () =
   expect(J.loop_damping).toEqual([0, 0, 0, 0.25]);
   expect(J.loop_inertia).toEqual([0, 0, 0, 0.05]);
 });
+
+test('a distance joint without q starts where its bodies were placed', () => {
+  const b = new SceneBuilder();
+  const top = b.addBody({ xform: [0, 0, 1.5, 0, 0, 0, 1], twist: [1, 0, 0, 0, 0, 2] });
+  const turned: [number, number, number, number, number, number, number] = [0, 0, 2, 0, 0, Math.SQRT1_2, Math.SQRT1_2];
+  b.addJointDistance(-1, top, { maxDistance: 1, parentXform: turned });
+  const low = b.addBody({ xform: [0, 0, 0.5, 0, 0, 0, 1] });
+  b.addJointDistance(top, low, { maxDistance: 2, parentXform: [0, 0, -0.1, 0, 0, 0, 1] });
+  const J = b.finalize().json.joints as Record<string, any>;
+  const near = (got: number[], want: number[]) => want.forEach((v, i) => expect(got[i]).toBeCloseTo(v, 10));
+  // World anchor at z = 2, turned 90 degrees about z; body at z = 1.5.
+  near(J.q.slice(0, 7), [0, 0, -0.5, 0, 0, -Math.SQRT1_2, Math.SQRT1_2]);
+  // The twist is given in world axes and stored in the joint frame.
+  near(J.qd.slice(0, 6), [0, -1, 0, 0, 0, 2]);
+  // Parent anchor at z = 1.4; child at z = 0.5.
+  near(J.q.slice(7, 14), [0, 0, -0.9, 0, 0, 0, 1]);
+});

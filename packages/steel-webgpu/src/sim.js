@@ -166,8 +166,16 @@ export class Sim {
     const q0 = [], tq0 = [], tqd0 = [];
     const qMap = new Map(), dofMap = new Map();  // Newton coordinate/dof -> port index
     const loops = [];
-    for (const [art, js] of artJoints) {
-      if (art < 0) { loops.push(...js); continue; }
+    // Native cables / O(N) RodTree plan (origin/feat/native-cables).
+    const rodTree = S.cables?.length
+      ? compileRodTree(S.cables, S.bodies, S.joints, { rodAnchors: S.rod_anchors ?? [], rodClamps: S.rod_clamps ?? [] })
+      : null;
+    const rodBodies = new Set(rodTree?.sceneBody ?? []);
+    for (const [art, all] of artJoints) {
+      if (art < 0) { loops.push(...all); continue; }
+      // A fixed joint that roots a cable on another body belongs to the cable tree, which solves it as an anchor.
+      const js = all.filter((j) => !(J.type[j] === JT.FIXED && rodBodies.has(J.child[j]) && !rodBodies.has(J.parent[j])));
+      if (js.length === 0) continue;
       if (js.length === 1 && J.type[js[0]] === JT.FREE) continue;
       if (js.some((j) => J.type[j] === JT.CABLE)) {
         const cableChildSet = new Set(js.filter((j) => J.type[j] === JT.CABLE).map((j) => J.child[j]));
@@ -203,12 +211,16 @@ export class Sim {
           const scalar = t === JT.REVOLUTE || t === JT.PRISMATIC || t === JT.D6;
           // Steel's enable_joint_limits (off by default); bounds beyond 1e5 are Newton's unlimited.
           // JT_DISTANCE enforces its radial distance bounds [lower, upper] on dof 0 whenever finite.
-          const limited = ((limitsOn && scalar) || (t === JT.DISTANCE && k === 0)) && (J.lower[qd] > -1e5 || J.upper[qd] < 1e5);
+          // A distance joint's negative bound means no limit; a zero minimum never binds.
+          const radial = t === JT.DISTANCE && k === 0;
+          const lower = radial && J.lower[qd] <= 0 ? -1e6 : J.lower[qd];
+          const upper = radial && J.upper[qd] < 0 ? 1e6 : J.upper[qd];
+          const limited = ((limitsOn && scalar) || radial) && (lower > -1e5 || upper < 1e5);
           const friction = SO.enable_joint_friction ? J.friction[qd] : 0;
           const tmode = J.target_mode?.[qd];
           const ke = tmode === 2 ? 0 : J.ke[qd];
           dofs.push({ armature: S.bodies.kinematic?.[J.child[j]] ? 1e9 : J.armature[qd], ke, kd: J.kd[qd], effort: J.effort[qd],
-            lower: J.lower[qd], upper: J.upper[qd], limited: limited ? 1 : 0, link: links.length,
+            lower, upper, limited: limited ? 1 : 0, link: links.length,
             damping: J.passive_damping?.[qd] ?? 0, friction, axis: J.axis[qd], scalar,
             springKe: scalar ? J.spring_stiffness?.[qd] ?? 0 : 0, springRef: J.spring_ref?.[qd] ?? 0,
             loadCoef: SO.enable_joint_friction && scalar ? J.friction_load_coefficient?.[qd] ?? 0 : 0,
@@ -335,6 +347,7 @@ export class Sim {
         childAxis: quatRotate(qC, ax),
         axisA: quatRotate(qP, ax),
         axisB: quatRotate(qC, ax),
+        restLength: t === JT.DISTANCE ? J.lower[J.qd_start[j]] : 0,
         relativeDamping: J.loop_damping?.[j] ?? 0,
         relativeInertia: J.loop_inertia?.[j] ?? 0,
       };
@@ -348,10 +361,6 @@ export class Sim {
       })
       : null;
     const directClosureOn = !!(closPlan && closPlan.constants.NCLOS_BLOCKS > 0);
-    // Native cables / O(N) RodTree plan (origin/feat/native-cables).
-    const rodTree = S.cables?.length
-      ? compileRodTree(S.cables, S.bodies, S.joints, { rodAnchors: S.rod_anchors ?? [], rodClamps: S.rod_clamps ?? [] })
-      : null;
     const hasCables = !!rodTree;
     const rodBodyOfSceneBody = new Int32Array(NB).fill(-1);
     if (rodTree) {
@@ -644,11 +653,15 @@ export class Sim {
     for (const m of mimics) statU[SU.SU_ACON + m.art] = 1;
     if (!directClosureOn) loops.forEach((j) => { statU[SU.SU_ACON + bodyArt[J.child[j]]] = 1; });
     statF.set(f32(S.targets), SF.SF_PATH * 4);
-    // Loop closures (ball, revolute, fixed, or prismatic) inside one articulation or to the world.
+    // Loop closures inside one articulation or to the world.
     loops.forEach((j, i) => {
       const t = J.type[j];
-      if (!directClosureOn && t !== JT.BALL && t !== JT.REVOLUTE && t !== JT.FIXED && t !== JT.PRISMATIC) throw new Error(`loop joint type ${t} is not supported yet`);
-      if (directClosureOn && t !== JT.BALL && t !== JT.REVOLUTE && t !== JT.FIXED && t !== JT.PRISMATIC && t !== JT.DISTANCE) throw new Error(`loop joint type ${t} is not supported yet`);
+      if (t === JT.DISTANCE) {
+        // The closure solvers have equality rows only, so a loop can be a rigid rod but not a rope or a range.
+        const lo = J.lower[J.qd_start[j]], hi = J.upper[J.qd_start[j]];
+        if (!directClosureOn) throw new Error('distance loop joints need direct_loop_closure');
+        if (!(lo > 0 && lo === hi)) throw new Error(`distance loop joints need equal positive minDistance and maxDistance (got ${lo} and ${hi})`);
+      } else if (t !== JT.BALL && t !== JT.REVOLUTE && t !== JT.FIXED && t !== JT.PRISMATIC) throw new Error(`loop joint type ${t} is not supported yet`);
       const world = J.parent[j] < 0;
       const pl = world ? -1 : bodyLink[J.parent[j]], cl = bodyLink[J.child[j]];
       if (cl < 0 || (!world && (pl < 0 || bodyArt[J.parent[j]] !== bodyArt[J.child[j]]))) throw new Error('loop joints must close inside one articulation or to the world');
@@ -665,9 +678,10 @@ export class Sim {
         qP[3] * qCinv[3] - qP[0] * qCinv[0] - qP[1] * qCinv[1] - qP[2] * qCinv[2],
       ];
       const rqn = Math.hypot(rq[0], rq[1], rq[2], rq[3]) || 1;
-      const loopKind = t === JT.REVOLUTE ? 1 : t === JT.FIXED ? 2 : t === JT.PRISMATIC ? 3 : 0;
+      const inertia = J.loop_inertia?.[j] ?? 0, damping = J.loop_damping?.[j] ?? 0;
+      const loopKind = t === JT.REVOLUTE ? 1 : t === JT.FIXED ? 2 : t === JT.PRISMATIC ? 3 : inertia > 0 || damping > 0 ? 4 : 0;
       const v4 = t === JT.FIXED || t === JT.PRISMATIC ? [rq[0] / rqn, rq[1] / rqn, rq[2] / rqn, rq[3] / rqn] : [...ac, 0];
-      statF.set([pl, cl, bodyArt[J.child[j]], loopKind, xp[0], xp[1], xp[2], 0, xc[0], xc[1], xc[2], 0,
+      statF.set([pl, cl, bodyArt[J.child[j]], loopKind, xp[0], xp[1], xp[2], inertia, xc[0], xc[1], xc[2], damping,
         ...ap, 0, ...v4], (SF.SF_LOOP + i * 5) * 4);
     });
     // Mimic joints: one row per coordinate, follower and leader in one articulation.
@@ -919,7 +933,7 @@ export class Sim {
         ['A_ROD_ACC', rodTree.bodyCount * 48], ['A_ROD_TWIST', rodTree.bodyCount * 6], ['A_ROD_DAHL', rodTree.jointCount * 8],
         ['A_ROD_SLP', rodTree.articulationCount * 2], ['A_ROD_IMP', rodTree.bodyCount * 6],
         ['A_ROD_EXTRA', rodTree.bodyCount * 12], ['A_ROD_MAXJ', rodTree.articulationCount],
-        ['A_ROD_TOUCH', rodTree.articulationCount], ['A_ROD_CLOS', Math.max(rodTree.closures.length, 1) * 16], ['A_ROD_CLOS_K', Math.max(rodTree.closures.length, 1) * 36], ['A_ROD_ANC_IMP', Math.max(rodTree.articulationCount, 1) * 6],
+        ['A_ROD_TOUCH', rodTree.articulationCount], ['A_ROD_CLOS', Math.max(rodTree.closures.length, 1) * 16], ['A_ROD_CLOS_K', Math.max(rodTree.closures.length, 1) * 36], ['A_ROD_ANC_IMP', Math.max(rodTree.articulationCount, 1) * 48],
         ['A_ROD_RESP', rodTree.bodyCount * 36], ['A_ROD_RESP_EXACT', rodTree.bodyCount * 36],
         ['A_ROD_ACT', rodTree.bodyCount], ['A_ROD_WGT', rodTree.bodyCount],
         ['A_ROD_CHUNK', Math.max(rodTree.chunkCount ?? 0, 1) * 36],
