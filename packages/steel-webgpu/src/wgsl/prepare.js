@@ -2220,6 +2220,37 @@ fn unit_of(p: u32, nu: u32) -> u32 {
   }
   return lo;
 }
+// Hash table in S_RHT of the first contact p of each group (same unit and key), stored as ~p (0 = empty). Filled
+// concurrently without compare-exchange (see WARM_TABLE in solve.js): the lower contact keeps a slot, and the
+// invocation that displaces one of another group carries it on. After a barrier a whole group finds the same entry, or none.
+fn same_group(p: u32, q: u32, nu: u32) -> bool {
+  return atomicLoad(&sched[S_RK2 + p]) == atomicLoad(&sched[S_RK2 + q]) && atomicLoad(&sched[S_RK0 + p]) == atomicLoad(&sched[S_RK0 + q])
+    && atomicLoad(&sched[S_RK1 + p]) == atomicLoad(&sched[S_RK1 + q]) && unit_of(p, nu) == unit_of(q, nu);
+}
+fn group_hash(p: u32, nu: u32) -> u32 {
+  return (unit_of(p, nu) * 2654435761u) ^ (atomicLoad(&sched[S_RK0 + p]) * 2246822519u) ^ (atomicLoad(&sched[S_RK1 + p]) * 3266489917u) ^ (atomicLoad(&sched[S_RK2 + p]) * 668265263u);
+}
+fn group_insert(p: u32, nu: u32, mask: u32) {
+  var v = ~p;
+  var h = group_hash(p, nu) & mask;
+  for (var probe = 0u; probe < 64u; probe++) {
+    let old = atomicMax(&sched[S_RHT + h], v);
+    if (old == 0u || same_group(~old, ~v, nu)) { return; }
+    v = min(v, old);
+    h = (h + 1u) & mask;
+  }
+}
+// The group's first contact, or 0xffffffff if it found no slot.
+fn group_find(p: u32, nu: u32, mask: u32) -> u32 {
+  var h = group_hash(p, nu) & mask;
+  for (var probe = 0u; probe < 64u; probe++) {
+    let v = atomicLoad(&sched[S_RHT + h]);
+    if (v == 0u) { break; }
+    if (same_group(~v, p, nu)) { return ~v; }
+    h = (h + 1u) & mask;
+  }
+  return 0xffffffffu;
+}
 const UNIT_HEAD: u32 = 1u;
 fn contact_pair(c: u32) -> u32 {
   let m = contacts[c * 5u + 2u];
@@ -2700,6 +2731,8 @@ ${markClampAnchors(C, 'sched[S_LINKHIT + anchor - 1u]')}  storageBarrier(); work
   if (use_rht) {
     for (var i = tid; i < rh; i += WG) { atomicStore(&sched[S_RHT + i], 0u); }
     storageBarrier(); workgroupBarrier();
+    for (var p = tid; p < nl; p += WG) { group_insert(p, nu, rh - 1u); }
+    storageBarrier(); workgroupBarrier();
   }
   for (var p = tid; p < nl; p += WG) {
     let u_id = unit_of(p, nu);
@@ -2708,17 +2741,8 @@ ${markClampAnchors(C, 'sched[S_LINKHIT + anchor - 1u]')}  storageBarrier(); work
     var lead = p;
     var found = false;
     if (use_rht) {
-      var h = ((u_id * 2654435761u) ^ (k0 * 2246822519u) ^ (k1 * 3266489917u) ^ (k2 * 668265263u)) & (rh - 1u);
-      for (var probe = 0u; probe < 64u; probe++) {
-        let r = atomicCompareExchangeWeak(&sched[S_RHT + h], 0u, p + 1u);
-        if (r.exchanged) { lead = p; found = true; break; }
-        if (r.old_value == 0u) { continue; }
-        let m = r.old_value - 1u;
-        if (unit_of(m, nu) == u_id && atomicLoad(&sched[S_RK2 + m]) == k2 && atomicLoad(&sched[S_RK0 + m]) == k0 && atomicLoad(&sched[S_RK1 + m]) == k1) {
-          lead = m; found = true; break;
-        }
-        h = (h + 1u) & (rh - 1u);
-      }
+      let m = group_find(p, nu, rh - 1u);
+      if (m != 0xffffffffu) { lead = m; found = true; }
     }
     if (!found) {
       for (var m = st; m < p; m++) {
@@ -3976,6 +4000,8 @@ ${hasCables ? '  rod_build_split_response(tid);\n' : ''}  for (var c = tid; c < 
   if (use_rht) {
     for (var i = tid; i < rh; i += WG) { atomicStore(&sched[S_RHT + i], 0u); }
     storageBarrier(); workgroupBarrier();
+    for (var p = tid; p < nl; p += WG) { group_insert(p, nu, rh - 1u); }
+    storageBarrier(); workgroupBarrier();
   }
   for (var p = tid; p < nl; p += WG) {
     let u = unit_of(p, nu);
@@ -3984,17 +4010,8 @@ ${hasCables ? '  rod_build_split_response(tid);\n' : ''}  for (var c = tid; c < 
     var lead = p;
     var found = false;
     if (use_rht) {
-      var h = ((u * 2654435761u) ^ (k0 * 2246822519u) ^ (k1 * 3266489917u) ^ (k2 * 668265263u)) & (rh - 1u);
-      for (var probe = 0u; probe < 64u; probe++) {
-        let r = atomicCompareExchangeWeak(&sched[S_RHT + h], 0u, p + 1u);
-        if (r.exchanged) { lead = p; found = true; break; }
-        if (r.old_value == 0u) { continue; }
-        let m = r.old_value - 1u;
-        if (unit_of(m, nu) == u && atomicLoad(&sched[S_RK2 + m]) == k2 && atomicLoad(&sched[S_RK0 + m]) == k0 && atomicLoad(&sched[S_RK1 + m]) == k1) {
-          lead = m; found = true; break;
-        }
-        h = (h + 1u) & (rh - 1u);
-      }
+      let m = group_find(p, nu, rh - 1u);
+      if (m != 0xffffffffu) { lead = m; found = true; }
     }
     if (!found) {
       for (var m = st; m < p; m++) {

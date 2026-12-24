@@ -11,6 +11,38 @@ function defaultsWGSL(C, defs) {
   return s;
 }
 
+// Open-addressed tables in `warm` (0 = empty, 32 linear probes from key % size), filled concurrently, then read
+// after a barrier. Claiming a slot would take atomicCompareExchangeWeak, but iOS rejects the Metal that WebKit emits
+// for it without the fix in https://bugs.webkit.org/show_bug.cgi?id=323873. So the largest key keeps a slot instead,
+// and the invocation that displaces a smaller key carries it on: every key ends up on its own probe path, once.
+const WARM_TABLE = /* wgsl */ `
+const NO_SLOT: u32 = 0xffffffffu;
+// Adds a nonzero key; returns the empty slot this call filled, if any (keys can still move until the barrier).
+fn warm_insert(base: u32, size: u32, key: u32) -> u32 {
+  var k = key;
+  var h = k % size;
+  for (var step = 0u; step < size; step++) {
+    let old = atomicMax(&warm[base + h], k);
+    if (old == 0u) { return h; }
+    if (old == k) { break; }
+    k = min(k, old);
+    h = (h + 1u) % size;
+    if ((h + size - k % size) % size >= 32u) { break; }
+  }
+  return NO_SLOT;
+}
+fn warm_find(base: u32, size: u32, key: u32) -> u32 {
+  var h = key % size;
+  for (var probe = 0u; probe < 32u; probe++) {
+    let k = atomicLoad(&warm[base + h]);
+    if (k == key) { return h; }
+    if (k == 0u) { break; }
+    h = (h + 1u) % size;
+  }
+  return NO_SLOT;
+}
+`;
+
 const SOLVE_DEFAULTS = {
   CONV_EPS_ON: 0,
   F_CONV_EPS: 0,
@@ -2492,7 +2524,7 @@ ${
   return vec4f(lam.x, rows[o + 1u].xyz * lam.y + rows[o + 2u].xyz * lam.z);`
 }
 }
-// Order of the rows sharing a key: by the normal impulse's bits (non-negative floats order as u32), + 1.
+${WARM_TABLE}// Order of the rows sharing a key: by the normal impulse's bits (non-negative floats order as u32), + 1.
 fn warm_row_rank(i: u32, nc: u32) -> u32 { return min(bitcast<u32>(max(warm_row_value(i, nc).x, 0.0)), 0xfffffffeu) + 1u; }
 // Warm-start key of row i: contact rows first, then dense rows (0xffffffff for a row that stores none).
 fn warm_row_key(i: u32, nc: u32) -> u32 {
@@ -2849,19 +2881,20 @@ ${
   // S_WWIN was cleared with this table in prepare.
   for (var i = tid; i < nc + ndense; i += WG) {
     let key = warm_row_key(i, nc);
-    atomicStore(&sched[S_WSLOT + i], 0xffffffffu);
-    if (key == 0xffffffffu) { continue; }
-    var h = key % WH;
-    for (var probe = 0u; probe < 32u; probe++) {
-      let r = atomicCompareExchangeWeak(&warm[wbase + h], 0u, key);
-      if (r.exchanged) {
-        let widx = atomicAdd(&sched[S_WH_EXT + write_gen], 1u);
-        if (widx < wh_cap) { atomicStore(&sched[S_WH_LIST + write_gen * wh_cap + widx], h); }
-      }
-      if (r.exchanged || r.old_value == key) { atomicMax(&sched[S_WWIN + h], warm_row_rank(i, nc)); atomicStore(&sched[S_WSLOT + i], h); break; }
-      if (r.old_value == 0u) { continue; }
-      h = (h + 1u) % WH;
+    atomicStore(&sched[S_WSLOT + i], NO_SLOT);
+    if (key == 0u || key == 0xffffffffu) { continue; }
+    let h = warm_insert(wbase, WH, key);
+    if (h != NO_SLOT) {
+      let widx = atomicAdd(&sched[S_WH_EXT + write_gen], 1u);
+      if (widx < wh_cap) { atomicStore(&sched[S_WH_LIST + write_gen * wh_cap + widx], h); }
     }
+  }
+  storageBarrier(); workgroupBarrier();
+  for (var i = tid; i < nc + ndense; i += WG) {
+    let key = warm_row_key(i, nc);
+    if (key == 0u || key == 0xffffffffu) { continue; }
+    let h = warm_find(wbase, WH, key);
+    if (h != NO_SLOT) { atomicMax(&sched[S_WWIN + h], warm_row_rank(i, nc)); atomicStore(&sched[S_WSLOT + i], h); }
   }
   storageBarrier(); workgroupBarrier();
   for (var i = tid; i < nc + ndense; i += WG) {
@@ -2993,22 +3026,45 @@ ${
   storageBarrier(); workgroupBarrier();
   let ab = AK + (1u - P.parity) * AH;
   for (var i = tid; i < nc; i += WG) {
+    atomicStore(&sched[S_WSLOT + i], 0u);
     let o = i * ROWS;
     if (rows[o + PO].w != 2.0) { continue; }
     let pair = bitcast<u32>(rows[o + PO + 3u].w);
     let a = i32(pair & 0xffffu) - 1; let b = i32(pair >> 16u) - 1;
     let fra = rows[o + PO].xyz; let frb = rows[o + PO + 1u].xyz;
-    let k = u32(rows[o + PO + 1u].w);
-    let ex = rows[o + PO + 2u];
-    let lim = ex.w;
+    let lim = rows[o + PO + 2u].w;
     if (lim <= 0.0) { continue; }
-    let n = rows[o].xyz; let t1 = rows[o + 1u].xyz; let t2 = rows[o + 2u].xyz;
     var ta = load_tw(a); var tb = load_tw(b);
 ${hasVpass ? '    ta = snap_tw(a); tb = snap_tw(b);\n' : ''}    let vrel = (tb[0] + cross(tb[1], frb)) - (ta[0] + cross(ta[1], fra));
     let lam = rows[o + 6u];
-    let lt = t1 * lam.y + t2 * lam.z;
+    let lt = rows[o + 1u].xyz * lam.y + rows[o + 2u].xyz * lam.z;
     let r = max(min(body_radius(a), body_radius(b)), 1e-4);
     if (length(lt) >= (1.0 - 1e-5) * lim && dot(vrel, lt) < -lim * 1e-5 * r / P.dt) { continue; }
+    let hk = anchor_hash(pair, u32(rows[o + PO + 1u].w));
+    atomicStore(&sched[S_WSLOT + i], hk);
+    let h = warm_insert(ab, AH, hk);
+    if (h != NO_SLOT) {
+      let aidx = atomicAdd(&sched[S_AH_EXT + (1u - P.parity)], 1u);
+      if (aidx < MAXU * 2u) { atomicStore(&sched[S_AH_LIST + (1u - P.parity) * (MAXU * 2u) + aidx], h); }
+      atomicStore(&warm[AV + ((1u - P.parity) * AH + h) * AVN + 1u], NO_SLOT);  // no values yet
+    }
+  }
+  storageBarrier(); workgroupBarrier();
+  for (var i = tid; i < nc; i += WG) {
+    let hk = atomicLoad(&sched[S_WSLOT + i]);
+    if (hk == 0u) { continue; }
+    let h = warm_find(ab, AH, hk);
+    if (h == NO_SLOT) { continue; }
+    let o = i * ROWS;
+    let vo = AV + ((1u - P.parity) * AH + h) * AVN;
+    let k = u32(rows[o + PO + 1u].w);
+    if (atomicMin(&warm[vo + 1u], k) != NO_SLOT) { continue; }  // another row with this key stores its values
+    let pair = bitcast<u32>(rows[o + PO + 3u].w);
+    let a = i32(pair & 0xffffu) - 1; let b = i32(pair >> 16u) - 1;
+    let ex = rows[o + PO + 2u];
+    let n = rows[o].xyz;
+    let lam = rows[o + 6u];
+    let lt = rows[o + 1u].xyz * lam.y + rows[o + 2u].xyz * lam.z;
     var qa = vec4f(0.0, 0.0, 0.0, 1.0); var ca = vec3f(0.0);
     if (a >= 0) { qa = poses[P_BODY + u32(a) * 2u + 1u]; ca = poses[P_BODY + u32(a) * 2u].xyz; }
     let ll = rows[o + PO + 3u].xyz;
@@ -3016,25 +3072,12 @@ ${hasVpass ? '    ta = snap_tw(a); tb = snap_tw(b);\n' : ''}    let vrel = (tb[0
     var e = ex.xyz + body_motion(b, x) - body_motion(a, x);
     e -= n * dot(n, e);
     let el = qinvrot(qa, e);
-    let hk = anchor_hash(pair, k);
-    var h = hk % AH;
-    for (var probe = 0u; probe < 32u; probe++) {
-      let res = atomicCompareExchangeWeak(&warm[ab + h], 0u, hk);
-      if (res.exchanged) {
-        let aidx = atomicAdd(&sched[S_AH_EXT + (1u - P.parity)], 1u);
-        if (aidx < MAXU * 2u) { atomicStore(&sched[S_AH_LIST + (1u - P.parity) * (MAXU * 2u) + aidx], h); }
-        let vo = AV + ((1u - P.parity) * AH + h) * AVN;
-        let il = qinvrot(qa, lt); let nl_ = qinvrot(qa, n);
-        atomicStore(&warm[vo + 11u], bitcast<u32>(nl_.x)); atomicStore(&warm[vo + 12u], bitcast<u32>(nl_.y)); atomicStore(&warm[vo + 13u], bitcast<u32>(nl_.z));
-        atomicStore(&warm[vo + 8u], bitcast<u32>(il.x)); atomicStore(&warm[vo + 9u], bitcast<u32>(il.y)); atomicStore(&warm[vo + 10u], bitcast<u32>(il.z));
-        atomicStore(&warm[vo], pair); atomicStore(&warm[vo + 1u], k);
-        atomicStore(&warm[vo + 2u], bitcast<u32>(ll.x)); atomicStore(&warm[vo + 3u], bitcast<u32>(ll.y)); atomicStore(&warm[vo + 4u], bitcast<u32>(ll.z));
-        atomicStore(&warm[vo + 5u], bitcast<u32>(el.x)); atomicStore(&warm[vo + 6u], bitcast<u32>(el.y)); atomicStore(&warm[vo + 7u], bitcast<u32>(el.z));
-        break;
-      }
-      if (res.old_value == 0u) { continue; }
-      h = (h + 1u) % AH;
-    }
+    let il = qinvrot(qa, lt); let nl_ = qinvrot(qa, n);
+    atomicStore(&warm[vo + 11u], bitcast<u32>(nl_.x)); atomicStore(&warm[vo + 12u], bitcast<u32>(nl_.y)); atomicStore(&warm[vo + 13u], bitcast<u32>(nl_.z));
+    atomicStore(&warm[vo + 8u], bitcast<u32>(il.x)); atomicStore(&warm[vo + 9u], bitcast<u32>(il.y)); atomicStore(&warm[vo + 10u], bitcast<u32>(il.z));
+    atomicStore(&warm[vo], pair);
+    atomicStore(&warm[vo + 2u], bitcast<u32>(ll.x)); atomicStore(&warm[vo + 3u], bitcast<u32>(ll.y)); atomicStore(&warm[vo + 4u], bitcast<u32>(ll.z));
+    atomicStore(&warm[vo + 5u], bitcast<u32>(el.x)); atomicStore(&warm[vo + 6u], bitcast<u32>(el.y)); atomicStore(&warm[vo + 7u], bitcast<u32>(el.z));
   }
 `
               : ''
@@ -3092,7 +3135,7 @@ ${
   return vec4f(lam.x, rows[o + 1u].xyz * lam.y + rows[o + 2u].xyz * lam.z);`
 }
 }
-fn warm_row_rank(i: u32, nc: u32) -> u32 { return min(bitcast<u32>(max(warm_row_value(i, nc).x, 0.0)), 0xfffffffeu) + 1u; }
+${WARM_TABLE}fn warm_row_rank(i: u32, nc: u32) -> u32 { return min(bitcast<u32>(max(warm_row_value(i, nc).x, 0.0)), 0xfffffffeu) + 1u; }
 fn warm_row_key(i: u32, nc: u32) -> u32 {
 ${
   hasDense
@@ -3138,19 +3181,20 @@ fn main(@builtin(local_invocation_index) tid: u32) {
   let wh_cap = MAXC + MAXDENSE;
   for (var i = tid; i < nc + ndense; i += WG) {
     let key = warm_row_key(i, nc);
-    atomicStore(&sched[S_WSLOT + i], 0xffffffffu);
-    if (key == 0xffffffffu) { continue; }
-    var h = key % WH;
-    for (var probe = 0u; probe < 32u; probe++) {
-      let r = atomicCompareExchangeWeak(&warm[wbase + h], 0u, key);
-      if (r.exchanged) {
-        let widx = atomicAdd(&sched[S_WH_EXT + write_gen], 1u);
-        if (widx < wh_cap) { atomicStore(&sched[S_WH_LIST + write_gen * wh_cap + widx], h); }
-      }
-      if (r.exchanged || r.old_value == key) { atomicMax(&sched[S_WWIN + h], warm_row_rank(i, nc)); atomicStore(&sched[S_WSLOT + i], h); break; }
-      if (r.old_value == 0u) { continue; }
-      h = (h + 1u) % WH;
+    atomicStore(&sched[S_WSLOT + i], NO_SLOT);
+    if (key == 0u || key == 0xffffffffu) { continue; }
+    let h = warm_insert(wbase, WH, key);
+    if (h != NO_SLOT) {
+      let widx = atomicAdd(&sched[S_WH_EXT + write_gen], 1u);
+      if (widx < wh_cap) { atomicStore(&sched[S_WH_LIST + write_gen * wh_cap + widx], h); }
     }
+  }
+  storageBarrier(); workgroupBarrier();
+  for (var i = tid; i < nc + ndense; i += WG) {
+    let key = warm_row_key(i, nc);
+    if (key == 0u || key == 0xffffffffu) { continue; }
+    let h = warm_find(wbase, WH, key);
+    if (h != NO_SLOT) { atomicMax(&sched[S_WWIN + h], warm_row_rank(i, nc)); atomicStore(&sched[S_WSLOT + i], h); }
   }
   storageBarrier(); workgroupBarrier();
   for (var i = tid; i < nc + ndense; i += WG) {
@@ -3265,22 +3309,45 @@ ${
         ? `  storageBarrier(); workgroupBarrier();
   let ab = AK + (1u - P.parity) * AH;
   for (var i = tid; i < nc; i += WG) {
+    atomicStore(&sched[S_WSLOT + i], 0u);
     let o = i * ROWS;
     if (rows[o + PO].w != 2.0) { continue; }
     let pair = bitcast<u32>(rows[o + PO + 3u].w);
     let a = i32(pair & 0xffffu) - 1; let b = i32(pair >> 16u) - 1;
     let fra = rows[o + PO].xyz; let frb = rows[o + PO + 1u].xyz;
-    let k = u32(rows[o + PO + 1u].w);
-    let ex = rows[o + PO + 2u];
-    let lim = ex.w;
+    let lim = rows[o + PO + 2u].w;
     if (lim <= 0.0) { continue; }
-    let n = rows[o].xyz; let t1 = rows[o + 1u].xyz; let t2 = rows[o + 2u].xyz;
     let ta = snap_tw(a); let tb = snap_tw(b);
     let vrel = (tb[0] + cross(tb[1], frb)) - (ta[0] + cross(ta[1], fra));
     let lam = rows[o + 6u];
-    let lt = t1 * lam.y + t2 * lam.z;
+    let lt = rows[o + 1u].xyz * lam.y + rows[o + 2u].xyz * lam.z;
     let r = max(min(body_radius(a), body_radius(b)), 1e-4);
     if (length(lt) >= (1.0 - 1e-5) * lim && dot(vrel, lt) < -lim * 1e-5 * r / P.dt) { continue; }
+    let hk = anchor_hash(pair, u32(rows[o + PO + 1u].w));
+    atomicStore(&sched[S_WSLOT + i], hk);
+    let h = warm_insert(ab, AH, hk);
+    if (h != NO_SLOT) {
+      let aidx = atomicAdd(&sched[S_AH_EXT + (1u - P.parity)], 1u);
+      if (aidx < MAXU * 2u) { atomicStore(&sched[S_AH_LIST + (1u - P.parity) * (MAXU * 2u) + aidx], h); }
+      atomicStore(&warm[AV + ((1u - P.parity) * AH + h) * AVN + 1u], NO_SLOT);  // no values yet
+    }
+  }
+  storageBarrier(); workgroupBarrier();
+  for (var i = tid; i < nc; i += WG) {
+    let hk = atomicLoad(&sched[S_WSLOT + i]);
+    if (hk == 0u) { continue; }
+    let h = warm_find(ab, AH, hk);
+    if (h == NO_SLOT) { continue; }
+    let o = i * ROWS;
+    let vo = AV + ((1u - P.parity) * AH + h) * AVN;
+    let k = u32(rows[o + PO + 1u].w);
+    if (atomicMin(&warm[vo + 1u], k) != NO_SLOT) { continue; }  // another row with this key stores its values
+    let pair = bitcast<u32>(rows[o + PO + 3u].w);
+    let a = i32(pair & 0xffffu) - 1; let b = i32(pair >> 16u) - 1;
+    let ex = rows[o + PO + 2u];
+    let n = rows[o].xyz;
+    let lam = rows[o + 6u];
+    let lt = rows[o + 1u].xyz * lam.y + rows[o + 2u].xyz * lam.z;
     var qa = vec4f(0.0, 0.0, 0.0, 1.0); var ca = vec3f(0.0);
     if (a >= 0) { qa = poses[P_BODY + u32(a) * 2u + 1u]; ca = poses[P_BODY + u32(a) * 2u].xyz; }
     let ll = rows[o + PO + 3u].xyz;
@@ -3288,25 +3355,12 @@ ${
     var e = ex.xyz + body_motion(b, x) - body_motion(a, x);
     e -= n * dot(n, e);
     let el = qinvrot(qa, e);
-    let hk = anchor_hash(pair, k);
-    var h = hk % AH;
-    for (var probe = 0u; probe < 32u; probe++) {
-      let res = atomicCompareExchangeWeak(&warm[ab + h], 0u, hk);
-      if (res.exchanged) {
-        let aidx = atomicAdd(&sched[S_AH_EXT + (1u - P.parity)], 1u);
-        if (aidx < MAXU * 2u) { atomicStore(&sched[S_AH_LIST + (1u - P.parity) * (MAXU * 2u) + aidx], h); }
-        let vo = AV + ((1u - P.parity) * AH + h) * AVN;
-        let il = qinvrot(qa, lt); let nl_ = qinvrot(qa, n);
-        atomicStore(&warm[vo + 11u], bitcast<u32>(nl_.x)); atomicStore(&warm[vo + 12u], bitcast<u32>(nl_.y)); atomicStore(&warm[vo + 13u], bitcast<u32>(nl_.z));
-        atomicStore(&warm[vo + 8u], bitcast<u32>(il.x)); atomicStore(&warm[vo + 9u], bitcast<u32>(il.y)); atomicStore(&warm[vo + 10u], bitcast<u32>(il.z));
-        atomicStore(&warm[vo], pair); atomicStore(&warm[vo + 1u], k);
-        atomicStore(&warm[vo + 2u], bitcast<u32>(ll.x)); atomicStore(&warm[vo + 3u], bitcast<u32>(ll.y)); atomicStore(&warm[vo + 4u], bitcast<u32>(ll.z));
-        atomicStore(&warm[vo + 5u], bitcast<u32>(el.x)); atomicStore(&warm[vo + 6u], bitcast<u32>(el.y)); atomicStore(&warm[vo + 7u], bitcast<u32>(el.z));
-        break;
-      }
-      if (res.old_value == 0u) { continue; }
-      h = (h + 1u) % AH;
-    }
+    let il = qinvrot(qa, lt); let nl_ = qinvrot(qa, n);
+    atomicStore(&warm[vo + 11u], bitcast<u32>(nl_.x)); atomicStore(&warm[vo + 12u], bitcast<u32>(nl_.y)); atomicStore(&warm[vo + 13u], bitcast<u32>(nl_.z));
+    atomicStore(&warm[vo + 8u], bitcast<u32>(il.x)); atomicStore(&warm[vo + 9u], bitcast<u32>(il.y)); atomicStore(&warm[vo + 10u], bitcast<u32>(il.z));
+    atomicStore(&warm[vo], pair);
+    atomicStore(&warm[vo + 2u], bitcast<u32>(ll.x)); atomicStore(&warm[vo + 3u], bitcast<u32>(ll.y)); atomicStore(&warm[vo + 4u], bitcast<u32>(ll.z));
+    atomicStore(&warm[vo + 5u], bitcast<u32>(el.x)); atomicStore(&warm[vo + 6u], bitcast<u32>(el.y)); atomicStore(&warm[vo + 7u], bitcast<u32>(el.z));
   }
 `
         : ''
