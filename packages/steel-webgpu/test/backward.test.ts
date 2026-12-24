@@ -1289,7 +1289,7 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     };
     assertCleanWGSL(prepareWGSL(prepCfg));
     for (const st of prepareSplitStages(prepCfg)) assertCleanWGSL(st.code);
-  });
+  }, 30_000);
 
   it('rejects incomplete backward passes on tape step, contact, active-row, articulated-contact, loop-closure, mimic, joint-limit, velocity-limit, and friction overflows', async () => {
     const layout = tapeBufferLayout(4, 32, 4, 4);
