@@ -560,10 +560,13 @@ export class SceneBuilder {
     });
     return this.cables.length - 1;
   }
-  // Explicit loop closure (spherical/ball, revolute, or fixed) placed outside the spanning tree.
-  addLoopClosure({ type = 'spherical', parent = -1, child, parentXform = IDENTITY, childXform = IDENTITY, axis = [1, 0, 0], label, collisionFilterParent = false } = {}) {
+  // Explicit loop closure (spherical/ball, revolute, fixed, or prismatic) placed outside the spanning tree.
+  addLoopClosure({ type = 'spherical', parent = -1, child, parentXform = IDENTITY, childXform = IDENTITY, axis = [1, 0, 0], label, collisionFilterParent = false, relativeDamping = 0, relativeInertia = 0 } = {}) {
     if (type === 'spherical' || type === 'ball') {
-      return this.addJoint(JT.BALL, parent, child, { parentXform, childXform, axes: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], label: label ?? `loop_${this.joints.length}`, collisionFilterParent, isLoop: true });
+      const idx = this.addJoint(JT.BALL, parent, child, { parentXform, childXform, axes: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], label: label ?? `loop_${this.joints.length}`, collisionFilterParent, isLoop: true });
+      this.joints[idx].relativeDamping = relativeDamping;
+      this.joints[idx].relativeInertia = relativeInertia;
+      return idx;
     }
     if (type === 'revolute') {
       return this.addJoint(JT.REVOLUTE, parent, child, { parentXform, childXform, axes: [axis], label: label ?? `loop_${this.joints.length}`, collisionFilterParent, isLoop: true });
@@ -571,7 +574,20 @@ export class SceneBuilder {
     if (type === 'fixed') {
       return this.addJoint(JT.FIXED, parent, child, { parentXform, childXform, axes: [], label: label ?? `loop_${this.joints.length}`, collisionFilterParent, isLoop: true });
     }
+    if (type === 'prismatic') {
+      return this.addJoint(JT.PRISMATIC, parent, child, { parentXform, childXform, axes: [axis], linear: 1, label: label ?? `loop_${this.joints.length}`, collisionFilterParent, isLoop: true });
+    }
     throw new Error(`unsupported loop closure type: ${type}`);
+  }
+  // Distance joint: 6-DOF joint (3 linear + 3 angular) with optional radial distance limits [minDistance, maxDistance].
+  addJointDistance(parent, child, { minDistance = -1e6, maxDistance = 1e6, ...o } = {}) {
+    const axes = [[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    const dofs = axes.map((_, i) => ({
+      ...DOF_DEFAULTS,
+      ...o,
+      ...(i === 0 ? { limitLower: minDistance, limitUpper: maxDistance } : {}),
+    }));
+    return this.addJoint(JT.DISTANCE, parent, child, { axes, linear: 3, dofs, ...o });
   }
   // Record an actuator descriptor (e.g. from MJCF) in the scene JSON.
   addActuator(actuator) {
@@ -725,6 +741,7 @@ export class SceneBuilder {
       const scalar = j.type === JT.REVOLUTE || j.type === JT.PRISMATIC || j.type === JT.D6;
       let q = [];
       if (j.type === JT.FREE) q = [...this.bodies[j.child].xform];
+      else if (j.type === JT.DISTANCE) q = j.q ? [...j.q] : (j.parent < 0 ? [...this.bodies[j.child].xform] : [0, 0, 0, 0, 0, 0, 1]);
       else if (j.type === JT.BALL) q = j.q ?? [0, 0, 0, 1];
       else if (scalar) q = [j.q ?? 0].flat().concat(new Array(ndof).fill(0)).slice(0, ndof);
       J.type.push(j.type); J.parent.push(j.parent); J.child.push(j.child);
@@ -732,7 +749,7 @@ export class SceneBuilder {
       J.dof_dim.push([j.linear, ndof - j.linear]);
       J.q.push(...q); J.target_q.push(...(scalar ? j.dofs.map((d) => d.targetPos) : q.map(() => 0)));
       J.q_start.push(J.q.length);
-      J.qd.push(...(j.type === JT.FREE ? this.bodies[j.child].twist : new Array(ndof).fill(0)));
+      J.qd.push(...(j.type === JT.FREE || (j.type === JT.DISTANCE && j.parent < 0) ? this.bodies[j.child].twist : new Array(ndof).fill(0)));
       j.axes.forEach((ax, a) => {
         const d = j.dofs[a];
         J.axis.push(ax); J.armature.push(d.armature); J.ke.push(d.targetKe); J.kd.push(d.targetKd);
@@ -746,6 +763,10 @@ export class SceneBuilder {
       J.label.push(j.label ?? `joint_${idx}`);
     });
     J.count = order.length;
+    if (order.some((k) => { const j = jointAt(k); return (j.relativeDamping ?? 0) > 0 || (j.relativeInertia ?? 0) > 0; })) {
+      J.loop_damping = order.map((k) => jointAt(k).relativeDamping ?? 0);
+      J.loop_inertia = order.map((k) => jointAt(k).relativeInertia ?? 0);
+    }
     const finalIndex = new Map(order.map((k, idx) => [k, idx]));
     order.forEach((k, idx) => { const m = jointAt(k).mimic; if (m) J.mimic_joint[idx] = finalIndex.get(m.reference); });
 
@@ -760,6 +781,7 @@ export class SceneBuilder {
       if (j.type === JT.REVOLUTE) T = [0, 0, 0, ...qaxis(j.axes[0], J.q[qs])];
       else if (j.type === JT.PRISMATIC) T = [...scale(j.axes[0], J.q[qs] / norm(j.axes[0])), 0, 0, 0, 1];
       else if (j.type === JT.BALL) T = [0, 0, 0, ...J.q.slice(qs, qs + 4)];
+      else if (j.type === JT.DISTANCE) T = [...J.q.slice(qs, qs + 7)];
       else if (j.type === JT.D6) {
         // Newton: translations along the linear axes, then rotations q2 q1 q0 about axes carried
         // through the rotations before them.

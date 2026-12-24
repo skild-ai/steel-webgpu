@@ -64,6 +64,8 @@ const FALLBACK_SCENE_CONSTS = {
   VLIM_ON: 0,
   VLIM_FREE: 0,
   JFL: 0,
+  JT_FIXED: 3,
+  JT_DISTANCE: 5,
 };
 
 function mergeTapeConstants(C) {
@@ -259,8 +261,8 @@ fn tape_capture_dofs(@builtin(global_invocation_id) gid: vec3u) {
   tapeF[off + 3u] = dof0.y;
   tapeF[off + 4u] = dof0.z;
   tapeF[off + 5u] = art[A_TGTV + d];
-  // Preserve extra quaternion scalar coordinate qw for JT_BALL (type 2, nq=4, nd=3) and JT_FREE (type 4, nq=7, nd=6).
-  tapeF[off + 6u] = select(0.0, art[A_Q + qs + nd], linkIdx < NL && d == d0 && (jt == 2u || jt == 4u));
+  // Preserve extra quaternion scalar coordinate qw for JT_BALL (type 2, nq=4, nd=3), JT_FREE (type 4, nq=7, nd=6), and JT_DISTANCE (type 5, nq=7, nd=6).
+  tapeF[off + 6u] = select(0.0, art[A_Q + qs + nd], linkIdx < NL && d == d0 && (jt == 2u || jt == 4u || jt == 5u));
   tapeF[off + 7u] = 0.0;
 }
 
@@ -982,7 +984,7 @@ fn backward_prepare_tree(@builtin(global_invocation_id) gid: vec3u) {
       art[A_TGTV + d] = tapeF[off + 5u];
       art[A_DRV + d] = select(0.0, 1.0, (dofFlags & 1u) != 0u);
     }
-    if (jt == JT_BALL || jt == JT_FREE) {
+    if (jt == JT_BALL || jt == JT_FREE || jt == JT_DISTANCE) {
       art[A_Q + qs + n] = tapeF[tape_dof_offset(step, d0) + 6u];
     }
   }

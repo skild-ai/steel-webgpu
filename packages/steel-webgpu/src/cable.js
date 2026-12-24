@@ -657,17 +657,24 @@ export function compileRodTree(cables = [], bodies = [], joints = [], extra = {}
       return { p: quatRot(iq, v3Scale(xf.p, -1)), q: iq };
     };
 
-    // Index scene joint X_p / X_c by (parent, child) when available.
+    // Index scene joint X_p / X_c by (parent, child) and record FIXED-root joints when available.
     const sceneJointFrames = new Map();
+    const fixedJointByChild = new Map();
     if (joints && Array.isArray(joints.parent) && Array.isArray(joints.child)) {
       for (let i = 0; i < joints.parent.length; i++) {
         const key = `${joints.parent[i]}:${joints.child[i]}`;
         const xp = joints.X_p?.[i];
         const xc = joints.X_c?.[i];
-        if (xp && xc) {
-          sceneJointFrames.set(key, {
-            xp: { p: [xp[0], xp[1], xp[2]], q: quatNorm([xp[3], xp[4], xp[5], xp[6]]) },
-            xc: { p: [xc[0], xc[1], xc[2]], q: quatNorm([xc[3], xc[4], xc[5], xc[6]]) },
+        const parsedXp = xp ? { p: [xp[0], xp[1], xp[2]], q: quatNorm([xp[3], xp[4], xp[5], xp[6]]) } : null;
+        const parsedXc = xc ? { p: [xc[0], xc[1], xc[2]], q: quatNorm([xc[3], xc[4], xc[5], xc[6]]) } : null;
+        if (parsedXp && parsedXc) {
+          sceneJointFrames.set(key, { xp: parsedXp, xc: parsedXc });
+        }
+        if (Array.isArray(joints.type) && joints.type[i] === JT_FIXED) {
+          fixedJointByChild.set(joints.child[i], {
+            parent: joints.parent[i],
+            xp: parsedXp,
+            xc: parsedXc,
           });
         }
       }
@@ -793,8 +800,14 @@ export function compileRodTree(cables = [], bodies = [], joints = [], extra = {}
         }
       }
 
-      // Pick primary root: prefer rodAnchors, else world-anchored, else pinned (not in rodClamps if another pinned exists), else original root.
+      // Pick primary root: prefer rodAnchors, else FIXED root joint, else world-anchored, else pinned (not in rodClamps if another pinned exists), else original root.
+      const compSbSet = new Set(comp.map((rb) => rawBodies[rb].sceneBody));
+      const isFixedRoot = (rb) => {
+        const fj = fixedJointByChild.get(rawBodies[rb].sceneBody);
+        return Boolean(fj && (fj.parent < 0 || !compSbSet.has(fj.parent)));
+      };
       let rootRb = comp.find((rb) => anchorBySceneBody.has(rawBodies[rb].sceneBody));
+      if (rootRb === undefined) rootRb = comp.find((rb) => isFixedRoot(rb));
       if (rootRb === undefined) rootRb = comp.find((rb) => worldAnchors.has(rb));
       if (rootRb === undefined) rootRb = comp.find((rb) => rbPinned[rb] && !clampBySceneBody.has(rawBodies[rb].sceneBody));
       if (rootRb === undefined) rootRb = comp.find((rb) => rbPinned[rb]);
@@ -803,6 +816,7 @@ export function compileRodTree(cables = [], bodies = [], joints = [], extra = {}
       const rootSb = rawBodies[rootRb].sceneBody;
       const rootXf = getBodyXf(rootSb);
       const anchorEntry = anchorBySceneBody.get(rootSb);
+      const fixedRootEntry = isFixedRoot(rootRb) ? fixedJointByChild.get(rootSb) : null;
       const rootHasClamp = clampBySceneBody.has(rootSb);
       let rootIsFixed = false;
 
@@ -906,6 +920,37 @@ export function compileRodTree(cables = [], bodies = [], joints = [], extra = {}
           segmentLength: 0.05,
           initQ: null, initQd: null,
           rootAnchor: { anchorSceneBody: -1, pos: xp.p, quat: xp.q, twistSign, flags: twistSign !== 0 ? 2 : 0 },
+        });
+      } else if (fixedRootEntry) {
+        const anchorSb = typeof fixedRootEntry.parent === 'number' && fixedRootEntry.parent >= 0 ? fixedRootEntry.parent : -1;
+        const xc = fixedRootEntry.xc ?? { p: [0, 0, 0], q: [0, 0, 0, 1] };
+        let xp = fixedRootEntry.xp;
+        if (!xp) {
+          if (anchorSb >= 0) {
+            xp = xformMul(xformInv(getBodyXf(anchorSb)), xformMul(rootXf, xc));
+          } else {
+            xp = xformMul(rootXf, xc);
+          }
+        }
+        rootIsFixed = true;
+        rawJoints.push({
+          type: JT_FIXED,
+          extensible: false,
+          parentBody: -1,
+          childBody: rootRb,
+          dofCount: 0,
+          coordCount: 0,
+          xp,
+          xc,
+          axis: [0, 0, 1],
+          keLin: [0, 0, 0], kdLin: [0, 0, 0],
+          keAng: [0, 0, 0], kdAng: [0, 0, 0],
+          restRotation: [0, 0, 0, 1],
+          dahlEpsMax: 0, dahlTau: 0,
+          armature: [],
+          segmentLength: 0.05,
+          initQ: null, initQd: null,
+          rootAnchor: { anchorSceneBody: anchorSb, pos: xp.p, quat: xp.q, twistSign: 0, flags: anchorSb >= 0 ? 1 : 0 },
         });
       } else if (rbPinned[rootRb] && !rootHasClamp) {
         rootIsFixed = true;

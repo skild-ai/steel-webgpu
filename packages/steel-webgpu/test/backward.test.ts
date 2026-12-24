@@ -1059,7 +1059,7 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     expect(capture).toContain('tapeF[off + 0u] = art[A_Q + qIdx];');
     // Ball / free joint pre-step quaternion scalar component qw captured & restored before art_fk + art_factor
     expect(capture).toContain('art[A_Q + qs + nd]');
-    expect(adjoint).toContain('if (jt == JT_BALL || jt == JT_FREE)');
+    expect(adjoint).toContain('if (jt == JT_BALL || jt == JT_FREE || jt == JT_DISTANCE)');
     expect(adjoint).toContain('art[A_Q + qs + n] = tapeF[tape_dof_offset(step, d0) + 6u];');
     expect(adjoint).toContain('art[A_TGT + d] = tapeF[off + 2u];');
     expect(adjoint).toContain('art_fk(a);');

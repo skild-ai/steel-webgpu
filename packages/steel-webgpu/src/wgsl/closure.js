@@ -50,6 +50,7 @@ const CLOS_REVOLUTE: u32 = 1u;
 const CLOS_FIXED: u32 = 2u;
 const CLOS_DISTANCE: u32 = 3u;
 const CLOS_MIMIC: u32 = 4u;
+const CLOS_PRISMATIC: u32 = 5u;
 
 const CLOS_G_STRIDE: u32 = MAX_BLOCK_ROWS * MAX_BLOCK_ROWS;
 const CLOS_TRI_STRIDE: u32 = (MAX_BLOCK_ROWS * (MAX_BLOCK_ROWS + 1u)) / 2u;
@@ -162,6 +163,13 @@ fn clos_check_misaligned(c: u32) -> bool {
     let err = abs(length(dP) - rB4.w);
     return err > pos_tol;
   }
+  if (kind == CLOS_PRISMATIC) {
+    let ap = qrot(qA, axA4.xyz);
+    let perp = dP - dot(dP, ap) * ap;
+    if (dot(perp, perp) > pos_tol_sq) { return true; }
+    let qErr = qmul(qB, qconj(qmul(qA, axB4)));
+    return 4.0 * dot(qErr.xyz, qErr.xyz) > ang_tol_sq;
+  }
   if (dot(dP, dP) > pos_tol_sq) { return true; }
 
   if (kind == CLOS_FIXED) {
@@ -185,13 +193,14 @@ fn clos_store_warm_load(c: u32, n: u32, g_row0: u32) {
   let wbase = A_CLOS_WARM + c * 6u;
   var lin_load = vec3f(0.0);
   var ang_load = vec3f(0.0);
-  for (var r = 0u; r < min(n, 3u); r++) {
+  let n_lin = select(3u, 2u, u32(clos_rA(c).w) == CLOS_PRISMATIC);
+  for (var r = 0u; r < min(n, n_lin); r++) {
     let bo = bbase + r * 4u;
     let dir = vec3f(art[bo], art[bo + 1u], art[bo + 2u]);
     let sc = art[bo + 3u];
     lin_load += dir * (art[A_CLOS_LAM + g_row0 + r] * sc * inv_dt);
   }
-  for (var r = 3u; r < min(n, 6u); r++) {
+  for (var r = n_lin; r < min(n, 6u); r++) {
     let bo = bbase + r * 4u;
     let dir = vec3f(art[bo], art[bo + 1u], art[bo + 2u]);
     let sc = art[bo + 3u];
@@ -208,13 +217,34 @@ fn clos_seed_warm_load(c: u32, n: u32, g_row0: u32) {
   let wbase = A_CLOS_WARM + c * 6u;
   let lin_load = vec3f(art[wbase + 0u], art[wbase + 1u], art[wbase + 2u]) * (P.dt * P.warm_scale);
   let ang_load = vec3f(art[wbase + 3u], art[wbase + 4u], art[wbase + 5u]) * (P.dt * P.warm_scale);
+  let n_lin = select(3u, 2u, u32(clos_rA(c).w) == CLOS_PRISMATIC);
   for (var r = 0u; r < min(n, 6u); r++) {
     let bo = bbase + r * 4u;
     let dir = vec3f(art[bo], art[bo + 1u], art[bo + 2u]);
     let sc = art[bo + 3u];
-    let load = select(ang_load, lin_load, r < 3u);
+    let load = select(ang_load, lin_load, r < n_lin);
     art[A_CLOS_LAM + g_row0 + r] = select(0.0, dot(dir, load) / sc, sc > 1e-12);
   }
+}
+
+// Per-row diagonal CFM, adding angular impedance compliance for damped spherical closures.
+fn clos_row_cfm(blk: ClosBlock, local_row: u32) -> f32 {
+  for (var ci = 0u; ci < blk.clos_count; ci++) {
+    let c = statU[SU_CORD + blk.clos_start + ci];
+    let cinfo = clos_info(c);
+    if (local_row >= cinfo.y && local_row < cinfo.y + cinfo.z) {
+      let r_local = local_row - cinfo.y;
+      let flags = u32(clos_target(c).w);
+      if (u32(clos_rA(c).w) == CLOS_SPHERICAL && (flags & 16u) != 0u && r_local >= 3u) {
+        let axB4 = clos_axisB(c);
+        let imp = max(axB4.x + P.dt * axB4.y, 1e-12);
+        let sc = art[A_CLOS_BASIS + c * 24u + r_local * 4u + 3u];
+        return F_CLOS_CFM + (sc * sc) / imp;
+      }
+      break;
+    }
+  }
+  return F_CLOS_CFM;
 }
 
 // Packed lower-triangle index for (a, b) with b <= a.
@@ -560,6 +590,121 @@ fn clos_build_rows_one(c: u32) {
     return;
   }
 
+  if (kind == CLOS_PRISMATIC) {
+    // 2 linear rows perpendicular to slide axis + 3 angular rows locking orientation.
+    let ap = qrot(qA, axA4.xyz);
+    var e1 = cross(ap, vec3f(1.0, 0.0, 0.0));
+    if (dot(e1, e1) < 1e-6) { e1 = cross(ap, vec3f(0.0, 1.0, 0.0)); }
+    e1 = normalize(e1);
+    let e2 = cross(ap, e1);
+    var nsq_pr = vec2f(0.0);
+    for (var ii = 0u; ii < n_diff; ii++) {
+      let i = n_diff - 1u - ii;
+      let k = diff_l[i];
+      let dp = pm - ld3(lo(k) + L_COM);
+      let nd = link_ndof(k);
+      for (var rr = 0u; rr < nd; rr++) {
+        let S = ldS(k, rr);
+        let v = S.l + cross(S.a, dp);
+        let p0 = dot(e1, v);
+        let p1 = dot(e2, v);
+        nsq_pr.x += p0 * p0;
+        nsq_pr.y += p1 * p1;
+      }
+    }
+    let gmax_pr = max(nsq_pr.x, nsq_pr.y);
+    let val_pr = vec2<bool>(clos_row_norm_valid(nsq_pr.x, gmax_pr), clos_row_norm_valid(nsq_pr.y, gmax_pr));
+    let sc_pr = vec2f(select(0.0, 1.0 / sqrt(nsq_pr.x), val_pr.x), select(0.0, 1.0 / sqrt(nsq_pr.y), val_pr.y));
+    if (any(val_pr)) {
+      for (var ii = 0u; ii < n_diff; ii++) {
+        let i = n_diff - 1u - ii;
+        let k = diff_l[i];
+        let sgn = diff_s[i];
+        let dp = pm - ld3(lo(k) + L_COM);
+        let nd = link_ndof(k);
+        let d0 = link_dof(k) - ai.z;
+        for (var rr = 0u; rr < nd; rr++) {
+          let S = ldS(k, rr);
+          let v = sgn * (S.l + cross(S.a, dp));
+          let idx = d0 + rr;
+          if (val_pr.x) { clos_record_j(lr0 + 0u, g_row0 + 0u, idx, dot(e1, v) * sc_pr.x); }
+          if (val_pr.y) { clos_record_j(lr0 + 1u, g_row0 + 1u, idx, dot(e2, v) * sc_pr.y); }
+        }
+      }
+    }
+    let dirs_pr = array<vec3f, 2>(e1, e2);
+    let err_pr = vec2f(dot(e1, gap), dot(e2, gap));
+    for (var r = 0u; r < 2u; r++) {
+      let sc = sc_pr[r];
+      if (val_pr[r]) {
+        wBldValid[lr0 + r] = 1u;
+        wBldRowArt[lr0 + r] = art_id;
+        wBldRowLA[lr0 + r] = pl;
+        wBldRowLB[lr0 + r] = cl;
+      }
+      let phi = clos_clamp_phi(err_pr[r] * sc);
+      art[A_CLOS_RHS + g_row0 + r] = P.beta * phi / P.dt;
+      let bo = bbase + r * 4u;
+      art[bo + 0u] = dirs_pr[r].x; art[bo + 1u] = dirs_pr[r].y; art[bo + 2u] = dirs_pr[r].z; art[bo + 3u] = sc;
+    }
+    var nsq_f = vec3f(0.0);
+    for (var ii = 0u; ii < n_diff; ii++) {
+      let i = n_diff - 1u - ii;
+      let k = diff_l[i];
+      let nd = link_ndof(k);
+      for (var rr = 0u; rr < nd; rr++) {
+        let w = ldS(k, rr).a;
+        nsq_f += w * w;
+      }
+    }
+    let gmax_f = max(nsq_f.x, max(nsq_f.y, nsq_f.z));
+    let val_f = vec3<bool>(
+      clos_row_norm_valid(nsq_f.x, gmax_f),
+      clos_row_norm_valid(nsq_f.y, gmax_f),
+      clos_row_norm_valid(nsq_f.z, gmax_f),
+    );
+    let sc_f = vec3f(
+      select(0.0, 1.0 / sqrt(nsq_f.x), val_f.x),
+      select(0.0, 1.0 / sqrt(nsq_f.y), val_f.y),
+      select(0.0, 1.0 / sqrt(nsq_f.z), val_f.z),
+    );
+    if (any(val_f)) {
+      for (var ii = 0u; ii < n_diff; ii++) {
+        let i = n_diff - 1u - ii;
+        let k = diff_l[i];
+        let sgn = diff_s[i];
+        let nd = link_ndof(k);
+        let d0 = link_dof(k) - ai.z;
+        for (var rr = 0u; rr < nd; rr++) {
+          let w = (sgn * ldS(k, rr).a) * sc_f;
+          let idx = d0 + rr;
+          if (val_f.x) { clos_record_j(lr0 + 2u, g_row0 + 2u, idx, w.x); }
+          if (val_f.y) { clos_record_j(lr0 + 3u, g_row0 + 3u, idx, w.y); }
+          if (val_f.z) { clos_record_j(lr0 + 4u, g_row0 + 4u, idx, w.z); }
+        }
+      }
+    }
+    let qErr = qmul(qB, qconj(qmul(qA, axB4)));
+    let sgn = select(-1.0, 1.0, qErr.w >= 0.0);
+    let ang_err = 2.0 * sgn * qErr.xyz;
+    let dirs_a = array<vec3f, 3>(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
+    for (var r = 0u; r < 3u; r++) {
+      let sc = sc_f[r];
+      if (val_f[r]) {
+        wBldValid[lr0 + 2u + r] = 1u;
+        wBldRowArt[lr0 + 2u + r] = art_id;
+        wBldRowLA[lr0 + 2u + r] = pl;
+        wBldRowLB[lr0 + 2u + r] = cl;
+      }
+      let phi = clos_clamp_phi(ang_err[r] * sc);
+      art[A_CLOS_RHS + g_row0 + 2u + r] = P.beta * phi / P.dt;
+      let bo = bbase + (2u + r) * 4u;
+      art[bo + 0u] = dirs_a[r].x; art[bo + 1u] = dirs_a[r].y; art[bo + 2u] = dirs_a[r].z; art[bo + 3u] = sc;
+    }
+    clos_seed_warm_load(c, n_rows, g_row0);
+    return;
+  }
+
   // Positional group (rows 0..2): spherical, revolute, fixed.
   var nsq_p = vec3f(0.0);
   for (var ii = 0u; ii < n_diff; ii++) {
@@ -678,7 +823,7 @@ fn clos_build_rows_one(c: u32) {
       let bo = bbase + (3u + r) * 4u;
       art[bo + 0u] = dirs_a[r].x; art[bo + 1u] = dirs_a[r].y; art[bo + 2u] = dirs_a[r].z; art[bo + 3u] = sc;
     }
-  } else if (kind == CLOS_FIXED) {
+  } else if (kind == CLOS_FIXED || (kind == CLOS_SPHERICAL && (flags & 16u) != 0u)) {
     var nsq_f = vec3f(0.0);
     for (var ii = 0u; ii < n_diff; ii++) {
       let i = n_diff - 1u - ii;
@@ -716,9 +861,12 @@ fn clos_build_rows_one(c: u32) {
         }
       }
     }
-    let qErr = qmul(qB, qconj(qmul(qA, axB4)));
-    let sgn = select(-1.0, 1.0, qErr.w >= 0.0);
-    let ang_err = 2.0 * sgn * qErr.xyz;
+    var ang_err = vec3f(0.0);
+    if (kind == CLOS_FIXED) {
+      let qErr = qmul(qB, qconj(qmul(qA, axB4)));
+      let sgn = select(-1.0, 1.0, qErr.w >= 0.0);
+      ang_err = 2.0 * sgn * qErr.xyz;
+    }
     for (var r = 0u; r < 3u; r++) {
       let sc = sc_f[r];
       if (val_f[r]) {
@@ -905,7 +1053,7 @@ fn clos_assemble_block_G(blk_id: u32, tid: u32, wg: u32) {
     let rb = blk.row_start + b;
     if (a == b) {
       let s0 = clos_dot_jy_sparse(blk.row_start, a, ra);
-      art[g_base + a * n + a] = s0 + F_CLOS_CFM;
+      art[g_base + a * n + a] = s0 + clos_row_cfm(blk, a);
     } else {
       let s0 = clos_dot_jy_sparse(blk.row_start, a, rb);
       let s1 = clos_dot_jy_sparse(blk.row_start, b, ra);
@@ -1150,6 +1298,103 @@ fn clos_build_one(c: u32) {
     return;
   }
 
+  if (kind == CLOS_PRISMATIC) {
+    let ap = qrot(qA, axA4.xyz);
+    var e1 = cross(ap, vec3f(1.0, 0.0, 0.0));
+    if (dot(e1, e1) < 1e-6) { e1 = cross(ap, vec3f(0.0, 1.0, 0.0)); }
+    e1 = normalize(e1);
+    let e2 = cross(ap, e1);
+    var Jp: array<f32, JDIM>;
+    for (var k = 0u; k < JDIM; k++) { Jp[k] = 0.0; }
+    if (cl >= 0) { add_gen_jac(u32(cl), pm, 1.0, e1, e2, ap, ai.z, &Jp); }
+    if (pl >= 0) { add_gen_jac(u32(pl), pm, -1.0, e1, e2, ap, ai.z, &Jp); }
+    let err_pr = array<f32, 2>(dot(e1, gap), dot(e2, gap));
+    let dirs_pr = array<vec3f, 2>(e1, e2);
+    var gmax_pr = 0.0;
+    var nsq_pr: array<f32, 2>;
+    for (var r = 0u; r < 2u; r++) {
+      var s = 0.0;
+      for (var k = 0u; k < ai.w; k++) { let v = Jp[r * NDA + k]; s += v * v; }
+      nsq_pr[r] = s;
+      gmax_pr = max(gmax_pr, s);
+    }
+    for (var r = 0u; r < 2u; r++) {
+      let valid = clos_row_norm_valid(nsq_pr[r], gmax_pr);
+      let sc = select(0.0, 1.0 / sqrt(nsq_pr[r]), valid);
+      let gr = g_row0 + r;
+      if (valid) {
+        var tau: array<f32, NDA>;
+        var y: array<f32, NDA>;
+        for (var k = 0u; k < NDA; k++) { tau[k] = select(0.0, Jp[r * NDA + k] * sc, k < ai.w); }
+        art_solve_gen(art_id, &tau, &y);
+        for (var k = 0u; k < ai.w; k++) { art[A_CLOS_J + gr * NDA + k] = tau[k]; art[A_CLOS_Y + gr * NDA + k] = y[k]; }
+      } else {
+        for (var k = 0u; k < ai.w; k++) { art[A_CLOS_J + gr * NDA + k] = 0.0; art[A_CLOS_Y + gr * NDA + k] = 0.0; }
+      }
+      let phi = clos_clamp_phi(err_pr[r] * sc);
+      art[A_CLOS_RHS + gr] = P.beta * phi / P.dt;
+      let bo = bbase + r * 4u;
+      art[bo + 0u] = dirs_pr[r].x; art[bo + 1u] = dirs_pr[r].y; art[bo + 2u] = dirs_pr[r].z; art[bo + 3u] = sc;
+    }
+    let ex = vec3f(1.0, 0.0, 0.0);
+    let ey = vec3f(0.0, 1.0, 0.0);
+    let ez = vec3f(0.0, 0.0, 1.0);
+    var Ja: array<f32, JDIM>;
+    for (var k = 0u; k < JDIM; k++) { Ja[k] = 0.0; }
+    if (cl >= 0) {
+      add_gen_ang(u32(cl), 1.0, ex, ey, ai.z, &Ja);
+      var l = cl;
+      loop {
+        if (l < 0) { break; }
+        let ku = u32(l);
+        for (var rr = 0u; rr < link_ndof(ku); rr++) { Ja[2u * NDA + link_dof(ku) + rr - ai.z] += dot(ez, ldS(ku, rr).a); }
+        l = link_parent(ku);
+      }
+    }
+    if (pl >= 0) {
+      add_gen_ang(u32(pl), -1.0, ex, ey, ai.z, &Ja);
+      var l = pl;
+      loop {
+        if (l < 0) { break; }
+        let ku = u32(l);
+        for (var rr = 0u; rr < link_ndof(ku); rr++) { Ja[2u * NDA + link_dof(ku) + rr - ai.z] -= dot(ez, ldS(ku, rr).a); }
+        l = link_parent(ku);
+      }
+    }
+    let qErr = qmul(qB, qconj(qmul(qA, axB4)));
+    let sgn = select(-1.0, 1.0, qErr.w >= 0.0);
+    let ang_err = 2.0 * sgn * qErr.xyz;
+    let dirs_a = array<vec3f, 3>(ex, ey, ez);
+    var gmax_f = 0.0;
+    var nsq_f: array<f32, 3>;
+    for (var r = 0u; r < 3u; r++) {
+      var s = 0.0;
+      for (var k = 0u; k < ai.w; k++) { let v = Ja[r * NDA + k]; s += v * v; }
+      nsq_f[r] = s;
+      gmax_f = max(gmax_f, s);
+    }
+    for (var r = 0u; r < 3u; r++) {
+      let valid = clos_row_norm_valid(nsq_f[r], gmax_f);
+      let sc = select(0.0, 1.0 / sqrt(nsq_f[r]), valid);
+      let gr = g_row0 + 2u + r;
+      if (valid) {
+        var tau: array<f32, NDA>;
+        var y: array<f32, NDA>;
+        for (var k = 0u; k < NDA; k++) { tau[k] = select(0.0, Ja[r * NDA + k] * sc, k < ai.w); }
+        art_solve_gen(art_id, &tau, &y);
+        for (var k = 0u; k < ai.w; k++) { art[A_CLOS_J + gr * NDA + k] = tau[k]; art[A_CLOS_Y + gr * NDA + k] = y[k]; }
+      } else {
+        for (var k = 0u; k < ai.w; k++) { art[A_CLOS_J + gr * NDA + k] = 0.0; art[A_CLOS_Y + gr * NDA + k] = 0.0; }
+      }
+      let phi = clos_clamp_phi(ang_err[r] * sc);
+      art[A_CLOS_RHS + gr] = P.beta * phi / P.dt;
+      let bo = bbase + (2u + r) * 4u;
+      art[bo + 0u] = dirs_a[r].x; art[bo + 1u] = dirs_a[r].y; art[bo + 2u] = dirs_a[r].z; art[bo + 3u] = sc;
+    }
+    clos_seed_warm_load(c, n_rows, g_row0);
+    return;
+  }
+
   let ex = vec3f(1.0, 0.0, 0.0);
   let ey = vec3f(0.0, 1.0, 0.0);
   let ez = vec3f(0.0, 0.0, 1.0);
@@ -1225,7 +1470,7 @@ fn clos_build_one(c: u32) {
       let bo = bbase + (3u + r) * 4u;
       art[bo + 0u] = dirs_a[r].x; art[bo + 1u] = dirs_a[r].y; art[bo + 2u] = dirs_a[r].z; art[bo + 3u] = sc;
     }
-  } else if (kind == CLOS_FIXED) {
+  } else if (kind == CLOS_FIXED || (kind == CLOS_SPHERICAL && (flags & 16u) != 0u)) {
     var Ja: array<f32, JDIM>;
     for (var k = 0u; k < JDIM; k++) { Ja[k] = 0.0; }
     if (cl >= 0) {
@@ -1248,9 +1493,12 @@ fn clos_build_one(c: u32) {
         l = link_parent(ku);
       }
     }
-    let qErr = qmul(qB, qconj(qmul(qA, axB4)));
-    let sgn = select(-1.0, 1.0, qErr.w >= 0.0);
-    let ang_err = 2.0 * sgn * qErr.xyz;
+    var ang_err = vec3f(0.0);
+    if (kind == CLOS_FIXED) {
+      let qErr = qmul(qB, qconj(qmul(qA, axB4)));
+      let sgn = select(-1.0, 1.0, qErr.w >= 0.0);
+      ang_err = 2.0 * sgn * qErr.xyz;
+    }
     var gmax_f = 0.0;
     var nsq_f: array<f32, 3>;
     for (var r = 0u; r < 3u; r++) {
@@ -1302,7 +1550,7 @@ fn clos_assemble_block_G(blk_id: u32, tid: u32, wg: u32) {
         let ja = art[ja_base + k];
         if (ja != 0.0) { s0 = fma(ja, art[ya_base + k], s0); }
       }
-      art[g_base + a * n + a] = s0 + F_CLOS_CFM;
+      art[g_base + a * n + a] = s0 + clos_row_cfm(blk, a);
     } else {
       let jb_base = A_CLOS_J + rb * NDA;
       let yb_base = A_CLOS_Y + rb * NDA;
