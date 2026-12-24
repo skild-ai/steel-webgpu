@@ -25,20 +25,34 @@ async function compareInPage({ frames, engine }: { frames: number; engine: strin
   const device = await initDevice();
   const at = (x: number, y: number, z: number) => [x, y, z, 0, 0, 0, 1];
   const solver = { substeps: 4, iterations: 8, enable_joint_limits: true };
-  const build = (fill: (b: any, box: (xform: number[], shape?: object, body?: object) => number) => void, extra = {}) => {
+  const build = (fill: (b: any, box: (xform: number[], shape?: object, body?: object) => number, rodAnchors: object[]) => void, extra = {}) => {
     const b = new SceneBuilder();
+    const rodAnchors: object[] = [];
     b.addGroundPlane();
-    fill(b, (xform, shape = {}, body = {}) => {
-      const id = b.addBody({ xform, ...body });
-      b.addShapeBox(id, { hx: 0.1, hy: 0.1, hz: 0.1, ...shape });
-      return id;
-    });
-    return b.finalize({ solver: { ...solver, ...extra } });
+    fill(
+      b,
+      (xform, shape = {}, body = {}) => {
+        const id = b.addBody({ xform, ...body });
+        b.addShapeBox(id, { hx: 0.1, hy: 0.1, hz: 0.1, ...shape });
+        return id;
+      },
+      rodAnchors,
+    );
+    const scene = b.finalize({ solver: { ...solver, ...extra } });
+    if (rodAnchors.length) scene.json.rod_anchors = rodAnchors;
+    return scene;
   };
   const piles = (count: number) => (_: any, box: any) => {
     for (let p = 0; p < count; p++) {
       for (let i = 0; i < 8; i++) box(at((p % 4) * 5 + (i & 1) * 0.2, (p >> 2) * 5 + ((i >> 1) & 1) * 0.2, 0.1 + (i >> 2) * 0.2));
     }
+  };
+  // Two cable segments whose root follows `anchor` at `offset` from its start `from`.
+  const hang = (b: any, rodAnchors: object[], anchor: number, from: number[], offset: number[]) => {
+    const start = from.map((v, i) => v + offset[i]);
+    const segs = [0, 1].map((i) => b.addBody({ xform: at(start[0] + 0.1 + 0.2 * i, start[1], start[2]), mass: 0.05 }));
+    b.addJointCable(segs[0], segs[1], { parentXform: at(0.1, 0, 0), childXform: at(-0.1, 0, 0), bendStiffness: 0.01, twistStiffness: 0.1 });
+    rodAnchors.push({ body: segs[0], anchor_body: anchor, offset: [offset[0] + 0.1, offset[1], offset[2]], quat: [0, 0, 0, 1] });
   };
   const scenes: Record<string, () => any> = {
     // Body 0 slides into body 1 and knocks it away; bodies 2 and 3 are a stack to one side.
@@ -86,6 +100,18 @@ async function compareInPage({ frames, engine }: { frames: number; engine: strin
         },
         { velocity_iterations: 2, prepare_interval: 2 },
       ),
+    // A cable hanging from body 0, a box sliding on the floor.
+    'cable from box': () =>
+      build((b, box, rodAnchors) => {
+        hang(b, rodAnchors, box(at(0, 0, 0.1), { mu: 0.1 }, { twist: [2, 0, 0, 0, 0, 0] }), [0, 0, 0.1], [0.15, 0, 0.3]);
+      }),
+    // A cable hanging from body 0, a hinged arm swinging down.
+    'cable from arm': () =>
+      build((b, box, rodAnchors) => {
+        const arm = box(at(0.5, 0, 1.5), { hx: 0.4, hy: 0.05, hz: 0.05 });
+        b.addJointRevolute(-1, arm, { axis: [0, 1, 0], parentXform: at(0, 0, 1.5), childXform: at(-0.5, 0, 0) });
+        hang(b, rodAnchors, arm, [0.5, 0, 1.5], [0.5, 0, 0]);
+      }),
   };
   const out: Record<string, Result> = {};
   for (const [name, scene] of Object.entries(scenes)) {
@@ -157,6 +183,14 @@ try {
   check(
     results.sliders.samples.every((s) => !together(s, 2, 3)), // articulations follow the two bodies
     'sliders: each slider has its own bin',
+  );
+  check(
+    results['cable from box'].samples.every((s) => s.nodes[0] === 0),
+    'cable from box: the box shares the cable bin',
+  );
+  check(
+    results['cable from arm'].samples.every((s) => s.nodes[3] === 0), // the arm's articulation follows the three bodies
+    'cable from arm: the arm shares the cable bin',
   );
   check(problems.length === 0, `no console errors or warnings ${problems.join(' | ')}`);
 } finally {

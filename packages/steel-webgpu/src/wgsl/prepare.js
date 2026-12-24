@@ -2111,7 +2111,7 @@ fn build_patch_cooperative(tid: u32, sp: u32) {
 // Contact islands for the solve (Sim option solveIslands): nodes (free bodies, articulations, cables) joined by the
 // scheduled units, packed into BINS bins of similar cost. solveMain runs one workgroup per bin, so S_PORD is laid out by
 // bin, then color, with a color table per bin. Static links and kinematic bodies never move in the solve and join nothing.
-// `pinned` nodes share bin 0: cables, solved by one workgroup, and the articulations of the level-parallel path.
+// `pinned` nodes share bin 0: cables, solved by one workgroup, with their anchors, and the articulations of the level-parallel path.
 function buildBinsWGSL(C) {
   const closures = (C.DIRECT_CLOSURE ?? 0) === 1 && (C.NCLOS ?? 0) > 0;
   return /* wgsl */ `
@@ -2154,15 +2154,15 @@ fn build_bins(tid: u32, nu: u32, total: u32) {
 ${
   C.HAS_CABLES
     ? `    pin = i32(NB + NA);
-    for (var a = 0u; a < ROD_NA; a++) { island_join(pin, i32(NB + NA + a)); }
+    // The bodies cables hang from or are clamped to: the cable solve reads their twist and pushes back on them.
+    for (var a = 0u; a < ROD_NA; a++) {
+      island_join(pin, i32(NB + NA + a));
+      island_join(pin, island_node(i32(statU[RU_ANCHOR + a * 2u]) - 1));
+    }
+    for (var c = 0u; c < ROD_NCLOS; c++) { island_join(pin, island_node(i32(statU[RU_CLOS + c * 4u + 3u]) - 1)); }
 `
     : ''
 }${
-    C.ROD_REACTION
-      ? `    for (var c = 0u; c < ROD_NCLOS; c++) { island_join(pin, island_node(i32(statU[RU_CLOS + c * 4u + 3u]) - 1)); }
-`
-      : ''
-  }${
     C.BIN_PIN_ARTS
       ? `    if (pin < 0) { pin = i32(NB); }
     for (var a = 0u; a < NA; a++) { island_join(pin, i32(NB + a)); }

@@ -39,12 +39,10 @@ describe('solveIslands shaders', () => {
     for (const { code } of solveSplitStages({ ...base, BINS: 8 })) expect(code).toMatch(/if \(is_kinematic\(b\)\) \{/);
   });
 
-  it('keeps cables and the nodes their clamps pull on in one bin', () => {
-    const code = stage(
-      prepareSplitStages({ ...base, BINS: 8, HAS_CABLES: 1, ROD_NA: 2, ROD_NCLOS: 1, ROD_REACTION: 1, ROD_ALL_SPATIAL: 1 }),
-      'prepareSched',
-    ).code;
+  it('keeps cables and the bodies they hang from or are clamped to in one bin', () => {
+    const code = stage(prepareSplitStages({ ...base, BINS: 8, HAS_CABLES: 1, ROD_NA: 2, ROD_NCLOS: 1, ROD_ALL_SPATIAL: 1 }), 'prepareSched').code;
     expect(code).toContain('island_join(pin, i32(NB + NA + a));');
+    expect(code).toContain('island_join(pin, island_node(i32(statU[RU_ANCHOR + a * 2u]) - 1));');
     expect(code).toContain('island_join(pin, island_node(i32(statU[RU_CLOS + c * 4u + 3u]) - 1));');
   });
 });
