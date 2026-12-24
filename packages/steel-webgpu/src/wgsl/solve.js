@@ -129,6 +129,15 @@ function solveFlags(C) {
   };
 }
 
+// With several solve workgroups, none of them writes a kinematic body: readers use its prescribed twist.
+const KINEMATIC = /* wgsl */ `fn is_kinematic(b: i32) -> bool { return body_kind(b) == 1u && (body_flags(b) & 1u) != 0u; }
+`;
+const KINEMATIC_SNAP = /* wgsl */ `  if (is_kinematic(b)) {
+    if (body_inactive(b)) { return array<vec3f, 2>(vec3f(0.0), vec3f(0.0)); }
+    return array<vec3f, 2>(vel[b * 2].xyz, vel[b * 2 + 1].xyz);
+  }
+`;
+
 function solveCoreWGSL(C, hooks = {}, splitPost = false) {
   const f = solveFlags(C);
   const {
@@ -490,12 +499,13 @@ ${
 const WG: u32 = 256u;
 ${
   bins
-    ? `var<private> gbin: u32;  // this workgroup's bin
+    ? `${KINEMATIC}var<private> gbin: u32;  // this workgroup's bin
 var<workgroup> wbusy: u32;
 fn own_node(n: i32) -> bool { return select(0u, atomicLoad(&sched[S_BNODE + u32(max(n, 0))]), n >= 0) == gbin; }
 fn own_body(b: u32) -> bool { return own_node(body_node(i32(b))); }
-// Kinematic bodies join no island: every bin reads their twist, only bin 0 publishes it.
-fn sees_body(b: u32) -> bool { return own_body(b) || (body_kind(i32(b)) == 1u && (body_flags(i32(b)) & 1u) != 0u); }
+// Kinematic bodies join no island. Every bin reads their prescribed twist from vel and none writes it.
+fn sees_body(b: u32) -> bool { return own_body(b) || is_kinematic(i32(b)); }
+fn moves_body(b: u32) -> bool { return own_body(b) && !is_kinematic(i32(b)); }
 fn own_unit(us: u32) -> bool { return atomicLoad(&sched[S_BUNIT + us]) == gbin; }
 ${
   hasArt
@@ -1046,7 +1056,7 @@ ${
 
 fn snap_tw(b: i32) -> array<vec3f, 2> {
   if (b < 0) { return array<vec3f, 2>(vec3f(0.0), vec3f(0.0)); }
-  let o = A_SNAP + u32(b) * 8u;
+${bins ? KINEMATIC_SNAP : ''}  let o = A_SNAP + u32(b) * 8u;
   return array<vec3f, 2>(ld3(o), ld3(o + 4u));
 }
 `
@@ -2574,7 +2584,7 @@ ${hasDense ? '    wnd = min(atomicLoad(&sched[S_META + 3u]), MAXDENSE);\n' : ''}
   for (var i = tid; i < NCOL + 2u; i += WG) { wcs[i] = atomicLoad(&sched[${bins ? 'S_BCSTART + gbin * (NCOL + 2u)' : 'S_CSTART'} + i]); }
 ${
   hasArt
-    ? `${hasPrepAmort ? '  let prep_frozen_a = (P.amort.x & 16u) != 0u;\n  for (var i = tid; i < ND; i += WG) { aqd[i] = select(art[A_QDH + i], art[A_QD + i], prep_frozen_a); }\n' : '  for (var i = tid; i < ND; i += WG) { aqd[i] = art[A_QDH + i]; }\n'}${
+    ? `${hasPrepAmort ? `  let prep_frozen_a = (P.amort.x & 16u) != 0u;\n  for (var i = tid; i < ND; i += WG) { ${only('own_dof(i)')}aqd[i] = select(art[A_QDH + i], art[A_QD + i], prep_frozen_a); }\n` : '  for (var i = tid; i < ND; i += WG) { aqd[i] = art[A_QDH + i]; }\n'}${
         hasSleep
           ? `  // The load is striped by DOF, the sleep mask by articulation.
   // Finish every lane's predicted velocity write before zeroing any
@@ -2809,7 +2819,7 @@ ${
   hasVpass
     ? `    if (ph_i == ${1 + (hasCti ? 1 : 0)}u) {
 ${pinchBlocks ? '      solve_pinch_blocks(tid, P.iterations);\n      workgroupBarrier();\n' : ''}      for (var b = tid; b < NB; b += WG) {
-${bins ? '        if (!sees_body(b)) { continue; }\n' : ''}        st3(A_SNAP + b * 8u, tw[b * 2u].xyz); st3(A_SNAP + b * 8u + 4u, tw[b * 2u + 1u].xyz);
+${bins ? '        if (!moves_body(b)) { continue; }\n' : ''}        st3(A_SNAP + b * 8u, tw[b * 2u].xyz); st3(A_SNAP + b * 8u + 4u, tw[b * 2u + 1u].xyz);
       }
 ${hasArt ? `      for (var i = tid; i < ND; i += WG) { ${only('own_dof(i)')}art[A_SNAP + NB * 8u + i] = aqd[i]; }\n` : ''}      for (var us = tid; us < ws.x; us += WG) {
 ${bins ? '        if (!own_unit(us)) { continue; }\n' : ''}        let key = atomicLoad(&sched[S_UKEY + us]);
@@ -2859,7 +2869,7 @@ ${hasVpass ? '  vpass = false;\n' : pinchBlocks ? '  solve_pinch_blocks(tid, P.i
         ? `  // Hand off solved velocities & generalized qd to parallel-compiled solvePost stage
   // (also publish articulated link twists to vel[] for rod anchors, velocity-swept AABBs, and tape).
   for (var b = tid; b < NB; b += WG) {
-${bins ? '    if (!own_body(b)) { continue; }\n' : ''}    let kind = body_kind(i32(b));
+${bins ? '    if (!moves_body(b)) { continue; }\n' : ''}    let kind = body_kind(i32(b));
     if (kind == 1u || kind == 2u) {
       vel[b * 2u] = tw[b * 2u];
       vel[b * 2u + 1u] = tw[b * 2u + 1u];
@@ -2872,7 +2882,7 @@ ${hasArt ? `  for (var i = tid; i < ND; i += WG) { ${only('own_dof(i)')}art[A_QD
   if (block_len_acc > 1u) {
     let inv_k = 1.0 / f32(block_len_acc);
     for (var b = tid; b < NB; b += WG) {
-${bins ? '      if (!own_body(b)) { continue; }\n' : ''}      let vo = A_VMEAN + b * 8u;
+${bins ? '      if (!moves_body(b)) { continue; }\n' : ''}      let vo = A_VMEAN + b * 8u;
       ${hasVpass ? 'let sb = snap_tw(i32(b)); let v = sb[0] * inv_k; let w = sb[1] * inv_k;' : 'let v = tw[b * 2u].xyz * inv_k; let w = tw[b * 2u + 1u].xyz * inv_k;'}
       if (prep_first_acc) {
         st3(vo, v); st3(vo + 4u, w);
@@ -3127,6 +3137,7 @@ ${convOn ? '    atomicStore(&stats[9], pos_sweeps);\n' : ''}    // Later prepare
 
 function solvePostWGSL(C) {
   const { hasArt, hasDense, hasPatch, hasVpass, hasCables, hasPrepAmort } = solveFlags(C);
+  const bins = (C.BINS ?? 1) > 1;
   const defs = defaultsWGSL(C, SOLVE_DEFAULTS);
   const uses = ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'warm', 'art', 'stats'];
   return (
@@ -3136,10 +3147,10 @@ function solvePostWGSL(C) {
     (hasArt ? ART_SOLVE : ART_MIN) +
     /* wgsl */ `
 const WG: u32 = 256u;
-
+${bins ? KINEMATIC : ''}
 fn snap_tw(b: i32) -> array<vec3f, 2> {
   if (b < 0) { return array<vec3f, 2>(vec3f(0.0), vec3f(0.0)); }
-  let o = A_SNAP + u32(b) * 8u;
+${bins ? KINEMATIC_SNAP : ''}  let o = A_SNAP + u32(b) * 8u;
   return array<vec3f, 2>(ld3(o), ld3(o + 4u));
 }
 
@@ -3272,7 +3283,7 @@ ${
     var v = vel[b * 2u].xyz; var w = vel[b * 2u + 1u].xyz;
     let damp = select(1.0 - body_limits(i32(b)).x * dt_int, 1.0, (body_flags(i32(b)) & 1u) != 0u);
     vel[b * 2u] = vec4f(v, 0.0); vel[b * 2u + 1u] = vec4f(w * damp, 0.0);
-${hasVpass ? '    let s = snap_tw(i32(b)); v = s[0]; w = s[1];\n' : ''}${hasPrepAmort ? '    if (use_vmean) { v = ld3(A_VMEAN + b * 8u); w = ld3(A_VMEAN + b * 8u + 4u); }\n' : ''}    if (node_asleep(i32(b))) { vel[b * 2u] = vec4f(0.0); vel[b * 2u + 1u] = vec4f(0.0); continue; }
+${hasVpass ? '    let s = snap_tw(i32(b)); v = s[0]; w = s[1];\n' : ''}${hasPrepAmort ? `    if (use_vmean${bins ? ' && !is_kinematic(i32(b))' : ''}) { v = ld3(A_VMEAN + b * 8u); w = ld3(A_VMEAN + b * 8u + 4u); }\n` : ''}    if (node_asleep(i32(b))) { vel[b * 2u] = vec4f(0.0); vel[b * 2u + 1u] = vec4f(0.0); continue; }
     let c = poses[P_BODY + b * 2u].xyz + v * dt_int;
     var q = poses[P_BODY + b * 2u + 1u];
     q = normalize(q + 0.5 * dt_int * qmul(vec4f(w, 0.0), q));

@@ -65,6 +65,27 @@ async function compareInPage({ frames, engine }: { frames: number; engine: strin
       }),
     sleeping: () => build(piles(6), { enable_sleeping: true }),
     piles: () => build(piles(16)),
+    // Two boxes far apart on one moving slab, with the velocity pass and frozen prepare blocks reading its twist.
+    kinematic: () =>
+      build(
+        (_, box) => {
+          box(at(0, 0, 0.2), { hx: 4, hy: 1, hz: 0.1 }, { kinematic: true, twist: [0.4, 0, 0, 0, 0, 0.1] });
+          box(at(-3, 0, 0.4));
+          box(at(3, 0, 0.4));
+        },
+        { velocity_iterations: 2, prepare_interval: 2 },
+      ),
+    // Two separate sliders, each in its own bin.
+    sliders: () =>
+      build(
+        (b, box) => {
+          for (const x of [0, 4]) {
+            const slide = box(at(x, 0, 0.6), {}, { twist: [0.5 + x, 0, 0, 0, 0, 0] });
+            b.addJointPrismatic(-1, slide, { axis: [1, 0, 0], parentXform: at(x, 0, 0.6) });
+          }
+        },
+        { velocity_iterations: 2, prepare_interval: 2 },
+      ),
   };
   const out: Record<string, Result> = {};
   for (const [name, scene] of Object.entries(scenes)) {
@@ -128,6 +149,14 @@ try {
   check(
     results.piles.samples.every((s) => s.busy === 8),
     'piles: sixteen piles use all eight bins',
+  );
+  check(
+    results.kinematic.samples.every((s) => !together(s, 1, 2)),
+    'kinematic: the boxes on the slab keep separate bins',
+  );
+  check(
+    results.sliders.samples.every((s) => !together(s, 2, 3)), // articulations follow the two bodies
+    'sliders: each slider has its own bin',
   );
   check(problems.length === 0, `no console errors or warnings ${problems.join(' | ')}`);
 } finally {

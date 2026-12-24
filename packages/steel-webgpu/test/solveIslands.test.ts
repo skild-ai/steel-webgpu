@@ -23,9 +23,20 @@ describe('solveIslands shaders', () => {
   it('publishes velocities, snapshots and block means only for the nodes a bin owns', () => {
     const code = stage(solveSplitStages({ ...base, BINS: 8 }), 'solveMain').code;
     expect(code).toContain('if (!own_dof(i)) { continue; } art[A_QD + i] = aqd[i];');
-    expect(code).toMatch(/if \(!own_body\(b\)\) \{ continue; \}\s+let vo = A_VMEAN/);
+    expect(code).toMatch(/if \(!moves_body\(b\)\) \{ continue; \}\s+let vo = A_VMEAN/);
+    expect(code).toMatch(/if \(!moves_body\(b\)\) \{ continue; \}\s+st3\(A_SNAP/);
+    expect(code).toMatch(/if \(!moves_body\(b\)\) \{ continue; \}\s+let kind = body_kind\(i32\(b\)\);\s+if \(kind == 1u \|\| kind == 2u\) \{\s+vel\[/);
     expect(code).toMatch(/if \(!own_dof\(i\)\) \{ continue; \}\s+let qdo = A_VMEAN/);
     expect(code).toMatch(/if \(!own_unit\(atomicLoad\(&sched\[S_RUNIT \+ idx\]\)\)\) \{ continue; \}/);
+  });
+
+  it('loads only the joint speeds a bin owns', () => {
+    const code = stage(solveSplitStages({ ...base, BINS: 8 }), 'solveMain').code;
+    expect(code).toContain('if (!own_dof(i)) { continue; } aqd[i] = select(art[A_QDH + i], art[A_QD + i], prep_frozen_a);');
+  });
+
+  it('reads the prescribed twist of kinematic bodies in every stage', () => {
+    for (const { code } of solveSplitStages({ ...base, BINS: 8 })) expect(code).toMatch(/if \(is_kinematic\(b\)\) \{/);
   });
 
   it('keeps cables and the nodes their clamps pull on in one bin', () => {
