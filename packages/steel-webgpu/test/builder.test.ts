@@ -49,7 +49,7 @@ test('addJointDistance packs JT_DISTANCE (type 5) with 6 dofs, 7 coords, and rad
   const bob = b.addBody({ xform: [0, 0, 0.5, 0, 0, 0, 1], mass: 1 });
   b.addJointFixed(-1, base, { parentXform: [0, 0, 1, 0, 0, 0, 1] });
   b.addJointDistance(base, bob, { minDistance: 0.2, maxDistance: 1.5, q: [0, 0, -0.5, 0, 0, 0, 1] });
-  const J = b.finalize().json.joints;
+  const J = b.finalize().json.joints as Record<string, any>;
   expect(J.type).toEqual([3, 5]);
   expect(J.qd_start[2] - J.qd_start[1]).toBe(6);
   expect(J.q_start[2] - J.q_start[1]).toBe(7);
@@ -65,7 +65,7 @@ test('addLoopClosure supports prismatic closures and damped ball closures', () =
   b.addJointRevolute(b0, b1, { axis: [0, 1, 0] });
   b.addLoopClosure({ type: 'prismatic', parent: -1, child: b1, axis: [1, 0, 0] });
   b.addLoopClosure({ type: 'ball', parent: -1, child: b1, relativeDamping: 0.25, relativeInertia: 0.05 });
-  const J = b.finalize().json.joints;
+  const J = b.finalize().json.joints as Record<string, any>;
   expect(J.type.slice(2)).toEqual([0, 2]);
   expect(J.articulation.slice(2)).toEqual([-1, -1]);
   expect(J.loop_damping).toEqual([0, 0, 0, 0.25]);

@@ -832,11 +832,12 @@ describe('prepareWGSL & solveWGSL generation', () => {
   });
 
   it('validates two-way rod_anchors WGSL across spatial, chunked, and non-spatial solve paths with naga', () => {
-    for (const variant of [
+    const variants: Array<Record<string, number>> = [
       { ROD_ALL_SPATIAL: 1, ROD_CHUNK_ON: 0, SG: 0, SG32: 0 },
       { ROD_ALL_SPATIAL: 1, ROD_CHUNK_ON: 1, ROD_NCHUNK: 4, ROD_ALL_CHUNKED: 1, SG: 0, SG32: 0 },
       { ROD_ALL_SPATIAL: 0, ROD_CHUNK_ON: 0, SG: 0, SG32: 0 },
-    ]) {
+    ];
+    for (const variant of variants) {
       const C = legacyC({
         HAS_CABLES: 1,
         SLEEP: 1,
