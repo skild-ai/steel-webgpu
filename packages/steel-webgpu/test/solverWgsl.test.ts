@@ -4,6 +4,7 @@ import { SceneBuilder } from '../src/builder.js';
 import { Sim, resolveAmortizationSchedule } from '../src/sim.js';
 import { prepareSplitStages, prepareWGSL } from '../src/wgsl/prepare.js';
 import { solveSplitStages, solveWGSL } from '../src/wgsl/solve.js';
+import { rodTreeSolveHooksWGSL } from '../src/wgsl/cable.js';
 import { tapeCaptureWGSL } from '../src/wgsl/backward.js';
 import { contactStoreWGSL, contactUpdateWGSL } from '../src/wgsl/sort.js';
 
@@ -859,4 +860,81 @@ describe('prepareWGSL & solveWGSL generation', () => {
       }
     }
   });
+
+  it('validates JT_DISTANCE tree joints and PRISMATIC/FIXED dense loop closures with naga', () => {
+    const C = legacyC({
+      SLEEP: 1,
+      NLOOP: 2,
+      DIRECT_CLOSURE: 0,
+      JT_FIXED: 3,
+      JT_DISTANCE: 5,
+    });
+    const prepMono = prepareWGSL(C);
+    const solveMono = solveWGSL(C);
+    assertCleanWGSL(prepMono);
+    assertCleanWGSL(solveMono);
+    expect(prepMono).toContain('fn dof_dist_hinv(');
+    expect(prepMono).toContain('link_type(l) == JT_DISTANCE');
+    expect(prepMono).toContain('link_type(ai.x) != JT_FREE && link_type(ai.x) != JT_DISTANCE');
+    expect(prepMono).toContain('if (lkind == 3u)');
+    expect(prepMono).toContain('else if (lkind == 2u || lkind == 3u)');
+    expect(solveMono).toContain('if (link_type(l) == JT_DISTANCE)');
+    expect(solveMono).toContain('t == JT_FREE || t == JT_DISTANCE');
+    for (const st of [...prepareSplitStages(C), ...solveSplitStages(C)]) {
+      assertCleanWGSL(st.code);
+    }
+  });
+
+  it('validates two-way rod_anchors WGSL across spatial, chunked, and non-spatial solve paths with naga', () => {
+    const variants: Array<Record<string, number>> = [
+      { ROD_ALL_SPATIAL: 1, ROD_CHUNK_ON: 0, SG: 0, SG32: 0 },
+      { ROD_ALL_SPATIAL: 1, ROD_CHUNK_ON: 1, ROD_NCHUNK: 4, ROD_ALL_CHUNKED: 1, SG: 0, SG32: 0 },
+      { ROD_ALL_SPATIAL: 0, ROD_CHUNK_ON: 0, SG: 0, SG32: 0 },
+    ];
+    for (const variant of variants) {
+      const C = legacyC({
+        HAS_CABLES: 1,
+        SLEEP: 1,
+        ROD_NA: 2,
+        ROD_NB: 4,
+        ROD_NCLOS: 0,
+        ROD_REACTION: 1,
+        ROD_SLEEP_ON: 1,
+        RU_ART: 100,
+        RU_JOINT: 120,
+        RU_SB: 180,
+        RU_ANCHOR: 200,
+        RU_CLOS: 210,
+        RU_CHUNK_ART: 220,
+        RU_CHUNK: 230,
+        RF_JOINT: 100,
+        RF_ANCHOR: 200,
+        RF_CLOS: 210,
+        A_ROD_Q: 9000,
+        A_ROD_QD: 9100,
+        A_ROD_VHAT: 9200,
+        A_ROD_REC: 9300,
+        A_ROD_ACC: 10000,
+        A_ROD_TWIST: 10400,
+        A_ROD_SLP: 10500,
+        A_ROD_IMP: 10520,
+        A_ROD_EXTRA: 10600,
+        A_ROD_CLOS: 10700,
+        A_ROD_CLOS_K: 10800,
+        A_ROD_ANC_IMP: 10900,
+        A_ROD_RESP: 11000,
+        A_ROD_RESP_EXACT: 11200,
+        A_ROD_ACT: 11400,
+        A_ROD_WGT: 11420,
+        A_ROD_CHUNK: 11440,
+        ...variant,
+      });
+      const hooks = rodTreeSolveHooksWGSL(C);
+      assertCleanWGSL(prepareWGSL(C));
+      assertCleanWGSL(solveWGSL(C, { rodHooks: hooks }));
+      for (const st of [...prepareSplitStages(C), ...solveSplitStages(C, { rodHooks: hooks })]) {
+        assertCleanWGSL(st.code);
+      }
+    }
+  }, 30_000);
 });

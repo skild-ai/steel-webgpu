@@ -168,12 +168,18 @@ export class Sim {
     const loops = [];
     for (const [art, js] of artJoints) {
       if (art < 0) { loops.push(...js); continue; }
-      if (js.length === 1 && (J.type[js[0]] === JT.FREE || J.type[js[0]] === JT.DISTANCE)) continue;
+      if (js.length === 1 && J.type[js[0]] === JT.FREE) continue;
       if (js.some((j) => J.type[j] === JT.CABLE)) {
-        const unsupported = js.find((j) => J.type[j] !== JT.CABLE && J.type[j] !== JT.FREE);
+        const cableChildSet = new Set(js.filter((j) => J.type[j] === JT.CABLE).map((j) => J.child[j]));
+        const unsupported = js.find((j) => {
+          const t = J.type[j];
+          if (t === JT.CABLE || t === JT.FREE) return false;
+          if (t === JT.FIXED && (J.parent[j] < 0 || !cableChildSet.has(J.parent[j]))) return false;
+          return true;
+        });
         if (unsupported !== undefined) {
           throw new Error(
-            `Rod/cable articulation ${art} contains unsupported non-FREE joint type ${J.type[unsupported]} on body ${J.child[unsupported]}; mixed rod/arm or FIXED-root rod trees are not yet supported`
+            `Rod/cable articulation ${art} contains unsupported joint type ${J.type[unsupported]} on body ${J.child[unsupported]}; mixed rod/arm trees are not yet supported`
           );
         }
         continue;
@@ -182,14 +188,13 @@ export class Sim {
       const linkStart = links.length, dofStart = dofs.length;
       const localLink = new Map();
       for (const j of js) {
-        // Steel steps DISTANCE joints as FREE ones (their distance limits are not enforced there).
-        const t = J.type[j] === JT.DISTANCE ? JT.FREE : J.type[j];
+        const t = J.type[j];
         if (t === JT.CABLE) continue;
         const b = J.child[j];
         const l = links.length;
         localLink.set(b, l);
         const parentLink = J.parent[j] >= 0 ? localLink.get(J.parent[j]) : -1;
-        if (t !== JT.FIXED && t !== JT.REVOLUTE && t !== JT.PRISMATIC && t !== JT.BALL && t !== JT.FREE && t !== JT.D6) throw new Error(`joint type ${t} is not supported yet`);
+        if (t !== JT.FIXED && t !== JT.REVOLUTE && t !== JT.PRISMATIC && t !== JT.BALL && t !== JT.FREE && t !== JT.DISTANCE && t !== JT.D6) throw new Error(`joint type ${t} is not supported yet`);
         const ndof = J.qd_start[j + 1] - J.qd_start[j];
         const nq = J.q_start[j + 1] - J.q_start[j];
         const dof = dofs.length, qs = q0.length;
@@ -197,7 +202,8 @@ export class Sim {
           const qd = J.qd_start[j] + k;
           const scalar = t === JT.REVOLUTE || t === JT.PRISMATIC || t === JT.D6;
           // Steel's enable_joint_limits (off by default); bounds beyond 1e5 are Newton's unlimited.
-          const limited = limitsOn && scalar && J.lower[qd] > -1e5 && J.upper[qd] < 1e5;
+          // JT_DISTANCE enforces its radial distance bounds [lower, upper] on dof 0 whenever finite.
+          const limited = ((limitsOn && scalar) || (t === JT.DISTANCE && k === 0)) && (J.lower[qd] > -1e5 || J.upper[qd] < 1e5);
           const friction = SO.enable_joint_friction ? J.friction[qd] : 0;
           const tmode = J.target_mode?.[qd];
           const ke = tmode === 2 ? 0 : J.ke[qd];
@@ -317,7 +323,7 @@ export class Sim {
       ];
       const rqn = Math.hypot(rq[0], rq[1], rq[2], rq[3]) || 1;
       return {
-        type: t === JT.REVOLUTE ? 'revolute' : t === JT.FIXED ? 'fixed' : 'spherical',
+        type: t === JT.REVOLUTE ? 'revolute' : t === JT.FIXED ? 'fixed' : t === JT.PRISMATIC ? 'prismatic' : t === JT.DISTANCE ? 'distance' : 'spherical',
         parentLink: pl, childLink: cl,
         art: bodyArt[J.child[j]],
         parentBody: J.parent[j], childBody: J.child[j],
@@ -329,6 +335,8 @@ export class Sim {
         childAxis: quatRotate(qC, ax),
         axisA: quatRotate(qP, ax),
         axisB: quatRotate(qC, ax),
+        relativeDamping: J.loop_damping?.[j] ?? 0,
+        relativeInertia: J.loop_inertia?.[j] ?? 0,
       };
     });
     const closPlan = directClosureRequested && loopDescs.length > 0
@@ -636,19 +644,31 @@ export class Sim {
     for (const m of mimics) statU[SU.SU_ACON + m.art] = 1;
     if (!directClosureOn) loops.forEach((j) => { statU[SU.SU_ACON + bodyArt[J.child[j]]] = 1; });
     statF.set(f32(S.targets), SF.SF_PATH * 4);
-    // Loop closures (ball, revolute, or fixed when direct closure is active) inside one articulation or to the world.
+    // Loop closures (ball, revolute, fixed, or prismatic) inside one articulation or to the world.
     loops.forEach((j, i) => {
       const t = J.type[j];
-      if (!directClosureOn && t !== JT.BALL && t !== JT.REVOLUTE) throw new Error(`loop joint type ${t} is not supported yet`);
-      if (directClosureOn && t !== JT.BALL && t !== JT.REVOLUTE && t !== JT.FIXED) throw new Error(`loop joint type ${t} is not supported yet`);
+      if (!directClosureOn && t !== JT.BALL && t !== JT.REVOLUTE && t !== JT.FIXED && t !== JT.PRISMATIC) throw new Error(`loop joint type ${t} is not supported yet`);
+      if (directClosureOn && t !== JT.BALL && t !== JT.REVOLUTE && t !== JT.FIXED && t !== JT.PRISMATIC && t !== JT.DISTANCE) throw new Error(`loop joint type ${t} is not supported yet`);
       const world = J.parent[j] < 0;
       const pl = world ? -1 : bodyLink[J.parent[j]], cl = bodyLink[J.child[j]];
       if (cl < 0 || (!world && (pl < 0 || bodyArt[J.parent[j]] !== bodyArt[J.child[j]]))) throw new Error('loop joints must close inside one articulation or to the world');
       const xp = J.X_p[j], xc = J.X_c[j];
       const ax = J.axis[J.qd_start[j]] ?? [0, 0, 1];
-      const ap = quatRotate([xp[3], xp[4], xp[5], xp[6]], ax), ac = quatRotate([xc[3], xc[4], xc[5], xc[6]], ax);
-      statF.set([pl, cl, bodyArt[J.child[j]], t === JT.REVOLUTE ? 1 : 0, xp[0], xp[1], xp[2], 0, xc[0], xc[1], xc[2], 0,
-        ...ap, 0, ...ac, 0], (SF.SF_LOOP + i * 5) * 4);
+      const qP = [xp[3], xp[4], xp[5], xp[6]];
+      const qC = [xc[3], xc[4], xc[5], xc[6]];
+      const ap = quatRotate(qP, ax), ac = quatRotate(qC, ax);
+      const qCinv = [-qC[0], -qC[1], -qC[2], qC[3]];
+      const rq = [
+        qP[3] * qCinv[0] + qP[0] * qCinv[3] + qP[1] * qCinv[2] - qP[2] * qCinv[1],
+        qP[3] * qCinv[1] - qP[0] * qCinv[2] + qP[1] * qCinv[3] + qP[2] * qCinv[0],
+        qP[3] * qCinv[2] + qP[0] * qCinv[1] - qP[1] * qCinv[0] + qP[2] * qCinv[3],
+        qP[3] * qCinv[3] - qP[0] * qCinv[0] - qP[1] * qCinv[1] - qP[2] * qCinv[2],
+      ];
+      const rqn = Math.hypot(rq[0], rq[1], rq[2], rq[3]) || 1;
+      const loopKind = t === JT.REVOLUTE ? 1 : t === JT.FIXED ? 2 : t === JT.PRISMATIC ? 3 : 0;
+      const v4 = t === JT.FIXED || t === JT.PRISMATIC ? [rq[0] / rqn, rq[1] / rqn, rq[2] / rqn, rq[3] / rqn] : [...ac, 0];
+      statF.set([pl, cl, bodyArt[J.child[j]], loopKind, xp[0], xp[1], xp[2], 0, xc[0], xc[1], xc[2], 0,
+        ...ap, 0, ...v4], (SF.SF_LOOP + i * 5) * 4);
     });
     // Mimic joints: one row per coordinate, follower and leader in one articulation.
     mimics.forEach((m, i) => statF.set([m.art, m.f, m.l, m.c1, m.fq, m.lq, m.c0, 0], (SF.SF_MIMIC + i * 2) * 4));
@@ -899,7 +919,7 @@ export class Sim {
         ['A_ROD_ACC', rodTree.bodyCount * 48], ['A_ROD_TWIST', rodTree.bodyCount * 6], ['A_ROD_DAHL', rodTree.jointCount * 8],
         ['A_ROD_SLP', rodTree.articulationCount * 2], ['A_ROD_IMP', rodTree.bodyCount * 6],
         ['A_ROD_EXTRA', rodTree.bodyCount * 12], ['A_ROD_MAXJ', rodTree.articulationCount],
-        ['A_ROD_TOUCH', rodTree.articulationCount], ['A_ROD_CLOS', Math.max(rodTree.closures.length, 1) * 16], ['A_ROD_CLOS_K', Math.max(rodTree.closures.length, 1) * 36],
+        ['A_ROD_TOUCH', rodTree.articulationCount], ['A_ROD_CLOS', Math.max(rodTree.closures.length, 1) * 16], ['A_ROD_CLOS_K', Math.max(rodTree.closures.length, 1) * 36], ['A_ROD_ANC_IMP', Math.max(rodTree.articulationCount, 1) * 6],
         ['A_ROD_RESP', rodTree.bodyCount * 36], ['A_ROD_RESP_EXACT', rodTree.bodyCount * 36],
         ['A_ROD_ACT', rodTree.bodyCount], ['A_ROD_WGT', rodTree.bodyCount],
         ['A_ROD_CHUNK', Math.max(rodTree.chunkCount ?? 0, 1) * 36],
@@ -988,7 +1008,13 @@ export class Sim {
       ...(tapeLayout ? tapeLayout.constants : {}),
       ...(rodTree ? {
         ROD_NA: rodTree.articulationCount, ROD_NJ: rodTree.jointCount, ROD_NB: rodTree.bodyCount,
-        ROD_REACTION: rodTree.closures.some((c) => c.anchorSceneBody >= 0 && [1, 2].includes(this.bodyKind[c.anchorSceneBody])) ? 1 : 0,
+        ROD_REACTION:
+          rodTree.closures.some((c) => c.anchorSceneBody >= 0 && [1, 2].includes(this.bodyKind[c.anchorSceneBody])) ||
+          Array.from({ length: rodTree.articulationCount }, (_, a) => rodTree.rodStatU[rodTree.layout.RU_ANCHOR + a * 2] - 1).some(
+            (sb) => sb >= 0 && [1, 2].includes(this.bodyKind[sb]),
+          )
+            ? 1
+            : 0,
         ROD_ND: rodTree.dofCount, ROD_NC: rodTree.coordCount, ROD_NCLOS: rodTree.closures.length,
         ROD_NCHUNK: rodChunkCount, ROD_CHUNK_ON: rodChunkOn, ROD_CHUNK_LEVELS: rodChunkLevels, ROD_CHUNK_2LVL: rodChunk2Lvl, ROD_ALL_CHUNKED: rodChunkOn ? rodAllChunked : 0, ROD_PROP_INT: rodPropInt, ROD_SPLIT_SAME: rodSplitSame,
         ROD_ALL_SPATIAL: rodAllSpatial,
@@ -1002,7 +1028,7 @@ export class Sim {
       } : {}),
       DRIVE_ROWS: driveMode === 'rows' ? 1 : 0, DRIVE_SCALED: driveMode === 'scaled' ? 1 : 0,
       VEL_DRIVE_ACTIVE: SV.velocity_drive_mode === 'active' ? 1 : 0,
-      FUSE_VLIM: SV.fuse_joint_velocity_limits === false ? 0 : 1, VLIM_ON: SO.enable_joint_velocity_limits ? 1 : 0, FSTART: fpi < 0 ? 0 : iters - Math.min(fpi, iters), VELITERS: SV.velocity_iterations, AH: 4096, ANG: angOn ? 1 : 0, ANG_ART: angArt ? 1 : 0, F_FR_MUT: frMut, F_FR_MUR: frMur, JFL: dofs.some((d) => d.loadCoef > 0) ? 1 : 0, TORS: torsOn ? 1 : 0, TO, EO, PYRAMID: SV.torsional_rolling_friction_cone === 'pyramidal' ? 1 : 0, CO, COMPL: compliance ? 1 : 0, F_CREEP: SV.torsional_rolling_friction_creep_speed ?? 0, F_BP_CELL: SV.body_pair_cell_size, LONGEST_FIRST: SV.propagation_color_order === 'longest_first' ? 1 : 0, SG: sgOn, SG32: sg32On, F_VLIM_FRAC: SV.velocity_limit_activation_fraction, F_JL_GAP: Math.min(SV.joint_limit_activation_gap ?? 0.05, 1e30), F_JL_SPEED: SV.joint_limit_activation_gap == null ? 2 : 0, VLIM_FREE: S.bodies.max_linear_velocity || S.bodies.max_angular_velocity ? 1 : 0, JT_REVOLUTE: JT.REVOLUTE, JT_PRISMATIC: JT.PRISMATIC, JT_BALL: JT.BALL, JT_FREE: JT.FREE, JT_D6: JT.D6, JT_CABLE: JT.CABLE,
+      FUSE_VLIM: SV.fuse_joint_velocity_limits === false ? 0 : 1, VLIM_ON: SO.enable_joint_velocity_limits ? 1 : 0, FSTART: fpi < 0 ? 0 : iters - Math.min(fpi, iters), VELITERS: SV.velocity_iterations, AH: 4096, ANG: angOn ? 1 : 0, ANG_ART: angArt ? 1 : 0, F_FR_MUT: frMut, F_FR_MUR: frMur, JFL: dofs.some((d) => d.loadCoef > 0) ? 1 : 0, TORS: torsOn ? 1 : 0, TO, EO, PYRAMID: SV.torsional_rolling_friction_cone === 'pyramidal' ? 1 : 0, CO, COMPL: compliance ? 1 : 0, F_CREEP: SV.torsional_rolling_friction_creep_speed ?? 0, F_BP_CELL: SV.body_pair_cell_size, LONGEST_FIRST: SV.propagation_color_order === 'longest_first' ? 1 : 0, SG: sgOn, SG32: sg32On, F_VLIM_FRAC: SV.velocity_limit_activation_fraction, F_JL_GAP: Math.min(SV.joint_limit_activation_gap ?? 0.05, 1e30), F_JL_SPEED: SV.joint_limit_activation_gap == null ? 2 : 0, VLIM_FREE: S.bodies.max_linear_velocity || S.bodies.max_angular_velocity ? 1 : 0, JT_REVOLUTE: JT.REVOLUTE, JT_PRISMATIC: JT.PRISMATIC, JT_BALL: JT.BALL, JT_FIXED: JT.FIXED, JT_FREE: JT.FREE, JT_DISTANCE: JT.DISTANCE, JT_D6: JT.D6, JT_CABLE: JT.CABLE,
       FRICTION_COMBINE: COMBINE.indexOf(SO.friction_combine ?? 'average'), RESTITUTION_COMBINE: COMBINE.indexOf(SO.restitution_combine ?? 'average'),
       JM: links.some((l) => l.ndof > 3) ? 6 : 3,  // widest joint; sizes per-thread path buffers
       MAXPATH: Math.max(1, ...links.reduce((d, l) => (d.push(l.parent >= 0 ? d[l.parent] + 1 : 1), d), [])),  // deepest root path

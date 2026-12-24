@@ -79,6 +79,8 @@ const SOLVE_DEFAULTS = {
   S_WH_LIST: 0,
   S_AH_EXT: 0,
   S_AH_LIST: 0,
+  JT_FIXED: 3,
+  JT_DISTANCE: 5,
 };
 
 function solveFlags(C) {
@@ -1767,7 +1769,7 @@ fn art_integrate_fk_wg(tid: u32) {
       var q = vec4f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u], art[A_Q + qs + 3u]);
       q = normalize(q + 0.5 * P.dt * qmul(vec4f(w, 0.0), q));
       art[A_Q + qs] = q.x; art[A_Q + qs + 1u] = q.y; art[A_Q + qs + 2u] = q.z; art[A_Q + qs + 3u] = q.w;
-    } else if (t == JT_FREE) {
+    } else if (t == JT_FREE || t == JT_DISTANCE) {
       for (var c = 0u; c < 3u; c++) { art[A_Q + qs + c] += aqd[d + c] * P.dt; }
       let w = vec3f(aqd[d + 3u], aqd[d + 4u], aqd[d + 5u]);
       var q = vec4f(art[A_Q + qs + 3u], art[A_Q + qs + 4u], art[A_Q + qs + 5u], art[A_Q + qs + 6u]);
@@ -1827,7 +1829,7 @@ fn art_integrate_fk_wg(tid: u32) {
           mq = qmul(qaxis(ang[2], art[A_Q + iq + 2u]), qmul(q1, q0));
         }
       }
-      if (t == JT_FREE) {
+      if (t == JT_FREE || t == JT_DISTANCE) {
         mp = vec3f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u]);
         mq = normalize(vec4f(art[A_Q + qs + 3u], art[A_Q + qs + 4u], art[A_Q + qs + 5u], art[A_Q + qs + 6u]));
       }
@@ -1862,7 +1864,7 @@ fn art_integrate_fk_wg(tid: u32) {
           stsv(L + L_S + (nlin + c) * 6u, SV(ew, cross(ew, rf)));
         }
       }
-      if (t == JT_FREE) {
+      if (t == JT_FREE || t == JT_DISTANCE) {
         for (var c = 0u; c < 3u; c++) {
           var e = vec3f(0.0); e[c] = 1.0;
           let ew = qrot(jq, e);
@@ -2063,14 +2065,40 @@ ${hasVpass ? '        if (vpass) { pd = P.dt * art[A_SNAP + NB * 8u + d]; }\n' :
     } else if (st == 2u || st == 3u) {
       if (do_lim) {
         let side = st - 2u;
-        let q = art[A_Q + link_qs(l) + r]${hasPrepAmort ? ' + dof_moved(d)' : ''};
-        let sg = select(-1.0, 1.0, side == 0u);
-        let gap = select(lim.y - q, q - lim.x, side == 0u);
-        let lam = art[A_LIM + 2u * d + side];
-        var rhs = gap / P.dt;
-        if (gap < 0.0) { rhs = select(max(P.beta * gap / P.dt, -P.max_depen), 0.0, vpass); }
-        let nl = max(lam - F_OMEGA * (sg * aqd[d] + rhs) / hinv, 0.0);
-        if (nl != lam) { art[A_LIM + 2u * d + side] = nl; dl = sg * (nl - lam); }
+        if (link_type(l) == JT_DISTANCE) {
+          let qs = link_qs(l);
+          let p0 = vec3f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u]);
+          ${hasPrepAmort ? 'let p = p0 + vec3f(dof_moved(d), dof_moved(d + 1u), dof_moved(d + 2u));' : 'let p = p0;'}
+          let dist = length(p);
+          let dir = select(vec3f(1.0, 0.0, 0.0), p / dist, dist > 1e-7);
+          let has_bound = select(lim.y < 1e5, lim.x > -1e5, side == 0u);
+          if (has_bound) {
+            let sg = select(-1.0, 1.0, side == 0u);
+            let gap = select(lim.y - dist, dist - lim.x, side == 0u);
+            let lam = art[A_LIM + 2u * d + side];
+            var rhs = gap / P.dt;
+            if (gap < 0.0) { rhs = select(max(P.beta * gap / P.dt, -P.max_depen), 0.0, vpass); }
+            let vn = dir.x * aqd[d] + dir.y * aqd[d + 1u] + dir.z * aqd[d + 2u];
+            let nl = max(lam - F_OMEGA * (sg * vn + rhs) / hinv, 0.0);
+            if (nl != lam) {
+              art[A_LIM + 2u * d + side] = nl;
+              let dlam = sg * (nl - lam);
+              art[lo(l) + L_TAU + 0u] = dir.x * dlam;
+              art[lo(l) + L_TAU + 1u] = dir.y * dlam;
+              art[lo(l) + L_TAU + 2u] = dir.z * dlam;
+              art_apply(a);
+            }
+          }
+        } else {
+          let q = art[A_Q + link_qs(l) + r]${hasPrepAmort ? ' + dof_moved(d)' : ''};
+          let sg = select(-1.0, 1.0, side == 0u);
+          let gap = select(lim.y - q, q - lim.x, side == 0u);
+          let lam = art[A_LIM + 2u * d + side];
+          var rhs = gap / P.dt;
+          if (gap < 0.0) { rhs = select(max(P.beta * gap / P.dt, -P.max_depen), 0.0, vpass); }
+          let nl = max(lam - F_OMEGA * (sg * aqd[d] + rhs) / hinv, 0.0);
+          if (nl != lam) { art[A_LIM + 2u * d + side] = nl; dl = sg * (nl - lam); }
+        }
       }
     } else if (do_vlim) {
       let over = aqd[d] - clamp(aqd[d], -pv.z, pv.z);
@@ -3007,7 +3035,7 @@ ${
           q = normalize(q + 0.5 * P.dt * qmul(vec4f(w, 0.0), q));
           art[A_Q + qs] = q.x; art[A_Q + qs + 1u] = q.y; art[A_Q + qs + 2u] = q.z; art[A_Q + qs + 3u] = q.w;
         }
-        if (t == JT_FREE) {
+        if (t == JT_FREE || t == JT_DISTANCE) {
           for (var c = 0u; c < 3u; c++) { art[A_Q + qs + c] += aqd[d + c] * P.dt; }
           let w = vec3f(aqd[d + 3u], aqd[d + 4u], aqd[d + 5u]);
           var q = vec4f(art[A_Q + qs + 3u], art[A_Q + qs + 4u], art[A_Q + qs + 5u], art[A_Q + qs + 6u]);
@@ -3285,7 +3313,7 @@ ${
           q = normalize(q + 0.5 * dt_int * qmul(vec4f(w, 0.0), q));
           art[A_Q + qs] = q.x; art[A_Q + qs + 1u] = q.y; art[A_Q + qs + 2u] = q.z; art[A_Q + qs + 3u] = q.w;
         }
-        if (t == JT_FREE) {
+        if (t == JT_FREE || t == JT_DISTANCE) {
           for (var c = 0u; c < 3u; c++) { art[A_Q + qs + c] += art[qd_base + d + c] * dt_int; }
           let w = vec3f(art[qd_base + d + 3u], art[qd_base + d + 4u], art[qd_base + d + 5u]);
           var q = vec4f(art[A_Q + qs + 3u], art[A_Q + qs + 4u], art[A_Q + qs + 5u], art[A_Q + qs + 6u]);

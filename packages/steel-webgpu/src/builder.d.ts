@@ -67,7 +67,7 @@ export interface CableJointOptions {
 }
 
 export interface LoopClosureOptions {
-  type?: 'spherical' | 'ball' | 'revolute' | 'fixed';
+  type?: 'spherical' | 'ball' | 'revolute' | 'fixed' | 'prismatic';
   parent?: number;
   child: number;
   parentXform?: Transform;
@@ -75,6 +75,8 @@ export interface LoopClosureOptions {
   axis?: Vec3;
   label?: string;
   collisionFilterParent?: boolean;
+  relativeDamping?: number;
+  relativeInertia?: number;
 }
 
 export interface PrincipalInertiaResult {
@@ -170,6 +172,7 @@ export declare class SceneBuilder {
   addJointD6(parent: number, child: number, options?: { linearAxes?: D6Axis[]; angularAxes?: D6Axis[] } & JointOptions): number;
   addJointCable(parent: number, child: number, options?: CableJointOptions): number;
   addLoopClosure(options: LoopClosureOptions): number;
+  addJointDistance(parent: number, child: number, options?: { minDistance?: number; maxDistance?: number } & JointOptions): number;
   addActuator(actuator: ActuatorJson): number;
   addJointFree(child: number, options?: JointOptions): number;
   setJointDofConfig(joint: number, axisIndex: number, config: DofOptions): void;

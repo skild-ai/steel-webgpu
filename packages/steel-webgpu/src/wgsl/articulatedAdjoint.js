@@ -136,7 +136,7 @@ fn integrate_pullback(ai: vec4u, step: u32) {
     let t = link_type(l);
     let d = link_dof(l);
     let n = link_ndof(l);
-    let rot = t == JT_BALL || t == JT_FREE;
+    let rot = t == JT_BALL || t == JT_FREE || t == JT_DISTANCE;
     let scalar = select(n, n - 3u, rot);
     // Body outputs live at the updated configuration. Reconstruct the endpoint
     // joint frame from the taped child pose, including its joint attachment.
@@ -185,7 +185,7 @@ fn integrate_pullback(ai: vec4u, step: u32) {
     let t = link_type(l);
     let d = link_dof(l);
     let n = link_ndof(l);
-    let rot = t == JT_BALL || t == JT_FREE;
+    let rot = t == JT_BALL || t == JT_FREE || t == JT_DISTANCE;
     let scalar = select(n, n - 3u, rot);
     for (var j=0u; j<scalar; j++) {
       adjointF[ADJ_OFF_DQD+d+j] += tapeCtrl.dt * adjointF[ADJ_OFF_DQ+d+j];
@@ -330,7 +330,7 @@ fn backward_tree_tangent(@builtin(global_invocation_id) gid: vec3u) {
     u.pose = sadd(dp,own);
     let rot = u.pose.a;
     let jt = link_type(l);
-    let nlin = select(u32(statF[SF_LINK+6u*l+5u].w),3u,jt==JT_FREE);
+    let nlin = select(u32(statF[SF_LINK+6u*l+5u].w),3u,jt==JT_FREE||jt==JT_DISTANCE);
     let rf = ld3(L+L_JR);
     var sq = sv0(); var dsq = sv0();
     var vo = vec3f(0.0); var dvo = vec3f(0.0);
@@ -365,7 +365,7 @@ fn backward_tree_tangent(@builtin(global_invocation_id) gid: vec3u) {
     u.dv = sadd(u.dv,dsq);
     var dc = sadd(crm(dvr,sq),crm(vp,dsq));
     var vc = sadd(crm(dp,sq),crm(vp,own));
-    if (jt == JT_D6 || jt == JT_FREE) {
+    if (jt == JT_D6 || jt == JT_FREE || jt == JT_DISTANCE) {
       let vlin = select(vec3f(0),own.l,l==dl && d<link_dof(l)+nlin);
       dc = sadd(dc,SV(djacc,cross(djacc,rf)+cross(jacc,cross(rot,rf))-cross(dsq.a,vo)-cross(sq.a,dvo)));
       vc = sadd(vc,SV(vjacc,cross(vjacc,rf)-cross(own.a,vo)-cross(sq.a,vlin)));

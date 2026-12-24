@@ -73,6 +73,8 @@ const PREPARE_DEFAULTS = {
   A_ROD_ACT: 0,
   A_ROD_WGT: 0,
   A_ROD_CHUNK: 0,
+  JT_FIXED: 3,
+  JT_DISTANCE: 5,
 };
 
 // A link that carries a cable clamp needs its response even without contacts.
@@ -80,6 +82,10 @@ function markClampAnchors(C, slot) {
   if (!C.ROD_REACTION) return '';
   return `  for (var c = tid; c < ROD_NCLOS; c += WG) {
     let anchor = statU[RU_CLOS + c * 4u + 3u];
+    if (anchor > 0u && body_kind(i32(anchor) - 1) == 2u) { atomicMax(&${slot}, 1u); }
+  }
+  for (var a = tid; a < ROD_NA; a += WG) {
+    let anchor = statU[RU_ANCHOR + a * 2u];
     if (anchor > 0u && body_kind(i32(anchor) - 1) == 2u) { atomicMax(&${slot}, 1u); }
   }
 `;
@@ -1192,6 +1198,13 @@ fn clos_check_misaligned_prep(c: u32) -> bool {
   if (kind == 3u) {
     return abs(length(dP) - rB4.w) > pos_tol;
   }
+  if (kind == 5u) {
+    let ap = qrot(qA, axA4.xyz);
+    let perp = dP - dot(dP, ap) * ap;
+    if (dot(perp, perp) > pos_tol_sq) { return true; }
+    let qErr = qmul(qB, qconj(qmul(qA, axB4)));
+    return 4.0 * dot(qErr.xyz, qErr.xyz) > ang_tol_sq;
+  }
   if (dot(dP, dP) > pos_tol_sq) { return true; }
   if (kind == 2u) {
     let qErr = qmul(qB, qconj(qmul(qA, axB4)));
@@ -1276,7 +1289,7 @@ ${
   hasArt
     ? `    } else if (n < NB + NA) {
       let ai = art_info(n - NB);
-      fixed = link_type(ai.x) != JT_FREE;
+      fixed = link_type(ai.x) != JT_FREE && link_type(ai.x) != JT_DISTANCE;
       for (var k = 0u; k < ai.y; k++) {
         let l = ai.x + k;
         let v = ldsv(lo(l) + L_V);
@@ -1411,6 +1424,13 @@ ${
       ? `  // Ropes with clamps never sleep, so neither may the bodies they pull on.
   for (var c = tid; c < ROD_NCLOS; c += WG) {
     let anchor = i32(statU[RU_CLOS + c * 4u + 3u]) - 1;
+    if (anchor < 0) { continue; }
+    let kind = body_kind(anchor);
+    if (kind == 1u) { atomicOr(&sched[S_UFF + atomicLoad(&sched[S_UF + u32(anchor)])], 2u); }
+    if (kind == 2u) { atomicOr(&sched[S_UFF + atomicLoad(&sched[S_UF + NB + u32(body_art(anchor))])], 2u); }
+  }
+  for (var a = tid; a < ROD_NA; a += WG) {
+    let anchor = i32(statU[RU_ANCHOR + a * 2u]) - 1;
     if (anchor < 0) { continue; }
     let kind = body_kind(anchor);
     if (kind == 1u) { atomicOr(&sched[S_UFF + atomicLoad(&sched[S_UF + u32(anchor)])], 2u); }
@@ -2523,14 +2543,23 @@ ${
       var on = false;
       if (lim.z > 0.5) {
         let l = u32(lim.w);
-        let q = art[A_Q + link_qs(l) + d - link_dof(l)];
-        let g = F_JL_GAP + F_JL_SPEED * P.dt${hasPrepAmort ? ' * f32(max(P.amort.y, 1u))' : ''} * abs(art[A_QD + d]);
-        on = q <= lim.x + g || q >= lim.y - g;
+        if (link_type(l) == JT_DISTANCE) {
+          let qs = link_qs(l);
+          let p = vec3f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u]);
+          let dist = length(p);
+          let v = vec3f(art[A_QD + d], art[A_QD + d + 1u], art[A_QD + d + 2u]);
+          let g = F_JL_GAP + F_JL_SPEED * P.dt${hasPrepAmort ? ' * f32(max(P.amort.y, 1u))' : ''} * length(v);
+          on = (lim.x > -1e5 && dist <= lim.x + g) || (lim.y < 1e5 && dist >= lim.y - g);
+        } else {
+          let q = art[A_Q + link_qs(l) + d - link_dof(l)];
+          let g = F_JL_GAP + F_JL_SPEED * P.dt${hasPrepAmort ? ' * f32(max(P.amort.y, 1u))' : ''} * abs(art[A_QD + d]);
+          on = q <= lim.x + g || q >= lim.y - g;
+        }
       }
       art[A_LG + d] = select(0.0, 1.0, on);
       let dr = dof_drive(d);
       let row = on || ${frictionRow(C)} || JFL == 1u || (DRIVE_ROWS == 1u && (dr.y > 0.0 || dr.z > 0.0));
-      if (row && scalar_dof(d)) { art[A_RL + ai.z + n] = f32(d); n++; }
+      if (row && (scalar_dof(d) || (on && link_type(u32(lim.w)) == JT_DISTANCE))) { art[A_RL + ai.z + n] = f32(d); n++; }
     }
     art[A_RLN + tid] = f32(n);
     art_fk(tid); art_factor(tid);
@@ -2980,7 +3009,15 @@ ${
     let dr = dof_drive(d);
     if (lim.z > 0.5 || ${frictionRow(C)} || dof_passive(d).z >= 0.0 || statF[SF_DOF + d * 5u + 3u].w > 0.0 || (DRIVE_ROWS == 1u && (dr.y > 0.0 || dr.z > 0.0))) {
       let l = u32(lim.w);
-      art[A_HINV + d] = dof_hinv(l, d - link_dof(l));
+      if (link_type(l) == JT_DISTANCE) {
+        let qs = link_qs(l);
+        let p = vec3f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u]);
+        let dist = length(p);
+        let dir = select(vec3f(1.0, 0.0, 0.0), p / dist, dist > 1e-7);
+        art[A_HINV + d] = dof_dist_hinv(l, dir);
+      } else {
+        art[A_HINV + d] = dof_hinv(l, d - link_dof(l));
+      }
     }
   }
 `
@@ -3412,10 +3449,11 @@ ${
     ? `  for (var i = tid; i < NLOOP; i += WG) {
     let L0 = statF[SF_LOOP + i * 5u];
     let pl = i32(L0.x); let cl = u32(L0.y); let art_id = u32(L0.z);
-    let revolute = L0.w > 0.5;
+    let lkind = u32(L0.w + 0.5);
+    let two_slots = lkind != 0u;
     var slot = ndc;
     for (var k = 0u; k < i; k++) { slot += select(1u, 2u, statF[SF_LOOP + k * 5u].w > 0.5); }
-    if (slot + select(0u, 1u, revolute) >= MAXDENSE) { continue; }
+    if (slot + select(0u, 1u, two_slots) >= MAXDENSE) { continue; }
     var pa = statF[SF_LOOP + i * 5u + 1u].xyz;
     var rp = vec4f(0.0, 0.0, 0.0, 1.0);
     if (pl >= 0) { rp = link_rot(u32(pl)); pa = ld3(lo(u32(pl)) + L_POS) + qrot(rp, pa); }
@@ -3426,9 +3464,21 @@ ${
     var J: array<f32, JDIM>;
     for (var k = 0u; k < JDIM; k++) { J[k] = 0.0; }
     let ex = vec3f(1.0, 0.0, 0.0); let ey = vec3f(0.0, 1.0, 0.0); let ez = vec3f(0.0, 0.0, 1.0);
-    add_gen_jac(cl, pm, 1.0, ex, ey, ez, ai.z, &J);
-    if (pl >= 0) { add_gen_jac(u32(pl), pm, -1.0, ex, ey, ez, ai.z, &J); }
-    put_bilateral(A_DENSE + slot * DPS, art_id, &J, 3u, P.beta * (pc - pa) / P.dt);
+    if (lkind == 3u) {
+      let ap = qrot(rp, statF[SF_LOOP + i * 5u + 3u].xyz);
+      var e1 = cross(ap, ex);
+      if (dot(e1, e1) < 1e-6) { e1 = cross(ap, ey); }
+      e1 = normalize(e1);
+      let e2 = cross(ap, e1);
+      add_gen_jac(cl, pm, 1.0, e1, e2, ap, ai.z, &J);
+      if (pl >= 0) { add_gen_jac(u32(pl), pm, -1.0, e1, e2, ap, ai.z, &J); }
+      let dP = pc - pa;
+      put_bilateral(A_DENSE + slot * DPS, art_id, &J, 2u, P.beta * vec3f(dot(e1, dP), dot(e2, dP), 0.0) / P.dt);
+    } else {
+      add_gen_jac(cl, pm, 1.0, ex, ey, ez, ai.z, &J);
+      if (pl >= 0) { add_gen_jac(u32(pl), pm, -1.0, ex, ey, ez, ai.z, &J); }
+      put_bilateral(A_DENSE + slot * DPS, art_id, &J, 3u, P.beta * (pc - pa) / P.dt);
+    }
 ${
   hasDiffTape
     ? `    {
@@ -3441,7 +3491,7 @@ ${
     }
 `
     : ''
-}    if (revolute) {
+}    if (lkind == 1u) {
       let ap = qrot(rp, statF[SF_LOOP + i * 5u + 3u].xyz);
       let ac = qrot(rc, statF[SF_LOOP + i * 5u + 4u].xyz);
       var e1 = cross(ap, vec3f(1.0, 0.0, 0.0));
@@ -3465,7 +3515,31 @@ ${
       }
 `
     : ''
-}    }
+}    } else if (lkind == 2u || lkind == 3u) {
+      var Ja: array<f32, JDIM>;
+      for (var k = 0u; k < JDIM; k++) { Ja[k] = 0.0; }
+      add_gen_ang(cl, 1.0, ex, ey, ai.z, &Ja);
+      var l = i32(cl);
+      loop {
+        if (l < 0) { break; }
+        let ku = u32(l);
+        for (var rr = 0u; rr < link_ndof(ku); rr++) { Ja[2u * NDA + link_dof(ku) + rr - ai.z] += dot(ez, ldS(ku, rr).a); }
+        l = link_parent(ku);
+      }
+      if (pl >= 0) {
+        add_gen_ang(u32(pl), -1.0, ex, ey, ai.z, &Ja);
+        var lp = pl;
+        loop {
+          if (lp < 0) { break; }
+          let ku = u32(lp);
+          for (var rr = 0u; rr < link_ndof(ku); rr++) { Ja[2u * NDA + link_dof(ku) + rr - ai.z] -= dot(ez, ldS(ku, rr).a); }
+          lp = link_parent(ku);
+        }
+      }
+      var qErr = qmul(rc, qconj(qmul(rp, statF[SF_LOOP + i * 5u + 4u])));
+      if (qErr.w < 0.0) { qErr = -qErr; }
+      put_bilateral(A_DENSE + (slot + 1u) * DPS, art_id, &Ja, 3u, P.beta * (2.0 * qErr.xyz) / P.dt);
+    }
   }
 `
     : ''
@@ -3826,14 +3900,23 @@ ${
       var on = false;
       if (lim.z > 0.5) {
         let l = u32(lim.w);
-        let q = art[A_Q + link_qs(l) + d - link_dof(l)];
-        let g = F_JL_GAP + F_JL_SPEED * P.dt * abs(art[A_QD + d]);
-        on = q <= lim.x + g || q >= lim.y - g;
+        if (link_type(l) == JT_DISTANCE) {
+          let qs = link_qs(l);
+          let p = vec3f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u]);
+          let dist = length(p);
+          let v = vec3f(art[A_QD + d], art[A_QD + d + 1u], art[A_QD + d + 2u]);
+          let g = F_JL_GAP + F_JL_SPEED * P.dt * length(v);
+          on = (lim.x > -1e5 && dist <= lim.x + g) || (lim.y < 1e5 && dist >= lim.y - g);
+        } else {
+          let q = art[A_Q + link_qs(l) + d - link_dof(l)];
+          let g = F_JL_GAP + F_JL_SPEED * P.dt * abs(art[A_QD + d]);
+          on = q <= lim.x + g || q >= lim.y - g;
+        }
       }
       art[A_LG + d] = select(0.0, 1.0, on);
       let dr = dof_drive(d);
       let row = on || ${frictionRow(C)} || JFL == 1u || (DRIVE_ROWS == 1u && (dr.y > 0.0 || dr.z > 0.0));
-      if (row && scalar_dof(d)) { art[A_RL + ai.z + n] = f32(d); n++; }
+      if (row && (scalar_dof(d) || (on && link_type(u32(lim.w)) == JT_DISTANCE))) { art[A_RL + ai.z + n] = f32(d); n++; }
     }
     art[A_RLN + tid] = f32(n);
     art_fk(tid); art_factor(tid);
@@ -3975,7 +4058,15 @@ ${
     let dr = dof_drive(d);
     if (lim.z > 0.5 || ${frictionRow(C)} || dof_passive(d).z >= 0.0 || statF[SF_DOF + d * 5u + 3u].w > 0.0 || (DRIVE_ROWS == 1u && (dr.y > 0.0 || dr.z > 0.0))) {
       let l = u32(lim.w);
-      art[A_HINV + d] = dof_hinv(l, d - link_dof(l));
+      if (link_type(l) == JT_DISTANCE) {
+        let qs = link_qs(l);
+        let p = vec3f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u]);
+        let dist = length(p);
+        let dir = select(vec3f(1.0, 0.0, 0.0), p / dist, dist > 1e-7);
+        art[A_HINV + d] = dof_dist_hinv(l, dir);
+      } else {
+        art[A_HINV + d] = dof_hinv(l, d - link_dof(l));
+      }
     }
   }
 `
@@ -4691,10 +4782,11 @@ ${
   for (var i = tid; i < NLOOP; i += WG) {
     let L0 = statF[SF_LOOP + i * 5u];
     let pl = i32(L0.x); let cl = u32(L0.y); let art_id = u32(L0.z);
-    let revolute = L0.w > 0.5;
+    let lkind = u32(L0.w + 0.5);
+    let two_slots = lkind != 0u;
     var slot = ndc;
     for (var k = 0u; k < i; k++) { slot += select(1u, 2u, statF[SF_LOOP + k * 5u].w > 0.5); }
-    if (slot + select(0u, 1u, revolute) >= MAXDENSE) { continue; }
+    if (slot + select(0u, 1u, two_slots) >= MAXDENSE) { continue; }
     var pa = statF[SF_LOOP + i * 5u + 1u].xyz;
     var rp = vec4f(0.0, 0.0, 0.0, 1.0);
     if (pl >= 0) { rp = link_rot(u32(pl)); pa = ld3(lo(u32(pl)) + L_POS) + qrot(rp, pa); }
@@ -4705,9 +4797,21 @@ ${
     var J: array<f32, JDIM>;
     for (var k = 0u; k < JDIM; k++) { J[k] = 0.0; }
     let ex = vec3f(1.0, 0.0, 0.0); let ey = vec3f(0.0, 1.0, 0.0); let ez = vec3f(0.0, 0.0, 1.0);
-    add_gen_jac(cl, pm, 1.0, ex, ey, ez, ai.z, &J);
-    if (pl >= 0) { add_gen_jac(u32(pl), pm, -1.0, ex, ey, ez, ai.z, &J); }
-    put_bilateral(A_DENSE + slot * DPS, art_id, &J, 3u, P.beta * (pc - pa) / P.dt);
+    if (lkind == 3u) {
+      let ap = qrot(rp, statF[SF_LOOP + i * 5u + 3u].xyz);
+      var e1 = cross(ap, ex);
+      if (dot(e1, e1) < 1e-6) { e1 = cross(ap, ey); }
+      e1 = normalize(e1);
+      let e2 = cross(ap, e1);
+      add_gen_jac(cl, pm, 1.0, e1, e2, ap, ai.z, &J);
+      if (pl >= 0) { add_gen_jac(u32(pl), pm, -1.0, e1, e2, ap, ai.z, &J); }
+      let dP = pc - pa;
+      put_bilateral(A_DENSE + slot * DPS, art_id, &J, 2u, P.beta * vec3f(dot(e1, dP), dot(e2, dP), 0.0) / P.dt);
+    } else {
+      add_gen_jac(cl, pm, 1.0, ex, ey, ez, ai.z, &J);
+      if (pl >= 0) { add_gen_jac(u32(pl), pm, -1.0, ex, ey, ez, ai.z, &J); }
+      put_bilateral(A_DENSE + slot * DPS, art_id, &J, 3u, P.beta * (pc - pa) / P.dt);
+    }
 ${
   hasDiffTape
     ? `    {
@@ -4720,7 +4824,7 @@ ${
     }
 `
     : ''
-}    if (revolute) {
+}    if (lkind == 1u) {
       let ap = qrot(rp, statF[SF_LOOP + i * 5u + 3u].xyz);
       let ac = qrot(rc, statF[SF_LOOP + i * 5u + 4u].xyz);
       var e1 = cross(ap, vec3f(1.0, 0.0, 0.0));
@@ -4744,7 +4848,31 @@ ${
       }
 `
     : ''
-}    }
+}    } else if (lkind == 2u || lkind == 3u) {
+      var Ja: array<f32, JDIM>;
+      for (var k = 0u; k < JDIM; k++) { Ja[k] = 0.0; }
+      add_gen_ang(cl, 1.0, ex, ey, ai.z, &Ja);
+      var l = i32(cl);
+      loop {
+        if (l < 0) { break; }
+        let ku = u32(l);
+        for (var rr = 0u; rr < link_ndof(ku); rr++) { Ja[2u * NDA + link_dof(ku) + rr - ai.z] += dot(ez, ldS(ku, rr).a); }
+        l = link_parent(ku);
+      }
+      if (pl >= 0) {
+        add_gen_ang(u32(pl), -1.0, ex, ey, ai.z, &Ja);
+        var lp = pl;
+        loop {
+          if (lp < 0) { break; }
+          let ku = u32(lp);
+          for (var rr = 0u; rr < link_ndof(ku); rr++) { Ja[2u * NDA + link_dof(ku) + rr - ai.z] -= dot(ez, ldS(ku, rr).a); }
+          lp = link_parent(ku);
+        }
+      }
+      var qErr = qmul(rc, qconj(qmul(rp, statF[SF_LOOP + i * 5u + 4u])));
+      if (qErr.w < 0.0) { qErr = -qErr; }
+      put_bilateral(A_DENSE + (slot + 1u) * DPS, art_id, &Ja, 3u, P.beta * (2.0 * qErr.xyz) / P.dt);
+    }
   }
 `
     : ''
