@@ -135,6 +135,15 @@ function solveFlags(C) {
   };
 }
 
+// With several solve workgroups, none of them writes a kinematic body: readers use its prescribed twist.
+const KINEMATIC = /* wgsl */ `fn is_kinematic(b: i32) -> bool { return body_kind(b) == 1u && (body_flags(b) & 1u) != 0u; }
+`;
+const KINEMATIC_SNAP = /* wgsl */ `  if (is_kinematic(b)) {
+    if (body_inactive(b)) { return array<vec3f, 2>(vec3f(0.0), vec3f(0.0)); }
+    return array<vec3f, 2>(vel[b * 2].xyz, vel[b * 2 + 1].xyz);
+  }
+`;
+
 function solveCoreWGSL(C, hooks = {}, splitPost = false) {
   const f = solveFlags(C);
   const {
@@ -162,6 +171,12 @@ function solveCoreWGSL(C, hooks = {}, splitPost = false) {
     hasPrepAmort,
   } = f;
   const defs = defaultsWGSL(C, pinchBlocks ? { ...SOLVE_DEFAULTS, ...DEFAULT_PINCH_CONSTS } : SOLVE_DEFAULTS);
+  // One workgroup per bin of islands (prepare.js, buildBinsWGSL). Bins run at once and share the storage buffers, so
+  // each writes only what its own nodes own; without bins these guards are empty and the shader is unchanged.
+  const bins = splitPost && (C.BINS ?? 1) > 1;
+  const only = (cond) => (bins ? `if (!${cond}) { continue; } ` : '');
+  const when = (cond) => (bins ? `${cond} && ` : '');
+  const row0 = bins ? 'wcs[0] + tid' : 'tid';
   const baseSramBytes = (C.NBP2 ?? 2) * 32 + (C.NDP ?? 1) * 4 + ((C.NCOL ?? 64) + 2) * 12 + 1024 + (C.MAX_BLOCK_ROWS ?? 1) * 8 + 384;
   const rodClampSramBytes = (C.ROD_NCLOS ?? 0) > 0 ? Math.max(C.ROD_NCLOS ?? 1, 1) * 84 : 0;
   const rodChunkSramBytes = ((C.ROD_CHUNK_ON ?? 0) === 1 ? (C.ROD_NCHUNK ?? 0) * 48 + Math.max(C.ROD_NA ?? 1, 1) * 28 + 192 : 0) + rodClampSramBytes;
@@ -221,7 +236,7 @@ fn solve_direct_closures(tid: u32, it: u32) {
     let row_start = statU[bo + 3u];
     let n = statU[bo + 4u];
     if (tid == 0u) {
-      wDirSkip = select(0u, 1u, n == 0u || (SLEEP == 1u && node_asleep(i32(NB + art_id))));
+      wDirSkip = select(0u, 1u, ${bins ? '!own_art(art_id) || ' : ''}n == 0u || (SLEEP == 1u && node_asleep(i32(NB + art_id))));
       atomicStore(&wDirAny, 0u);
     }
     if (workgroupUniformLoad(&wDirSkip) != 0u) { continue; }
@@ -460,12 +475,12 @@ ${
     ? `  if (any_updated) {
     if (workgroupUniformLoad(&wLpOk) != 0u) {
       art_twists_wg(tid);
-    } else if (tid < NA) {
+    } else if (${when('own_art(tid)')}tid < NA) {
       art_twists(tid);
     }
   }
   workgroupBarrier();`
-    : `  if (any_updated && tid < NA) {
+    : `  if (any_updated && ${when('own_art(tid)')}tid < NA) {
     art_twists(tid);
   }
   workgroupBarrier();`
@@ -490,7 +505,25 @@ ${
     (hasArt ? (splitPost ? ART_ACCESS : ART_SOLVE) : ART_MIN) +
     /* wgsl */ `
 const WG: u32 = 256u;
-const VEL_Q: f32 = 2.384185791015625e-7;
+${
+  bins
+    ? `${KINEMATIC}var<private> gbin: u32;  // this workgroup's bin
+var<workgroup> wbusy: u32;
+fn own_node(n: i32) -> bool { return select(0u, atomicLoad(&sched[S_BNODE + u32(max(n, 0))]), n >= 0) == gbin; }
+fn own_body(b: u32) -> bool { return own_node(body_node(i32(b))); }
+// Kinematic bodies join no island. Every bin reads their prescribed twist from vel and none writes it.
+fn sees_body(b: u32) -> bool { return own_body(b) || is_kinematic(i32(b)); }
+fn moves_body(b: u32) -> bool { return own_body(b) && !is_kinematic(i32(b)); }
+fn own_unit(us: u32) -> bool { return atomicLoad(&sched[S_BUNIT + us]) == gbin; }
+${
+  hasArt
+    ? `fn own_art(a: u32) -> bool { return a < NA && own_node(i32(NB + a)); }
+fn own_dof(d: u32) -> bool { return own_body(u32(link_body(u32(dof_limit(d).w)))); }
+`
+    : ''
+}`
+    : ''
+}const VEL_Q: f32 = 2.384185791015625e-7;
 var<workgroup> tw: array<vec4f, NBP2>;   // (v, w) per body
 ${hasImp ? 'var<workgroup> imp: array<vec4f, NBP2>;  // accumulated (f, t) per link body\n' : ''}${hasArt ? 'var<workgroup> aqd: array<f32, NDP>;\n' : ''}var<workgroup> wn: vec2u;
 var<workgroup> wexact: u32;
@@ -1031,7 +1064,7 @@ ${
 
 fn snap_tw(b: i32) -> array<vec3f, 2> {
   if (b < 0) { return array<vec3f, 2>(vec3f(0.0), vec3f(0.0)); }
-  let o = A_SNAP + u32(b) * 8u;
+${bins ? KINEMATIC_SNAP : ''}  let o = A_SNAP + u32(b) * 8u;
   return array<vec3f, 2>(ld3(o), ld3(o + 4u));
 }
 `
@@ -1092,7 +1125,7 @@ fn batch_mult(b: i32, col: u32) -> u32 {
 fn fold_shared(tid: u32, nsh: u32) {
   for (var i = tid; i < nsh; i += WG) {
     let b = atomicLoad(&sched[S_SHLIST + i]);
-    let base = S_SHACC + b * 12u;
+${bins ? '    if (!own_body(b)) { continue; }\n' : ''}    let base = S_SHACC + b * 12u;
     let dv = vec3f(f32(bitcast<i32>(atomicExchange(&sched[base], 0u))), f32(bitcast<i32>(atomicExchange(&sched[base + 1u], 0u))), f32(bitcast<i32>(atomicExchange(&sched[base + 2u], 0u)))) * VEL_Q;
     let dw = vec3f(f32(bitcast<i32>(atomicExchange(&sched[base + 3u], 0u))), f32(bitcast<i32>(atomicExchange(&sched[base + 4u], 0u))), f32(bitcast<i32>(atomicExchange(&sched[base + 5u], 0u)))) * VEL_Q;
 ${convOn ? '    record_dv(dv); record_dv(dw);\n' : ''}    tw[b * 2u] += vec4f(dv, 0.0);
@@ -1189,7 +1222,7 @@ fn unit_load(us: u32) -> f32 { return art[A_ULOAD + us]; }
 fn add_unit_load(us: u32, d: f32) { art[A_ULOAD + us] += d; }
 fn sum_unit_loads(tid: u32, nu: u32) {
   for (var us = tid; us < nu; us += WG) {
-    let s0 = atomicLoad(&sched[S_USTART + us]);
+${bins ? '    if (!own_unit(us)) { continue; }\n' : ''}    let s0 = atomicLoad(&sched[S_USTART + us]);
     var load = 0.0;
     for (var m = s0; m < s0 + atomicLoad(&sched[S_USIZE + us]); m++) { if (rows[m * ROWS + PO].w != 1.0) { load += rows[m * ROWS + 6u].x; } }
     art[A_ULOAD + us] = load;
@@ -1583,7 +1616,7 @@ fn art_par_init(tid: u32) {
       md = max(md, d);
     }
     wLpMaxD = md;
-    wLpOk = select(0u, 1u, ok != 0u && md < MAXPATH);
+    wLpOk = select(0u, 1u, ${bins ? 'gbin == 0u && ' : ''}ok != 0u && md < MAXPATH);
   }
   workgroupBarrier();
 }
@@ -1892,7 +1925,7 @@ ${
 // Without subgroups lane 0 runs the articulation's rows alone (k0 0, stride 1); other lanes return.
 fn lane_sum(x: f32) -> f32 { return ${C.SG ? 'subgroupAdd(x)' : 'x'}; }
 fn art_dense(a: u32, mode: u32, lane: u32, it: u32, ph: u32) -> bool {
-  if (art_inactive(a)) { return false; }
+  if (${bins ? '!own_art(a) || ' : ''}art_inactive(a)) { return false; }
   if (SG == 0u && lane != 0u) { return false; }
   let k0 = select(0u, lane, SG == 1u); let ks = select(1u, 32u, SG == 1u);
   let nd = min(atomicLoad(&sched[S_META + 3u]), MAXDENSE);
@@ -2218,7 +2251,7 @@ fn momentum_step(tid: u32, ncol: u32, it: u32) {
   if (it > 0u) {
     var grad_d = 0.0;
     var turn_d = 0.0;
-    for (var u = tid; u < nrows; u += WG) {
+    for (var u = ${row0}; u < nrows; u += WG) {
       let o = atomicLoad(&sched[S_PORD + u]) * ROWS;
       let x = rows[o + 6u].xyz;
       let xp = rows[o + MO].xyz;
@@ -2262,8 +2295,8 @@ fn momentum_step(tid: u32, ncol: u32, it: u32) {
 ${
   hasArt
     ? artPar
-      ? `  if (workgroupUniformLoad(&wLpOk) != 0u) { art_contact_impulses_wg(tid); if (tid < NA) { art_propagate(tid, true, false); } } else if (tid < NA) { art_contact_impulses(tid); art_propagate(tid, true, false); }`
-      : `  if (tid < NA) { art_contact_impulses(tid); art_propagate(tid, true, false); }`
+      ? `  if (workgroupUniformLoad(&wLpOk) != 0u) { art_contact_impulses_wg(tid); if (${when('own_art(tid)')}tid < NA) { art_propagate(tid, true, false); } } else if (${when('own_art(tid)')}tid < NA) { art_contact_impulses(tid); art_propagate(tid, true, false); }`
+      : `  if (${when('own_art(tid)')}tid < NA) { art_contact_impulses(tid); art_propagate(tid, true, false); }`
     : ''
 }
   workgroupBarrier();
@@ -2276,13 +2309,13 @@ ${
 fn momentum_init_cables(tid: u32) {
   let nrows = wcs[NCOL + 1u];
   if (tid == 0u) { wmom = vec2f(1.0, 0.0); }
-  for (var u = tid; u < nrows; u += WG) {
+  for (var u = ${row0}; u < nrows; u += WG) {
     let o = u32(rows[MAXC * ROWS + 2u * u].x) * ROWS;
     let lam = rows[o + 6u].xyz;
     rows[o + MO] = vec4f(lam, 0.0);
     rows[o + MO + 1u] = vec4f(lam, 0.0);
   }
-  for (var k = tid; k < NB * 12u; k += WG) { atomicStore(&sched[S_SHACC + k], 0u); }
+  for (var k = tid; k < NB * 12u; k += WG) { ${only('own_body(k / 12u)')}atomicStore(&sched[S_SHACC + k], 0u); }
   storageBarrier(); workgroupBarrier();
 }
 
@@ -2290,7 +2323,7 @@ fn momentum_post_cables(tid: u32, ncol: u32, it: u32) {
   let nrows = wcs[NCOL + 1u];
   var grad_d = 0.0;
   var turn_d = 0.0;
-  for (var u = tid; u < nrows; u += WG) {
+  for (var u = ${row0}; u < nrows; u += WG) {
     let o = u32(rows[MAXC * ROWS + 2u * u].x) * ROWS;
     let x = rows[o + 6u].xyz;
     let xp = rows[o + MO].xyz;
@@ -2344,7 +2377,7 @@ ${
 }
   let beta = workgroupUniformLoad(&wmom).y;
   if (beta == 0.0) {
-    for (var u = tid; u < nrows; u += WG) {
+    for (var u = ${row0}; u < nrows; u += WG) {
       let o = u32(rows[MAXC * ROWS + 2u * u].x) * ROWS;
       let lam = rows[o + 6u].xyz;
       rows[o + MO] = vec4f(lam, 0.0);
@@ -2357,7 +2390,7 @@ ${
   let nsh_c = workgroupUniformLoad(&wsh);
   if (nsh_c == 0u) {
     // Pure Jacobi momentum extrapolation across all exact-colored rows in ONE flat pass (0 color barriers!).
-    for (var u = tid; u < nrows; u += WG) {
+    for (var u = ${row0}; u < nrows; u += WG) {
       let sl = rows[MAXC * ROWS + 2u * u];
       let o = u32(sl.x) * ROWS;
       let lam = rows[o + 6u];
@@ -2404,7 +2437,7 @@ ${
     }
     storageBarrier(); workgroupBarrier();
     for (var b = tid; b < NB; b += WG) {
-      let base = S_SHACC + b * 12u;
+${bins ? '      if (!own_body(b)) { continue; }\n' : ''}      let base = S_SHACC + b * 12u;
       let vx = atomicExchange(&sched[base], 0u);
       let vy = atomicExchange(&sched[base + 1u], 0u);
       let vz = atomicExchange(&sched[base + 2u], 0u);
@@ -2454,7 +2487,7 @@ ${
 fn sweep(tid: u32, mode: u32, ncol0: u32, it: u32, ph: u32) {
   let ncol = select(ncol0, 0u, ph == 2u);
   // Steel's interleaved schedule: internal rows, dense rows, contacts, then velocity limits.
-${hasArt ? '  if (tid < NA && ph != 1u) { art_propagate(tid, false, true); }\n' : ''}${hasPatch ? '  if (mode == 1u) { sum_unit_loads(tid, workgroupUniformLoad(&wn).x); storageBarrier(); }\n' : ''}${artPar ? '  storageBarrier();\n' : ''}${hasArt || hasPatch ? '  workgroupBarrier();\n' : ''}${hasDense ? '  dense_phase(tid, 1u, it, ph);\n' : ''}${directClosure ? '  if (ph != 1u) { solve_direct_closures(tid, it); workgroupBarrier(); }\n' : ''}  let exact_c = workgroupUniformLoad(&wexact);
+${hasArt ? `  if (${when('own_art(tid)')}tid < NA && ph != 1u) { art_propagate(tid, false, true); }\n` : ''}${hasPatch ? '  if (mode == 1u) { sum_unit_loads(tid, workgroupUniformLoad(&wn).x); storageBarrier(); }\n' : ''}${artPar ? '  storageBarrier();\n' : ''}${hasArt || hasPatch ? '  workgroupBarrier();\n' : ''}${hasDense ? '  dense_phase(tid, 1u, it, ph);\n' : ''}${directClosure ? '  if (ph != 1u) { solve_direct_closures(tid, it); workgroupBarrier(); }\n' : ''}  let exact_c = workgroupUniformLoad(&wexact);
   let nsh_c = workgroupUniformLoad(&wsh);
   let ng_ex = select(workgroupUniformLoad(&wng_ex), 0u, ph == 2u);
   let ng = select(workgroupUniformLoad(&wng), 0u, ph == 2u);
@@ -2496,18 +2529,18 @@ ${convOn ? '              record_dv(tb[0] - start_b[0]); record_dv(tb[1] - start
     : ''
 }    }
   }
-${hasCables ? `  if (ph != 2u) {\n    let prop_cab = (mode == 0u) || (ROD_PROP_INT <= 1u) || (((it + 1u) % ROD_PROP_INT) == 0u) || (it + 1u >= P.iterations);\n${hasNest ? '    if (mode == 1u && prop_cab && (it + 1u < P.iterations)) { momentum_post_cables(tid, ncol, it); }\n' : ''}    if (prop_cab) { solve_cables(tid, it); workgroupBarrier(); ${C.ROD_REACTION ? 'storageBarrier(); if (tid == 0u) { rod_s_react(); } workgroupBarrier(); storageBarrier();' : ''} }\n  }\n` : ''}${
+${hasCables ? `  if (ph != 2u) {\n    let prop_cab = (mode == 0u) || (ROD_PROP_INT <= 1u) || (((it + 1u) % ROD_PROP_INT) == 0u) || (it + 1u >= P.iterations);\n${hasNest ? '    if (mode == 1u && prop_cab && (it + 1u < P.iterations)) { momentum_post_cables(tid, ncol, it); }\n' : ''}    if (${bins ? 'workgroupUniformLoad(&wbusy) == 2u && ' : ''}prop_cab) { solve_cables(tid, it); workgroupBarrier(); ${C.ROD_REACTION ? 'storageBarrier(); if (tid == 0u) { rod_s_react(); } workgroupBarrier(); storageBarrier();' : ''} }\n  }\n` : ''}${
       hasArt
         ? artPar
-          ? `  if (workgroupUniformLoad(&wLpOk) != 0u) { art_contact_impulses_wg(tid); if (tid < NA && ph != 1u) { art_propagate(tid, true, false); } } else if (tid < NA) { art_contact_impulses(tid); if (ph != 1u) { art_propagate(tid, true, false); } }\n  workgroupBarrier();\n`
-          : `  if (tid < NA) { art_contact_impulses(tid); if (ph != 1u) { art_propagate(tid, true, false); } }\n  workgroupBarrier();\n`
+          ? `  if (workgroupUniformLoad(&wLpOk) != 0u) { art_contact_impulses_wg(tid); if (${when('own_art(tid)')}tid < NA && ph != 1u) { art_propagate(tid, true, false); } } else if (${when('own_art(tid)')}tid < NA) { art_contact_impulses(tid); if (ph != 1u) { art_propagate(tid, true, false); } }\n  workgroupBarrier();\n`
+          : `  if (${when('own_art(tid)')}tid < NA) { art_contact_impulses(tid); if (ph != 1u) { art_propagate(tid, true, false); } }\n  workgroupBarrier();\n`
         : ''
     }${
       hasVlimFree
         ? `  // Free-body velocity limits (Steel's rigid velocity-limit rows): a per-axis box on v and w,
   // pushed back through the body response, stateless.
   for (var b = tid; b < NB; b += WG) {
-    if (body_kind(i32(b)) != 1u || (body_flags(i32(b)) & 1u) != 0u) { continue; }
+    if (${bins ? '!own_body(b) || ' : ''}body_kind(i32(b)) != 1u || (body_flags(i32(b)) & 1u) != 0u) { continue; }
     let lim = body_limits(i32(b));
     let g = A_VLG + ND + b * 6u;
     if (lim.y > 0.0) {
@@ -2577,16 +2610,16 @@ ${
 }
 
 @compute @workgroup_size(256)
-fn main(@builtin(local_invocation_index) tid: u32) {
-  if (tid == 0u) {
-    wn = vec2u(atomicLoad(&sched[S_META]), min(atomicLoad(&sched[S_META + 1u]), NCOL));
+fn main(@builtin(local_invocation_index) tid: u32${bins ? ', @builtin(workgroup_id) wid: vec3u' : ''}) {
+${bins ? '  gbin = wid.x;\n  if (tid == 0u) { wbusy = atomicLoad(&sched[S_BMETA + gbin * 2u + 1u]); }\n  if (workgroupUniformLoad(&wbusy) == 0u) { return; }\n' : ''}  if (tid == 0u) {
+    wn = vec2u(atomicLoad(&sched[S_META]), min(atomicLoad(&sched[${bins ? 'S_BMETA + gbin * 2u' : 'S_META + 1u'}]), NCOL));
     wexact = atomicLoad(&sched[S_META + 4u]);
     wsh = atomicLoad(&sched[S_META + 7u]);
 ${hasDense ? '    wnd = min(atomicLoad(&sched[S_META + 3u]), MAXDENSE);\n' : ''}${dirSramCache && directClosure && !hooks.directClosureWGSL ? '    wDirCachedBlk = 0xffffffffu;\n' : ''}  }
-  for (var i = tid; i < NCOL + 2u; i += WG) { wcs[i] = atomicLoad(&sched[S_CSTART + i]); }
+  for (var i = tid; i < NCOL + 2u; i += WG) { wcs[i] = atomicLoad(&sched[${bins ? 'S_BCSTART + gbin * (NCOL + 2u)' : 'S_CSTART'} + i]); }
 ${
   hasArt
-    ? `${hasPrepAmort ? '  let prep_frozen_a = (P.amort.x & 16u) != 0u;\n  for (var i = tid; i < ND; i += WG) { aqd[i] = select(art[A_QDH + i], art[A_QD + i], prep_frozen_a); }\n' : '  for (var i = tid; i < ND; i += WG) { aqd[i] = art[A_QDH + i]; }\n'}${
+    ? `${hasPrepAmort ? `  let prep_frozen_a = (P.amort.x & 16u) != 0u;\n  for (var i = tid; i < ND; i += WG) { ${only('own_dof(i)')}aqd[i] = select(art[A_QDH + i], art[A_QD + i], prep_frozen_a); }\n` : '  for (var i = tid; i < ND; i += WG) { aqd[i] = art[A_QDH + i]; }\n'}${
         hasSleep
           ? `  // The load is striped by DOF, the sleep mask by articulation.
   // Finish every lane's predicted velocity write before zeroing any
@@ -2607,7 +2640,7 @@ ${
   if (prep_frozen) {
     workgroupBarrier();  // aqd is filled by every thread and read below
     for (var b = tid; b < NB; b += WG) {
-      if (body_kind(i32(b)) == 1u) {
+      if (${when('sees_body(b)')}body_kind(i32(b)) == 1u) {
         tw[b * 2u] = vel[b * 2u];
         tw[b * 2u + 1u] = vel[b * 2u + 1u];
       }
@@ -2616,16 +2649,16 @@ ${
   hasArt
     ? artPar
       ? `    art_par_init(tid);
-    if (workgroupUniformLoad(&wLpOk) != 0u) { art_twists_wg(tid); } else if (tid < NA) { art_twists(tid); }
+    if (workgroupUniformLoad(&wLpOk) != 0u) { art_twists_wg(tid); } else if (${when('own_art(tid)')}tid < NA) { art_twists(tid); }
 `
-      : `    if (tid < NA) { art_twists(tid); }
+      : `    if (${when('own_art(tid)')}tid < NA) { art_twists(tid); }
 `
     : ''
 }    storageBarrier(); workgroupBarrier();
     // Advance every gap by the motion the positions will integrate (the position-pass velocity), before the next load.
     let nc_adv = min(atomicLoad(&sched[S_USTART + wn.x]), MAXC);
     for (var idx = tid; idx < nc_adv; idx += WG) {
-      let o = idx * ROWS;
+${bins ? '      if (!own_unit(atomicLoad(&sched[S_RUNIT + idx]))) { continue; }\n' : ''}      let o = idx * ROWS;
       if (rows[o].w <= 0.0) { continue; }
       let n = rows[o].xyz;
       let ra = rows[o + 3u].xyz; let rb = rows[o + 4u].xyz;
@@ -2659,7 +2692,7 @@ ${
     ? `    let nd_adv = min(atomicLoad(&sched[S_META + 3u]), MAXDENSE);
     for (var i = tid; i < nd_adv; i += WG) {
       let o = A_DENSE + i * DPS;
-      let ai = art_info(u32(art[o]));
+${bins ? '      if (!own_art(u32(art[o]))) { continue; }\n' : ''}      let ai = art_info(u32(art[o]));
       let nb = u32(art[o + 21u]);
       if (nb > 0u) {
         // Bilateral rows: the error moves by dt * J v, so its bias moves by beta * J v.
@@ -2690,7 +2723,7 @@ ${
 `
         : ''
     }  for (var b = tid; b < NB; b += WG) {
-    let kind = body_kind(i32(b));
+${bins ? '    if (!sees_body(b)) { continue; }\n' : ''}    let kind = body_kind(i32(b));
 ${hasImp ? '    imp[b * 2u] = vec4f(0.0); imp[b * 2u + 1u] = vec4f(0.0);\n' : ''}${
       hasFree
         ? `    if (kind == 1u) {
@@ -2745,13 +2778,13 @@ ${hasImp ? '    imp[b * 2u] = vec4f(0.0); imp[b * 2u + 1u] = vec4f(0.0);\n' : ''
     }  }
 ${
   hasArt
-    ? `  for (var i = tid; i < 2u * ND; i += WG) { art[A_LIM + i] = 0.0; }
-  for (var i = tid; i < ND; i += WG) { art[A_FRIC + i] = 0.0; if (DRIVE_ROWS == 1u) { art[A_DRV + i] = 0.0; } }
+    ? `  for (var i = tid; i < 2u * ND; i += WG) { ${only('own_dof(i / 2u)')}art[A_LIM + i] = 0.0; }
+  for (var i = tid; i < ND; i += WG) { ${only('own_dof(i)')}art[A_FRIC + i] = 0.0; if (DRIVE_ROWS == 1u) { art[A_DRV + i] = 0.0; } }
 `
     : ''
 }  // Slot table: each scheduled row with its unit and bodies, one load per row in the sweeps.
-  let nslot = min(atomicLoad(&sched[S_CSTART + NCOL + 1u]), MAXC);
-  for (var u = tid; u < nslot; u += WG) {
+  let nslot = min(atomicLoad(&sched[${bins ? 'S_BCSTART + gbin * (NCOL + 2u)' : 'S_CSTART'} + NCOL + 1u]), MAXC);
+  for (var u = ${bins ? 'atomicLoad(&sched[S_BCSTART + gbin * (NCOL + 2u)]) + ' : ''}tid; u < nslot; u += WG) {
     let row = atomicLoad(&sched[S_PORD + u]); let us = atomicLoad(&sched[S_RUNIT + row]);
     let key = atomicLoad(&sched[S_UKEY + us]);
     let s0 = atomicLoad(&sched[S_USTART + us]);
@@ -2802,8 +2835,8 @@ ${
   hasArt
     ? artPar
       ? `  art_par_init(tid);
-  if (workgroupUniformLoad(&wLpOk) != 0u) { art_twists_wg(tid); } else if (tid < NA) { art_twists(tid); }\n  workgroupBarrier();\n`
-      : `  if (tid < NA) { art_twists(tid); }\n  workgroupBarrier();\n`
+  if (workgroupUniformLoad(&wLpOk) != 0u) { art_twists_wg(tid); } else if (${when('own_art(tid)')}tid < NA) { art_twists(tid); }\n  workgroupBarrier();\n`
+      : `  if (${when('own_art(tid)')}tid < NA) { art_twists(tid); }\n  workgroupBarrier();\n`
     : ''
 }${hasDense ? '  dense_phase(tid, 0u, 0u, 0u);\n' : ''}  let ws = workgroupUniformLoad(&wn);
 ${convOn ? '  var pos_sweeps = 0u;\n' : ''}${
@@ -2823,10 +2856,10 @@ ${
   hasVpass
     ? `    if (ph_i == ${1 + (hasCti ? 1 : 0)}u) {
 ${pinchBlocks ? '      solve_pinch_blocks(tid, P.iterations);\n      workgroupBarrier();\n' : ''}      for (var b = tid; b < NB; b += WG) {
-        st3(A_SNAP + b * 8u, tw[b * 2u].xyz); st3(A_SNAP + b * 8u + 4u, tw[b * 2u + 1u].xyz);
+${bins ? '        if (!moves_body(b)) { continue; }\n' : ''}        st3(A_SNAP + b * 8u, tw[b * 2u].xyz); st3(A_SNAP + b * 8u + 4u, tw[b * 2u + 1u].xyz);
       }
-${hasArt ? '      for (var i = tid; i < ND; i += WG) { art[A_SNAP + NB * 8u + i] = aqd[i]; }\n' : ''}      for (var us = tid; us < ws.x; us += WG) {
-        let key = atomicLoad(&sched[S_UKEY + us]);
+${hasArt ? `      for (var i = tid; i < ND; i += WG) { ${only('own_dof(i)')}art[A_SNAP + NB * 8u + i] = aqd[i]; }\n` : ''}      for (var us = tid; us < ws.x; us += WG) {
+${bins ? '        if (!own_unit(us)) { continue; }\n' : ''}        let key = atomicLoad(&sched[S_UKEY + us]);
         let a = i32(key & 0xffffu) - 1; let b = i32(key >> 16u) - 1;
         let ta = load_tw(a); let tb = load_tw(b);
         let s0 = atomicLoad(&sched[S_USTART + us]);
@@ -2844,7 +2877,7 @@ ${
     ? `      let nd = min(atomicLoad(&sched[S_META + 3u]), MAXDENSE);
       for (var i = tid; i < nd; i += WG) {
         let o = A_DENSE + i * DPS;
-        if (art[o + 21u] > 0.5 || art[o + 22u] >= 1e29) { continue; }
+        if (${bins ? '!own_art(u32(art[o])) || ' : ''}art[o + 21u] > 0.5 || art[o + 22u] >= 1e29) { continue; }
         let ai = art_info(u32(art[o]));
         var jv = 0.0;
         for (var k = 0u; k < ai.w; k++) { jv += art[o + DHDR + k] * aqd[ai.z + k]; }
@@ -2873,20 +2906,20 @@ ${hasVpass ? '  vpass = false;\n' : pinchBlocks ? '  solve_pinch_blocks(tid, P.i
         ? `  // Hand off solved velocities & generalized qd to parallel-compiled solvePost stage
   // (also publish articulated link twists to vel[] for rod anchors, velocity-swept AABBs, and tape).
   for (var b = tid; b < NB; b += WG) {
-    let kind = body_kind(i32(b));
+${bins ? '    if (!moves_body(b)) { continue; }\n' : ''}    let kind = body_kind(i32(b));
     if (kind == 1u || kind == 2u) {
       vel[b * 2u] = tw[b * 2u];
       vel[b * 2u + 1u] = tw[b * 2u + 1u];
     }
 ${hasPatch && !hasVpass ? '    st3(A_SNAP + b * 8u, tw[b * 2u].xyz); st3(A_SNAP + b * 8u + 4u, tw[b * 2u + 1u].xyz);\n' : ''}  }
-${hasArt ? '  for (var i = tid; i < ND; i += WG) { art[A_QD + i] = aqd[i]; }\n' : ''}${
+${hasArt ? `  for (var i = tid; i < ND; i += WG) { ${only('own_dof(i)')}art[A_QD + i] = aqd[i]; }\n` : ''}${
             hasPrepAmort
               ? `  let prep_first_acc = (P.amort.x == 0u) || ((P.amort.x & 4u) != 0u);
   let block_len_acc = max(P.amort.y, 1u);
   if (block_len_acc > 1u) {
     let inv_k = 1.0 / f32(block_len_acc);
     for (var b = tid; b < NB; b += WG) {
-      let vo = A_VMEAN + b * 8u;
+${bins ? '      if (!moves_body(b)) { continue; }\n' : ''}      let vo = A_VMEAN + b * 8u;
       ${hasVpass ? 'let sb = snap_tw(i32(b)); let v = sb[0] * inv_k; let w = sb[1] * inv_k;' : 'let v = tw[b * 2u].xyz * inv_k; let w = tw[b * 2u + 1u].xyz * inv_k;'}
       if (prep_first_acc) {
         st3(vo, v); st3(vo + 4u, w);
@@ -2897,7 +2930,7 @@ ${hasArt ? '  for (var i = tid; i < ND; i += WG) { art[A_QD + i] = aqd[i]; }\n' 
 ${
   hasArt
     ? `    for (var i = tid; i < ND; i += WG) {
-      let qdo = A_VMEAN + NB * 8u + i;
+${bins ? '      if (!own_dof(i)) { continue; }\n' : ''}      let qdo = A_VMEAN + NB * 8u + i;
       let term = ${hasVpass ? 'art[A_SNAP + NB * 8u + i]' : 'aqd[i]'} * inv_k;
       art[qdo] = select(art[qdo] + term, term, prep_first_acc);
     }
@@ -3016,8 +3049,8 @@ ${
   artPar
     ? `  if (workgroupUniformLoad(&wLpOk) != 0u) {
     art_integrate_fk_wg(tid);
-  } else if (tid < NA) {`
-    : `  if (tid < NA) {`
+  } else if (${when('own_art(tid)')}tid < NA) {`
+    : `  if (${when('own_art(tid)')}tid < NA) {`
 }
     let ai = art_info(tid);
     if (ai.y > 0u && body_inactive(link_body(ai.x))) {
@@ -3141,6 +3174,7 @@ ${convOn ? '    atomicStore(&stats[9], pos_sweeps);\n' : ''}    // Later prepare
 
 function solvePostWGSL(C) {
   const { hasArt, hasDense, hasPatch, hasVpass, hasCables, hasPrepAmort, convOn } = solveFlags(C);
+  const bins = (C.BINS ?? 1) > 1;
   const defs = defaultsWGSL(C, SOLVE_DEFAULTS);
   const uses = ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'warm', 'art', 'stats'];
   return (
@@ -3150,10 +3184,10 @@ function solvePostWGSL(C) {
     (hasArt ? ART_SOLVE : ART_MIN) +
     /* wgsl */ `
 const WG: u32 = 256u;
-
+${bins ? KINEMATIC : ''}
 fn snap_tw(b: i32) -> array<vec3f, 2> {
   if (b < 0) { return array<vec3f, 2>(vec3f(0.0), vec3f(0.0)); }
-  let o = A_SNAP + u32(b) * 8u;
+${bins ? KINEMATIC_SNAP : ''}  let o = A_SNAP + u32(b) * 8u;
   return array<vec3f, 2>(ld3(o), ld3(o + 4u));
 }
 
@@ -3286,7 +3320,7 @@ ${
     var v = vel[b * 2u].xyz; var w = vel[b * 2u + 1u].xyz;
     let damp = select(1.0 - body_limits(i32(b)).x * dt_int, 1.0, (body_flags(i32(b)) & 1u) != 0u);
     vel[b * 2u] = vec4f(v, 0.0); vel[b * 2u + 1u] = vec4f(w * damp, 0.0);
-${hasVpass ? '    let s = snap_tw(i32(b)); v = s[0]; w = s[1];\n' : ''}${hasPrepAmort ? '    if (use_vmean) { v = ld3(A_VMEAN + b * 8u); w = ld3(A_VMEAN + b * 8u + 4u); }\n' : ''}    if (node_asleep(i32(b))) { vel[b * 2u] = vec4f(0.0); vel[b * 2u + 1u] = vec4f(0.0); continue; }
+${hasVpass ? '    let s = snap_tw(i32(b)); v = s[0]; w = s[1];\n' : ''}${hasPrepAmort ? `    if (use_vmean${bins ? ' && !is_kinematic(i32(b))' : ''}) { v = ld3(A_VMEAN + b * 8u); w = ld3(A_VMEAN + b * 8u + 4u); }\n` : ''}    if (node_asleep(i32(b))) { vel[b * 2u] = vec4f(0.0); vel[b * 2u + 1u] = vec4f(0.0); continue; }
     let c = poses[P_BODY + b * 2u].xyz + v * dt_int;
     var q = poses[P_BODY + b * 2u + 1u];
     q = normalize(q + 0.5 * dt_int * qmul(vec4f(w, 0.0), q));
@@ -3432,7 +3466,7 @@ export function solveSplitStages(C, hooks = {}) {
   if (pinchBlocks) mainUses.push('pinchU', 'pinchF');
   const postUses = ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'warm', 'art', 'stats'];
   return [
-    { name: 'solveMain', code: solveCoreWGSL(C, hooks, true), uses: mainUses, groups: 1 },
+    { name: 'solveMain', code: solveCoreWGSL(C, hooks, true), uses: mainUses, groups: C.BINS ?? 1 },
     { name: 'solvePost', code: solvePostWGSL(C), uses: postUses, groups: 1 },
   ];
 }
