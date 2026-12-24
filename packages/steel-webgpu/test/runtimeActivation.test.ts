@@ -120,6 +120,7 @@ function makeMinimalC(overrides: Record<string, number> = {}): Record<string, nu
     A_SNAP: 656,
     A_HINV: 720,
     A_VLG: 728,
+    A_VSC: 728,
     A_AVL: 736,
     S_META: 0,
     S_USTART: 8,

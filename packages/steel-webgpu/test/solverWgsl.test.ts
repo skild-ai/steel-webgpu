@@ -181,6 +181,7 @@ function legacyC(overrides: Record<string, number> = {}): Record<string, number>
     A_LINK: 182,
     A_SNAP: 1790,
     A_VLG: 1860,
+    A_VSC: 1860,
     A_AVL: 1914,
     A_LG: 1916,
     A_RL: 1922,
@@ -352,6 +353,21 @@ describe('prepareWGSL & solveWGSL generation', () => {
     const C = legacyC({ REST: 0 });
     const stages = [...prepareSplitStages(C), ...solveSplitStages(C)].map((s) => s.code);
     for (const code of [prepareWGSL(C), solveWGSL(C), ...stages]) expect(code).not.toContain('atomicCompareExchangeWeak');
+  });
+
+  it('keeps every split solve stage within ten storage buffers', () => {
+    for (const CONV_EPS_ON of [0, 1]) {
+      for (const PINCH_BLOCKS of [0, 1]) {
+        const stages = solveSplitStages(legacyC({ CONV_EPS_ON, F_CONV_EPS: 1e-5, PINCH_BLOCKS }));
+        for (const st of stages) {
+          expect(st.uses.length).toBeLessThanOrEqual(10);
+          expect(st.code.match(/var<storage/g)!.length).toBe(st.uses.length);
+        }
+        // The sweep count travels through sched, and the post stage reports it.
+        expect(stages[0].code.includes('atomicStore(&sched[S_META + 10u], pos_sweeps)')).toBe(CONV_EPS_ON === 1);
+        expect(stages[1].code.includes('atomicStore(&stats[9], atomicLoad(&sched[S_META + 10u]))')).toBe(CONV_EPS_ON === 1);
+      }
+    }
   });
 
   it('supports CONV_EPS_ON early exit in solveWGSL', () => {

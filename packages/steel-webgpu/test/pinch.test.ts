@@ -733,6 +733,17 @@ describe('Sim GPU pinch_blocks wiring and incompatibility guards', () => {
   });
 });
 
+test('a distance joint hands its initial velocity to the articulation state', () => {
+  const { device } = createMockDevice();
+  const b = new SceneBuilder();
+  const bob = b.addBody({ xform: [0, 0, 1.5, 0, 0, 0, 1], mass: 2, twist: [1, 0, 0, 0, 0, 2] });
+  b.addJointDistance(-1, bob, { maxDistance: 1, parentXform: [0, 0, 2, 0, 0, Math.SQRT1_2, Math.SQRT1_2] });
+  const sim = new Sim(device, b.finalize()) as any;
+  // reset() writes this same array.
+  const qd = sim.initial.art.slice(sim.layout.A.A_QD, sim.layout.A.A_QD + 6);
+  [0, -1, 0, 0, 0, 2].forEach((v, i) => expect(qd[i]).toBeCloseTo(v, 6));
+});
+
 describe('loop closures packed by Sim', () => {
   const loopScene = (add: (b: SceneBuilder, tip: number) => void) => {
     const b = new SceneBuilder();

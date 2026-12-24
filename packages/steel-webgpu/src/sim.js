@@ -865,7 +865,7 @@ export class Sim {
     const Sd = {};
     let so = 0;
     for (const [k, n] of [['S_HKEY', UH], ['S_HCNT', UH], ['S_SLOT2U', UH], ['S_CSLOT', MAXC], ['S_CLOCAL', MAXC],
-      ['S_USIZE_TMP', MAXU], ['S_UKEY', MAXU], ['S_USIZE', MAXU], ['S_USTART', MAXU + 1], ['S_CSTART', ncolw * 32 + 2], ['S_META', 10], ['S_CORDER', MAXC], ['S_RK0', MAXC], ['S_RK1', MAXC], ['S_RK2', MAXC], ['S_KEPT', MAXC], ['S_OSTART', MAXU], ['S_LEAD', MAXC], ['S_SLOT', MAXC * 26], ['S_ROWOF', MAXC], ['S_RUNIT', MAXC], ['S_PCOL', MAXC], ['S_PORD', MAXC], ['S_UTC', MAXU], ['S_UTP', MAXU], ['S_UF', NB + NA + rodNa], ['S_UFF', NB + NA + rodNa],
+      ['S_USIZE_TMP', MAXU], ['S_UKEY', MAXU], ['S_USIZE', MAXU], ['S_USTART', MAXU + 1], ['S_CSTART', ncolw * 32 + 2], ['S_META', 11], ['S_CORDER', MAXC], ['S_RK0', MAXC], ['S_RK1', MAXC], ['S_RK2', MAXC], ['S_KEPT', MAXC], ['S_OSTART', MAXU], ['S_LEAD', MAXC], ['S_SLOT', MAXC * 26], ['S_ROWOF', MAXC], ['S_RUNIT', MAXC], ['S_PCOL', MAXC], ['S_PORD', MAXC], ['S_UTC', MAXU], ['S_UTP', MAXU], ['S_UF', NB + NA + rodNa], ['S_UFF', NB + NA + rodNa],
       ['S_RCON', MAXC], ['S_WWIN', WH], ['S_UWOFF', UH], ['S_WALK', MAXC], ['S_WSLOT', MAXC + MAXDENSE],
       ['S_RHT', RH], ['S_SHCNT', NBP * NBATCH], ['S_SHLIST', NBP], ['S_SHACC', NBP * 12],
       ['S_LINKHIT', NBP],
@@ -903,7 +903,7 @@ export class Sim {
       ['A_Q', NQ], ['A_QD', ND], ['A_QDH', ND], ['A_INT', ND], ['A_TGT', ND], ['A_TGTV', ND],
       ['A_LIM', 2 * ND], ['A_DRV', ND], ['A_JFL', ND], ['A_JF', ND], ['A_BF', NB * 8], ['A_SLP', (NB + NA + rodNa) * 4],
       ['A_SLP_POSE', sleepMotion > 0 ? NB * 8 : 0],
-      ['A_FRIC', ND], ['A_HINV', ND], ['A_LINK', Math.max(NL, 1) * LB], ['A_SNAP', NB * 8 + ND], ['A_VMEAN', amort.prepareInterval > 1 ? NB * 8 + ND : 0], ['A_VLG', ND + NB * 6],
+      ['A_FRIC', ND], ['A_HINV', ND], ['A_LINK', Math.max(NL, 1) * LB], ['A_SNAP', NB * 8 + ND], ['A_VMEAN', amort.prepareInterval > 1 ? NB * 8 + ND : 0], ['A_VLG', ND + NB * 6], ['A_VSC', SO.enable_joint_velocity_limits ? ND : 0],
       ['A_AVL', NA], ['A_LG', ND], ['A_RL', ND], ['A_RLN', NA], ['A_ULOAD', anchorBeta > 0 ? MAXU : 0],
       ['A_TORS', sparseTors ? MAXTORS * 20 : 0],
       ['A_DENSE', MAXDENSE * DPS],
@@ -1068,6 +1068,11 @@ export class Sim {
       const w = [t[3], t[4], t[5]];
       const v = [t[0] - (w[1] * rc[2] - w[2] * rc[1]), t[1] - (w[2] * rc[0] - w[0] * rc[2]), t[2] - (w[0] * rc[1] - w[1] * rc[0])];
       artInit.set([...v, ...w], A.A_QD + l.dof);
+    }
+    // A distance joint's coordinates are the pose of its child frame in the joint frame, and joints.qd is their rate.
+    for (const l of links) {
+      if (l.type !== JT.DISTANCE || !J.qd) continue;
+      artInit.set(J.qd.slice(J.qd_start[l.joint], J.qd_start[l.joint] + 6), A.A_QD + l.dof);
     }
     this.initial = { bodyPose: bodyPose.slice(), bodyVel, art: artInit.slice() };
     this.buffers = {
@@ -1356,6 +1361,7 @@ export class Sim {
         prepareTree: mkPipe(adjMod, adjPL, 'backward_prepare_tree'),
         rowsTree: mkPipe(adjMod, adjPL, 'backward_tree_rows'),
         tangentTree: mkPipe(adjMod, adjPL, 'backward_tree_tangent'),
+        rescaleTree: mkPipe(adjMod, adjPL, 'backward_rescale_velocity'),
         dynamicsBody: mkPipe(adjMod, adjPL, 'backward_dynamics_body'),
         integrateBody: mkPipe(adjMod, adjPL, 'backward_integrate_body'),
         classify: mkPipe(adjMod, adjPL, 'backward_classify_rows'),
@@ -2030,6 +2036,10 @@ export class Sim {
         pass.dispatchWorkgroups(Math.ceil(this.NA / 32));
         pass.setPipeline(dp.tangentTree.pipeline);
         pass.dispatchWorkgroups(Math.ceil(this.ND / 32));
+        if (this.C.VLIM_ON === 1) {
+          pass.setPipeline(dp.rescaleTree.pipeline);
+          pass.dispatchWorkgroups(Math.ceil(this.NA / 32));
+        }
       }
       pass.setPipeline(dp.dynamicsBody.pipeline);
       pass.dispatchWorkgroups(Math.ceil(Math.max(1, this.NB) / 64));
@@ -2054,10 +2064,6 @@ export class Sim {
     const artContactFlag = outF[tl.ADJ_OFF_OVERFLOW + 1];
     if (artContactFlag > 0) {
       throw new Error('Sim.backward(): missing link map for contact on articulated bodies; refusing to return unconstrained gradients');
-    }
-    const velocityLimitFlag = outF[tl.ADJ_OFF_OVERFLOW + 4];
-    if (velocityLimitFlag > 0) {
-      throw new Error('Sim.backward(): non-fused velocity limit pre-step rescaling (fuse_joint_velocity_limits=false) is not yet supported in GPU backward; refusing to return unconstrained gradients');
     }
     const jointFrictionFlag = outF[tl.ADJ_OFF_OVERFLOW + 5];
     if (jointFrictionFlag > 0) {

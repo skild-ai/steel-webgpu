@@ -753,9 +753,7 @@ export class SceneBuilder {
       J.dof_dim.push([j.linear, ndof - j.linear]);
       J.q.push(...q); J.target_q.push(...(scalar ? j.dofs.map((d) => d.targetPos) : q.map(() => 0)));
       J.q_start.push(J.q.length);
-      const twist = this.bodies[j.child].twist, toJoint = qconj(j.Xp.slice(3));
-      if (j.type === JT.FREE) J.qd.push(...twist);
-      else if (j.type === JT.DISTANCE && j.parent < 0) J.qd.push(...qrot(toJoint, twist.slice(0, 3)), ...qrot(toJoint, twist.slice(3)));
+      if (j.type === JT.FREE) J.qd.push(...this.bodies[j.child].twist);
       else J.qd.push(...new Array(ndof).fill(0));
       j.axes.forEach((ax, a) => {
         const d = j.dofs[a];
@@ -844,6 +842,16 @@ export class SceneBuilder {
       bodies.inertia.push(finalI);
       bodies.twist.push(b.twist); bodies.label.push(b.label);
       bodies.kinematic.push(b.kinematic); bodies.no_gravity.push(!b.gravity);
+    });
+    // A distance joint to the world starts with its body's twist. The twist is the COM's, while the
+    // coordinates move with the child frame's origin, in joint axes.
+    order.forEach((k, idx) => {
+      const j = jointAt(k);
+      if (j.type !== JT.DISTANCE || j.parent >= 0 || art[idx] < 0) return;
+      const { twist } = this.bodies[j.child], w = twist.slice(3), toJoint = qconj(j.Xp.slice(3));
+      const arm = qrot(pose[j.child].slice(3), sub(j.Xc.slice(0, 3), bodies.com[j.child]));
+      const qd = [...qrot(toJoint, add(twist.slice(0, 3), cross(w, arm))), ...qrot(toJoint, w)];
+      qd.forEach((v, n) => { J.qd[J.qd_start[idx] + n] = v; });
     });
     this.resolveDampratio(order, art, jointAt, parentJoint, J, pose, bodies);
 

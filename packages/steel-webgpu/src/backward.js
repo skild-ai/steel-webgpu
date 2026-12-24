@@ -1332,7 +1332,7 @@ export function backwardRolloutCPU(tapes, terminalGrad = {}, opts = {}) {
  *
  * Per-step layout in `tapeF` (f32):
  *   - bodies: `maxBodies * 27` floats (pose, velocity, inverse mass or flags, wrench, pre-step orientation and spin)
- *   - dofs:   `maxDofs * 9` floats (q0, qd0, targetQ, kp, kd, targetQd, qw, flags, qd1)
+ *   - dofs:   `maxDofs * 10` floats (q0, qd0, targetQ, kp, kd, targetQd, qw, flags, qd1, pre-step velocity scale)
  *   - rows:   `maxRows * 22` floats (`maxRows = maxContacts * (angular ? 6 : 3)`, up to 6 rows per contact with
  *             angular friction; per row: dir3, bias, rA3, diag, rB3, lambda, mu, reg, gap slope, flags, armA3, armB3)
  * Per-step layout in `tapeU` (u32):
@@ -1363,7 +1363,7 @@ export function tapeBufferLayout(
   const adjMaxActive = Math.min(maxRows, 128);
 
   const TAPE_BODY_FLOATS = 27;
-  const TAPE_DOF_FLOATS = 9;
+  const TAPE_DOF_FLOATS = 10;
   const TAPE_ROW_FLOATS = 22;
 
   const TAPE_OFF_BODIES = 0;

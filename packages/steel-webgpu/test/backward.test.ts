@@ -1099,10 +1099,10 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     expect(capture).toContain('TAPE_ROW_LOOP_ANG');
     expect(capture).toContain('TAPE_ROW_LOOP_SLIDE');
     expect(capture).toContain('TAPE_ROW_LOOP_HINGE');
-    // Pre-clamp contact overflow, articulated-contact, non-fused vlim, and slipping JFL rejection
+    // Pre-clamp contact overflow, articulated-contact, and slipping JFL rejection
     expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 2u]');
     expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 1u] = 1.0;');
-    expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 4u] = 1.0;');
+    expect(adjoint).toContain('fn backward_rescale_velocity(');
     expect(adjoint).toContain('adjointF[ADJ_OFF_OVERFLOW + 5u] = 1.0;');
     // All ADJ_OFF_OVERFLOW writes are single-writer (tid == 0u in backward_solve_adjoint), never in backward_pullback_dofs.
     const pullbackSection = adjoint.slice(adjoint.indexOf('fn backward_pullback_dofs('));
@@ -1242,6 +1242,7 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
       A_SLP: 172,
       A_LG: 240,
       A_VLG: 244,
+      A_VSC: 244,
       A_AVL: 344,
       A_RL: 345,
       A_RLN: 349,
@@ -1291,6 +1292,14 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     };
     assertCleanWGSL(prepareWGSL(prepCfg));
     for (const st of prepareSplitStages(prepCfg)) assertCleanWGSL(st.code);
+
+    // Prepare records its velocity rescale apart from the gate that the solve marks as binding (2).
+    const limited = { ...prepCfg, VLIM_ON: 1 };
+    for (const code of [prepareWGSL(limited), prepareSplitStages(limited)[0].code]) {
+      assertCleanWGSL(code);
+      expect(code).toContain('art[A_VLG + d] = select(0.0, 1.0, on);');
+      expect(code).toContain('art[A_VSC + d] = select(1.0, ratio, scaled);');
+    }
   }, 30_000);
 
   it('rejects incomplete backward passes on tape step, contact, active-row, articulated-contact, loop-closure, mimic, joint-limit, velocity-limit, and friction overflows', async () => {
@@ -1302,7 +1311,6 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
       contactTapeOverflow = 0,
       jointLimitFlag = 0,
       C: Record<string, number> = { NLOOP: 0, NCLOS: 0, NMIMIC: 0 },
-      velocityLimitFlag = 0,
       jointFrictionFlag = 0,
       patchFrictionFlag = 0,
       selfContactFlag = 0,
@@ -1312,7 +1320,6 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
       outF[layout.constants.ADJ_OFF_OVERFLOW + 1] = artContactFlag;
       outF[layout.constants.ADJ_OFF_OVERFLOW + 2] = contactTapeOverflow;
       outF[layout.constants.ADJ_OFF_OVERFLOW + 3] = jointLimitFlag;
-      outF[layout.constants.ADJ_OFF_OVERFLOW + 4] = velocityLimitFlag;
       outF[layout.constants.ADJ_OFF_OVERFLOW + 5] = jointFrictionFlag;
       outF[layout.constants.ADJ_OFF_OVERFLOW + 6] = patchFrictionFlag;
       outF[layout.constants.ADJ_OFF_OVERFLOW + 7] = selfContactFlag;
@@ -1400,12 +1407,10 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     const simCompliant = { ...makeMockSim(false, 0), solver: { contact_compliance: true } };
     expect((await Sim.prototype.backward.call(simCompliant, { dJointQd: [1, 0, 0, 0] })).steps).toBe(4);
 
-    // Non-fused velocity limit rescaling, slipping load-dependent joint friction, and patch friction must still reject.
-    const simVelLim = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0 }, 1, 0);
-    await expect(Sim.prototype.backward.call(simVelLim, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/non-fused velocity limit/i);
-    const simFric = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0 }, 0, 1);
+    // Slipping load-dependent joint friction and patch friction must still reject.
+    const simFric = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0 }, 1);
     await expect(Sim.prototype.backward.call(simFric, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/load-dependent joint friction/i);
-    const simPatch = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0 }, 0, 0, 1);
+    const simPatch = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0 }, 0, 1);
     await expect(Sim.prototype.backward.call(simPatch, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/friction_anchor_beta to 0/i);
     for (const [flags, name] of [
       [{ VELITERS: 2 }, /velocity_iterations/],

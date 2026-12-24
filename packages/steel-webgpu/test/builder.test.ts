@@ -88,3 +88,20 @@ test('a distance joint without q starts where its bodies were placed', () => {
   // Parent anchor at z = 1.4; child at z = 0.5.
   near(J.q.slice(7, 14), [0, 0, -0.9, 0, 0, 0, 1]);
 });
+
+test('a distance joint starts with the velocity of its child frame, not of the COM', () => {
+  const b = new SceneBuilder();
+  const bob = b.addBody({ xform: [0, 0, 1, 0, 0, 0, 1], com: [0.1, 0, 0], twist: [1, 0, 0, 0, 0, 2] });
+  b.addJointDistance(-1, bob, { maxDistance: 1, childXform: [0.3, 0, 0, 0, 0, 0, 1] });
+  const J = b.finalize().json.joints as Record<string, any>;
+  // The frame sits 0.2 m along x from the COM and the body spins at 2 rad/s about z.
+  [1, 0.4, 0, 0, 0, 2].forEach((v, i) => expect(J.qd[i]).toBeCloseTo(v, 10));
+
+  // The same COM, taken from a shape instead.
+  const c = new SceneBuilder();
+  const ball = c.addBody({ xform: [0, 0, 1, 0, 0, 0, 1], twist: [1, 0, 0, 0, 0, 2] });
+  c.addShapeSphere(ball, { radius: 0.05, xform: [0.1, 0, 0, 0, 0, 0, 1] });
+  c.addJointDistance(-1, ball, { maxDistance: 1, childXform: [0.3, 0, 0, 0, 0, 0, 1] });
+  const K = c.finalize().json.joints as Record<string, any>;
+  [1, 0.4, 0, 0, 0, 2].forEach((v, i) => expect(K.qd[i]).toBeCloseTo(v, 10));
+});

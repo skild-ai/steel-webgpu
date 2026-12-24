@@ -52,6 +52,7 @@ const FALLBACK_SCENE_CONSTS = {
   A_DRV: 448,
   A_LIM: 512,
   A_VLG: 640,
+  A_VSC: 704,
   A_FRIC: 768,
   A_LINK: 896,
   DRIVE_ROWS: 0,
@@ -173,8 +174,7 @@ export function tapeCaptureWGSL(C0 = {}) {
     TAPE_HELPERS +
     /* wgsl */ `
 // Capture body poses (pos + quat), COM twists (lin + ang), and post-solve DOF flags
-// (bit 0: row-drive saturation; bit 2: non-fused pre-step velocity-limit rescaling;
-// bit 3: slipping load-dependent joint friction) at end of substep.
+// (bit 0: row-drive saturation; bit 3: slipping load-dependent joint friction) at end of substep.
 @compute @workgroup_size(64)
 fn tape_capture_bodies(@builtin(global_invocation_id) gid: vec3u) {
   let idx = gid.x;
@@ -192,9 +192,6 @@ fn tape_capture_bodies(@builtin(global_invocation_id) gid: vec3u) {
       if ((dr.y > 0.0 || dr.z > 0.0) && dr.w > 0.0 && abs(art[A_DRV + idx]) >= mx * (1.0 - 1e-5)) {
         flags |= 1u;
       }
-    }
-    if (VLIM_ON == 1u && art[A_VLG + idx] < -0.5) {
-      flags |= 4u;
     }
     // Slipping load-dependent joint friction depends on transmitted free-motion force; sticking is exact.
     if (JFL == 1u) {
@@ -284,6 +281,8 @@ fn tape_capture_dofs(@builtin(global_invocation_id) gid: vec3u) {
   // Preserve extra quaternion scalar coordinate qw for JT_BALL (type 2, nq=4, nd=3), JT_FREE (type 4, nq=7, nd=6), and JT_DISTANCE (type 5, nq=7, nd=6).
   tapeF[off + 6u] = select(0.0, art[A_Q + qs + nd], linkIdx < NL && d == d0 && (jt == 2u || jt == 4u || jt == 5u));
   tapeF[off + 7u] = 0.0;
+  tapeF[off + 9u] = 1.0;
+  if (VLIM_ON == 1u) { tapeF[off + 9u] = art[A_VSC + d]; }
 }
 
 // Arm that turns with body b at a contact, relative to its COM. A corner or flat face carries the contact point
@@ -992,7 +991,6 @@ fn backward_solve_adjoint(@builtin(local_invocation_id) lid: vec3u) {
   //   ADJ_OFF_OVERFLOW + 0u: active rows > ADJ_MAX_ACTIVE
   //   ADJ_OFF_OVERFLOW + 1u: missing articulated link mapping
   //   ADJ_OFF_OVERFLOW + 2u: pre-clamp contact/extra tape overflow (rawRows > maxCapRows)
-  //   ADJ_OFF_OVERFLOW + 4u: unsupported non-fused velocity-limit pre-step rescaling (FUSE_VLIM == 0)
   //   ADJ_OFF_OVERFLOW + 5u: unsupported slipping load-dependent joint friction (JFL == 1)
   //   ADJ_OFF_OVERFLOW + 6u: unsupported contact patch friction (pooled load, anchored across steps)
   if (tid == 0u) {
@@ -1002,9 +1000,6 @@ fn backward_solve_adjoint(@builtin(local_invocation_id) lid: vec3u) {
     let nDofs = min(tapeU[ub + 3u], min(ND, TAPE_MAX_DOFS));
     for (var d = 0u; d < nDofs; d = d + 1u) {
       let dofFlags = u32(round(tapeF[tape_dof_offset(step, d) + 7u]));
-      if ((dofFlags & 4u) != 0u) {
-        adjointF[ADJ_OFF_OVERFLOW + 4u] = 1.0;
-      }
       if ((dofFlags & 8u) != 0u) {
         adjointF[ADJ_OFF_OVERFLOW + 5u] = 1.0;
       }
@@ -1350,6 +1345,38 @@ fn backward_pullback_dofs(@builtin(global_invocation_id) gid: vec3u) {
       adjointF[ADJ_OFF_DTGTQD + d] += dTgtQdStep;
     }
   }
+}
+
+// Prepare scales an over-speed articulation's scalar velocities by r = limit / |qd[m]|, m the most exceeded
+// dof. It is the substep's first operation on velocity, so its pullback comes last. The tape holds the scaled
+// velocities: qd[m] lands on its limit whatever its speed was, and the others shrink as it grows.
+@compute @workgroup_size(32)
+fn backward_rescale_velocity(@builtin(global_invocation_id) gid: vec3u) {
+  let a = gid.x;
+  if (VLIM_ON == 0u || a >= NA) { return; }
+  let step = tapeCtrl.step_index;
+  let ai = art_info(a);
+  var ratio = 1.0;
+  var top = -1.0;
+  var m = 0u;
+  for (var k = 0u; k < ai.w; k = k + 1u) {
+    let d = ai.z + k;
+    let off = tape_dof_offset(step, d);
+    let vl = dof_passive(d).z;
+    if (tapeF[off + 9u] >= 1.0) { continue; }
+    ratio = tapeF[off + 9u];
+    if (vl > 0.0 && abs(tapeF[off + 1u]) > top * vl) { top = abs(tapeF[off + 1u]) / vl; m = d; }
+  }
+  if (ratio >= 1.0) { return; }
+  var others = 0.0;
+  for (var k = 0u; k < ai.w; k = k + 1u) {
+    let d = ai.z + k;
+    let off = tape_dof_offset(step, d);
+    if (tapeF[off + 9u] >= 1.0) { continue; }
+    if (d != m) { others += adjointF[ADJ_OFF_DQD + d] * tapeF[off + 1u]; }
+    adjointF[ADJ_OFF_DQD + d] *= ratio;
+  }
+  if (ratio > 0.0) { adjointF[ADJ_OFF_DQD + m] = -ratio * others / tapeF[tape_dof_offset(step, m) + 1u]; }
 }
 `
   );

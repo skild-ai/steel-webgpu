@@ -479,9 +479,7 @@ ${
     hasCables ? (hooks.cablesWGSL ?? 'fn solve_cables(tid: u32, it: u32) {}\n') : '',
   ].join('');
   const uses = splitPost
-    ? convOn
-      ? ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'art', 'stats']
-      : ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'art']
+    ? ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'art']
     : ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'warm', 'art', 'stats'];
   if (pinchBlocks) uses.push('pinchU', 'pinchF');
   return (
@@ -2908,7 +2906,7 @@ ${
 }  }
 `
               : ''
-          }${convOn ? '  if (tid == 0u) { atomicStore(&stats[9], pos_sweeps); }\n' : ''}}
+          }${convOn ? '  if (tid == 0u) { atomicStore(&sched[S_META + 10u], pos_sweeps); }  // solvePost reports it\n' : ''}}
 `
         : `  // Store impulses for the next substep's warm start. Rows sharing a key keep the largest normal impulse
   // (a value, not a row position), so the table repeats run to run.
@@ -3142,7 +3140,7 @@ ${convOn ? '    atomicStore(&stats[9], pos_sweeps);\n' : ''}    // Later prepare
 }
 
 function solvePostWGSL(C) {
-  const { hasArt, hasDense, hasPatch, hasVpass, hasCables, hasPrepAmort } = solveFlags(C);
+  const { hasArt, hasDense, hasPatch, hasVpass, hasCables, hasPrepAmort, convOn } = solveFlags(C);
   const defs = defaultsWGSL(C, SOLVE_DEFAULTS);
   const uses = ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'warm', 'art', 'stats'];
   return (
@@ -3412,7 +3410,7 @@ ${
     atomicStore(&stats[6], ncol);
     atomicStore(&stats[8], atomicLoad(&sched[S_META + 5u]));
     atomicMax(&stats[7], atomicLoad(&sched[S_META + 3u]));
-    // Later prepare blocks of the same collision interval reuse these pairs and contacts.
+${convOn ? '    atomicStore(&stats[9], atomicLoad(&sched[S_META + 10u]));\n' : ''}    // Later prepare blocks of the same collision interval reuse these pairs and contacts.
     if (P.amort.x == 0u || (P.amort.x & 32u) != 0u) {
       atomicStore(&counters[0], 0u);
       atomicStore(&counters[1], 0u);
@@ -3428,10 +3426,9 @@ export function solveWGSL(C, hooks = {}) {
 }
 
 export function solveSplitStages(C, hooks = {}) {
-  const { convOn, pinchBlocks } = solveFlags(C);
-  const mainUses = convOn
-    ? ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'art', 'stats']
-    : ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'art'];
+  const { pinchBlocks } = solveFlags(C);
+  // With the two pinch buffers this is exactly the ten storage buffers a device offers.
+  const mainUses = ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'art'];
   if (pinchBlocks) mainUses.push('pinchU', 'pinchF');
   const postUses = ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'warm', 'art', 'stats'];
   return [

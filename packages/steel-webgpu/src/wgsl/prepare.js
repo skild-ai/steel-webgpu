@@ -2631,7 +2631,8 @@ ${
         let d = ai.z + k;
         let on = abs(art[A_QD + d]) >= F_VLIM_FRAC * dof_passive(d).z;
         let scaled = ratio < 1.0 && scalar_dof(d) && !fused_dof(d);
-        art[A_VLG + d] = select(select(0.0, 1.0, on), select(-1.0, 2.0, on), scaled);
+        art[A_VLG + d] = select(0.0, 1.0, on);  // the solve writes 2 when the limit binds
+        art[A_VSC + d] = select(1.0, ratio, scaled);
         any = any || (on && dof_passive(d).z >= 0.0 && scalar_dof(d));
       }
       art[A_AVL + tid] = select(0.0, 1.0, any);
@@ -3886,7 +3887,8 @@ ${
         let d = ai.z + k;
         let on = abs(art[A_QD + d]) >= F_VLIM_FRAC * dof_passive(d).z;
         let scaled = ratio < 1.0 && scalar_dof(d) && !fused_dof(d);
-        art[A_VLG + d] = select(select(0.0, 1.0, on), select(-1.0, 2.0, on), scaled);
+        art[A_VLG + d] = select(0.0, 1.0, on);  // the solve writes 2 when the limit binds
+        art[A_VSC + d] = select(1.0, ratio, scaled);
         any = any || (on && dof_passive(d).z >= 0.0 && scalar_dof(d));
       }
       art[A_AVL + tid] = select(0.0, 1.0, any);
