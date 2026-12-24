@@ -1,5 +1,5 @@
 ---
-'@skild-ai/steel-webgpu': patch
+'@skild-ai/steel-webgpu': minor
 ---
 
-Remove the last traces of `contact_regularization` and `SimOptions.regularization`. Contact softness is set by `contact_hertz` and `contact_damping_ratio`.
+Remove old setting names. Use `contact_hertz` and `contact_damping_ratio` for `contact_regularization` and `SimOptions.regularization`, `direct_loop_closure` for `closure_direct_solve`, and `closure_direct_pivot_floor` for `closure_rank_floor`. The old names are ignored like any other unknown solver key.

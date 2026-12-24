@@ -895,19 +895,6 @@ fn main_prep(@builtin(global_invocation_id) gid: vec3u) {
   }
   rod_fwd_prep_joint(j);
 }
-
-// Backward-compatible single-stage entry point (dispatch ceil(ROD_NA / 64)).
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3u) {
-  let a = gid.x;
-  if (a >= ROD_NA) { return; }
-  if (!rod_fwd_fk_art(a)) { return; }
-  let j_start = rod_art_jstart(a);
-  let j_end = rod_art_jend(a);
-  for (var j = j_start; j < j_end; j = j + 1u) {
-    rod_fwd_prep_joint(j);
-  }
-}
 `
   );
 }
@@ -5948,22 +5935,6 @@ fn main_int(@builtin(global_invocation_id) gid: vec3u) {
 fn main_fk_post(@builtin(global_invocation_id) gid: vec3u) {
   let a = gid.x;
   if (a >= ROD_NA) { return; }
-  rod_fk_post_art(a);
-}
-
-// Backward-compatible single-stage entry point (dispatch ceil(ROD_NA / 64)).
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3u) {
-  let a = gid.x;
-  if (a >= ROD_NA) { return; }
-  let j_start = rod_art_jstart(a);
-  let j_end = rod_art_jend(a);
-  let anchor_sb_p1 = rod_anchor_sb(a);
-  let can_sleep = (ROD_SLEEP_ON == 1u) && (anchor_sb_p1 == 0u) && (CTRL_KIND != 3u);
-  if (can_sleep && art[A_ROD_SLP + a * 2u + 1u] > 0.5) { return; }
-  for (var j = j_start; j < j_end; j = j + 1u) {
-    rod_int_joint(j);
-  }
   rod_fk_post_art(a);
 }
 `

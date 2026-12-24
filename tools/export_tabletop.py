@@ -110,7 +110,8 @@ def build(demo):
     info["solver"] = {
         "substeps": defaults.substeps,
         "iterations": defaults.iterations,
-        "contact_response": defaults.contact_response,
+        "solve_mode": defaults.solve_mode,
+        "articulated_contact_response": defaults.contact_response,
         "enable_joint_friction": task == "crane",
         "enable_joint_velocity_limits": True,
         # Validated: same outcome, faster once the scene comes to rest.
