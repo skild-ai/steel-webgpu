@@ -2,7 +2,7 @@
 import {
   BUFFER_NAMES, shapesWGSL, broadWGSL, argsWGSL, narrowWGSL, narrowSdfWGSL, narrowSdfFlushWGSL, SDF_CHUNKS, SDF_SLOTS, sdfMaxPairs, csortWGSL, contactStoreWGSL, contactUpdateWGSL, prepareWGSL, prepareSplitStages, solveWGSL, solveSplitStages,
   CLOSURE_USES, closureBuildWGSL, closureSolveWGSL,
-  pinchDetectWGSL, pinchSolveWGSL,
+  pinchDetectWGSL,
   rodTreeForwardWGSL, rodTreeFactorWGSL, rodTreeIntegrateWGSL, rodTreeSolveHooksWGSL, rodTreeBackwardABAWGSL,
   tapeCaptureWGSL, backwardAdjointWGSL,
 } from './wgsl.js';
@@ -760,15 +760,13 @@ export class Sim {
     // Pinch block validation (dda8723: no silent downgrades).
     const pinchStatus = validatePinchBlockConfig({
       ...SV,
+      angular: angOn,
       torsion: torsOn,
       articulationCount: arts.length,
       hasNonFreeArticulation: arts.some((a) => links[a.linkStart]?.type !== JT.FREE),
       worldDofs: ND,
     });
-    if (SV.pinch_blocks || pinchStatus.active) {
-      throw new Error('solver.pinch_blocks is not yet supported on GPU (in-sweep pinch block solve after gravity is not wired)');
-    }
-    const pinchActive = false;
+    const pinchActive = pinchStatus.active;
     const pinchLayout = pinchBufferLayout(4, 16, MAXC);
     const convEps = SV.convergence_epsilon ?? 0;
     // Differentiable GPU tape & implicit adjoint (2afa45a / 282031a / 6d9f689).
@@ -921,7 +919,8 @@ export class Sim {
     const adapterInfo = this.device.adapterInfo ?? this.device._steelAdapterInfo;
     const sg32On = sgOn && adapterInfo?.subgroupMinSize === 32 && adapterInfo?.subgroupMaxSize === 32 && this.device.limits.maxComputeInvocationsPerWorkgroup >= 32 ? 1 : 0;
     const solveDirSram = (closPlan?.constants?.NCLOS_BLOCKS ?? 0) > 0 ? 13800 : 0;
-    const solveBaseSram = NBP * 2 * 32 + Math.max(ND, 1) * 4 + (ncolw * 32 + 2) * 12 + 1024 + (closPlan?.constants?.MAX_BLOCK_ROWS ?? 1) * 8 + 384 + solveDirSram;
+    const solvePinchSram = pinchActive ? pinchLayout.constants.PINCH_SHG * 4 + pinchLayout.constants.PINCH_NB * (sg32On ? 36 : 48) + (sg32On ? 32 : 288) : 0;
+    const solveBaseSram = NBP * 2 * 32 + Math.max(ND, 1) * 4 + (ncolw * 32 + 2) * 12 + 1024 + (closPlan?.constants?.MAX_BLOCK_ROWS ?? 1) * 8 + 384 + solveDirSram + solvePinchSram;
     const rodChunkCount = rodTree?.chunkCount ?? 0;
     let rodMaxArtChunks = 0;
     let rodAllChunked = rodTree && rodChunkCount > 0 ? 1 : 0;
@@ -1012,6 +1011,7 @@ export class Sim {
     this.statF = statF;
     this.closPlan = closPlan;
     this.pinchActive = pinchActive;
+    this.pinchStatus = pinchStatus;
     this.rodTree = rodTree;
 
     const dev = this.device;
@@ -1092,7 +1092,6 @@ export class Sim {
     if (pinchActive) {
       const PINCH_USES = ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'art', 'pinchU', 'pinchF'];
       kernels.pinchDetect = [pinchDetectWGSL, PINCH_USES, 'pinch_detect'];
-      kernels.pinchSolve = [pinchSolveWGSL, PINCH_USES, 'pinch_solve'];
     }
     if (hasCables) {
       const ROD_USES = ['statF', 'statU', 'poses', 'vel', 'art'];
@@ -1363,6 +1362,10 @@ export class Sim {
     q.writeBuffer(this.buffers.sched, 0, new Uint32Array(this.buffers.sched.size / 4));
     q.writeBuffer(this.buffers.counters, 0, new Uint32Array(16));
     q.writeBuffer(this.buffers.stats, 0, new Uint32Array(16));
+    if (this.pinchActive) {
+      q.writeBuffer(this.buffers.pinchU, 0, new Uint32Array(this.buffers.pinchU.size / 4));
+      q.writeBuffer(this.buffers.pinchF, 0, new Float32Array(this.buffers.pinchF.size / 4));
+    }
     this.phase = 0; this.time = 0; this.frame = 0; this.substepCount = 0;
     this.prepBlockCount = 0; this.lastMass = null;
     this.tapeSteps = 0;
@@ -1554,7 +1557,6 @@ export class Sim {
         if (this.pipes.closureBuild) this.dispatch(pass, 'closureBuild', pg);
         if (this.pipes.closureSolve) this.dispatch(pass, 'closureSolve', pg);
         if (this.pipes.pinchDetect) this.dispatch(pass, 'pinchDetect', pg);
-        if (this.pipes.pinchSolve) this.dispatch(pass, 'pinchSolve', pg);
       }
       if (this.pipes.solve.stages && !prepLast) {
         this.dispatchStagesExcept(pass, 'solve', pg, 'solvePost');
@@ -1926,6 +1928,7 @@ export class Sim {
       [(this.C?.FMODE ?? 0) > 0, 'friction_mode other than "fixed_normal"'],
       [(this.C?.TORS ?? 0) === 1, 'torsion_radius'],
       [(this.C?.PYRAMID ?? 0) === 1 && (this.C?.ANG_ART ?? 0) === 1, 'pyramidal torsional and rolling friction'],
+      [(this.C?.PINCH_BLOCKS ?? 0) === 1, 'pinch_blocks'],
     ].filter(([on]) => on);
     if (unsupported.length) {
       throw new Error(`Sim.backward(): ${unsupported.map(([, name]) => name).join(', ')} not yet supported in GPU backward; refusing to return wrong gradients`);

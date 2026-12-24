@@ -1,5 +1,9 @@
 import { ART_MIN, ART_ACCESS, ART_SOLVE } from '../artwgsl.js';
+import { pinchBufferLayout } from '../pinch.js';
 import { HEADER, BODY } from './common.js';
+import { pinchSolveHookWGSL } from './pinch.js';
+
+const DEFAULT_PINCH_CONSTS = pinchBufferLayout().constants;
 
 function defaultsWGSL(C, defs) {
   let s = '';
@@ -155,16 +159,19 @@ function solveCoreWGSL(C, hooks = {}, splitPost = false) {
     hasImp,
     hasPrepAmort,
   } = f;
-  const defs = defaultsWGSL(C, SOLVE_DEFAULTS);
+  const defs = defaultsWGSL(C, pinchBlocks ? { ...SOLVE_DEFAULTS, ...DEFAULT_PINCH_CONSTS } : SOLVE_DEFAULTS);
   const baseSramBytes = (C.NBP2 ?? 2) * 32 + (C.NDP ?? 1) * 4 + ((C.NCOL ?? 64) + 2) * 12 + 1024 + (C.MAX_BLOCK_ROWS ?? 1) * 8 + 384;
   const rodClampSramBytes = (C.ROD_NCLOS ?? 0) > 0 ? Math.max(C.ROD_NCLOS ?? 1, 1) * 84 : 0;
   const rodChunkSramBytes = ((C.ROD_CHUNK_ON ?? 0) === 1 ? (C.ROD_NCHUNK ?? 0) * 48 + Math.max(C.ROD_NA ?? 1, 1) * 28 + 192 : 0) + rodClampSramBytes;
-  const dirSramCache = (C.NCLOS_BLOCKS ?? 0) > 0 && baseSramBytes + rodChunkSramBytes + 9400 <= 32768;
+  const pinchSramBytes = pinchBlocks
+    ? (C.PINCH_SHG ?? DEFAULT_PINCH_CONSTS.PINCH_SHG) * 4 + (C.PINCH_NB ?? DEFAULT_PINCH_CONSTS.PINCH_NB) * (C.SG32 ? 36 : 48) + (C.SG32 ? 32 : 288)
+    : 0;
+  const dirSramCache = (C.NCLOS_BLOCKS ?? 0) > 0 && baseSramBytes + rodChunkSramBytes + pinchSramBytes + 9400 <= 32768;
   const dirNeedFallback = !dirSramCache || (C.MAX_BLOCK_ROWS ?? 65) > 64;
-  const dirSpCache = dirSramCache && baseSramBytes + rodChunkSramBytes + 9400 + 4400 <= 32768;
+  const dirSpCache = dirSramCache && baseSramBytes + rodChunkSramBytes + pinchSramBytes + 9400 + 4400 <= 32768;
   const nlp = C.NLP ?? 1;
   const artParBytes = nlp * 176 + 64;
-  const usedBeforeArtPar = baseSramBytes + rodChunkSramBytes + (dirSramCache ? 9400 : 0) + (dirSpCache ? 4400 : 0);
+  const usedBeforeArtPar = baseSramBytes + rodChunkSramBytes + pinchSramBytes + (dirSramCache ? 9400 : 0) + (dirSpCache ? 4400 : 0);
   const artPar =
     (C.NA ?? 0) > 0 &&
     (C.NA ?? 0) <= 4 &&
@@ -466,7 +473,7 @@ ${
       : 'fn solve_direct_closures(tid: u32, it: u32) {}\n';
   const hookDecls = [
     directClosure ? (hooks.directClosureWGSL ?? defaultDirectClosureWGSL) : '',
-    pinchBlocks ? (hooks.pinchBlocksWGSL ?? 'fn solve_pinch_blocks(tid: u32, it: u32) {}\n') : '',
+    pinchBlocks ? (hooks.pinchBlocksWGSL ?? pinchSolveHookWGSL(C, { hasArt, artPar, hasPatch })) : '',
     hasCables ? (hooks.cablesWGSL ?? 'fn solve_cables(tid: u32, it: u32) {}\n') : '',
   ].join('');
   const uses = splitPost
@@ -474,8 +481,9 @@ ${
       ? ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'art', 'stats']
       : ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'art']
     : ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'warm', 'art', 'stats'];
+  if (pinchBlocks) uses.push('pinchU', 'pinchF');
   return (
-    (C.SG ? 'enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n' : '') +
+    (C.SG || (pinchBlocks && C.SG32) ? 'enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n' : '') +
     HEADER(C, uses) +
     defs +
     BODY +
@@ -1257,7 +1265,7 @@ fn solve_unit(us: u32, row: u32, a: i32, b: i32, s0: u32, s1: u32, mode: u32, it
   var ta = load_tw(a); var tb = load_tw(b);
   let start_a = ta; let start_b = tb;
 ${hasAngArt ? '  let art_u = (a >= 0 && body_kind(a) >= 2u) || (b >= 0 && body_kind(b) >= 2u);\n' : ''}  for (var i = row; i < row + 1u; i++) {
-${pinchBlocks ? '    if (atomicLoad(&sched[S_PINCH_OWNED + i]) != 0u) { continue; }\n' : ''}    let o = i * ROWS;
+${pinchBlocks ? '    if (mode != 0u && atomicLoad(&sched[S_PINCH_OWNED + i]) != 0u) { continue; }\n' : ''}    let o = i * ROWS;
     let r0 = rows[o]; let r1 = rows[o + 1u]; let r2 = rows[o + 2u];
     let ra = rows[o + 3u].xyz; let rb = rows[o + 4u].xyz;
     let n = r0.xyz; let t1 = r1.xyz; let t2 = r2.xyz;
@@ -3389,10 +3397,11 @@ export function solveWGSL(C, hooks = {}) {
 }
 
 export function solveSplitStages(C, hooks = {}) {
-  const { convOn } = solveFlags(C);
+  const { convOn, pinchBlocks } = solveFlags(C);
   const mainUses = convOn
     ? ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'art', 'stats']
     : ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'art'];
+  if (pinchBlocks) mainUses.push('pinchU', 'pinchF');
   const postUses = ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'warm', 'art', 'stats'];
   return [
     { name: 'solveMain', code: solveCoreWGSL(C, hooks, true), uses: mainUses, groups: 1 },

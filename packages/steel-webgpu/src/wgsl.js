@@ -7,7 +7,7 @@ export { prepareWGSL, prepareSplitStages } from './wgsl/prepare.js';
 export { solveWGSL, solveSplitStages } from './wgsl/solve.js';
 export { csortWGSL, argsWGSL, contactStoreWGSL, contactUpdateWGSL } from './wgsl/sort.js';
 export { CLOSURE_USES, CLOSURE_HELPERS, closureBuildWGSL, closureSolveWGSL, closureWGSL } from './wgsl/closure.js';
-export { pinchDetectWGSL, pinchSolveWGSL } from './wgsl/pinch.js';
+export { pinchDetectWGSL, pinchSolveWGSL, pinchSolveHookWGSL } from './wgsl/pinch.js';
 export {
   ROD_MATERIAL_WGSL,
   CABLE_COLORED_HELPERS,

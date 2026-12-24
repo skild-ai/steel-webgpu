@@ -8,7 +8,9 @@ import {
   solvePinchBlockAPGCPU,
   validatePinchBlockConfig,
 } from '../src/pinch.js';
-import { pinchDetectWGSL, pinchSolveWGSL } from '../src/wgsl/pinch.js';
+import { SceneBuilder } from '../src/builder.js';
+import { Sim } from '../src/sim.js';
+import { pinchDetectWGSL, pinchSolveHookWGSL, pinchSolveWGSL } from '../src/wgsl/pinch.js';
 
 // Helper: minimal valid steel-webgpu C constants object for WGSL generation tests.
 function mockConstants(overrides: Record<string, number> = {}) {
@@ -512,5 +514,221 @@ describe('WGSL generation (pinchDetectWGSL & pinchSolveWGSL)', () => {
     // Articulated pinch impulse must update A_QDH (consumed by solve) as well as A_QD.
     expect(solveCode).toContain('art[A_QDH + link_dof(l) + r] += dq[r];');
     expect(solveCode).toContain('art[A_QD + link_dof(l) + r] += dq[r];');
+  });
+
+  test('pinchSolveHookWGSL generates in-sweep APG hook for SG32=1 and SG32=0', () => {
+    const sg1 = pinchSolveHookWGSL(mockConstants({ SG: 1, SG32: 1 }), { hasArt: true, artPar: true, hasPatch: true });
+    expect(sg1).not.toContain('undefined');
+    expect(sg1).not.toContain('NaN');
+    expect(sg1).toContain('fn solve_pinch_blocks(tid: u32, it: u32)');
+    expect(sg1).toContain('subgroupShuffle');
+    expect(sg1).toContain('load_tw(bs.x)');
+    expect(sg1).toContain('add_imp(ba, -f_imp, -cross(ra, f_imp));');
+    expect(sg1).toContain('art_contact_impulses_wg(tid)');
+    expect(sg1).toContain('add_unit_load(atomicLoad(&sched[S_RUNIT + r]), dl)');
+
+    const sg0 = pinchSolveHookWGSL(mockConstants({ SG: 0, SG32: 0 }), { hasArt: true, artPar: false, hasPatch: false });
+    expect(sg0).not.toContain('undefined');
+    expect(sg0).not.toContain('NaN');
+    expect(sg0).not.toContain('subgroupShuffle');
+    expect(sg0).not.toContain('subgroupAdd');
+    expect(sg0).toContain('fn solve_pinch_blocks(tid: u32, it: u32)');
+    expect(sg0).toContain('pDy');
+    expect(sg0).toContain('pRedF');
+    expect(sg0).toContain('art_contact_impulses(tid)');
+  });
+});
+
+function createMockDevice(opts: { sg32?: boolean } = {}) {
+  const g = globalThis as Record<string, unknown>;
+  g.GPUBufferUsage ??= { STORAGE: 128, COPY_DST: 8, COPY_SRC: 4, UNIFORM: 64, INDIRECT: 256, MAP_READ: 1 };
+  g.GPUShaderStage ??= { COMPUTE: 4 };
+  const writes: Array<{ label: string; offset: number; byteLength: number }> = [];
+  const pipelines: Array<{ label: string; entryPoint: string }> = [];
+  const dispatches: string[] = [];
+  const features = new Set<string>(opts.sg32 ? ['subgroups'] : []);
+  const device = {
+    features,
+    adapterInfo: opts.sg32 ? { subgroupMinSize: 32, subgroupMaxSize: 32 } : {},
+    limits: {
+      maxComputeInvocationsPerWorkgroup: 256,
+      maxComputeWorkgroupStorageSize: 32768,
+      maxStorageBufferBindingSize: 128 * 1024 * 1024,
+    },
+    queue: {
+      writeBuffer(buf: { label?: string }, offset: number, data: ArrayBufferView | ArrayBuffer) {
+        writes.push({ label: buf.label ?? '', offset, byteLength: data.byteLength });
+      },
+      submit() {},
+      onSubmittedWorkDone: () => Promise.resolve(),
+    },
+    createBuffer(desc: { label?: string; size: number }) {
+      return { label: desc.label ?? '', size: desc.size, destroy() {} };
+    },
+    createShaderModule(desc: { label?: string; code: string }) {
+      return { label: desc.label ?? '', code: desc.code };
+    },
+    createBindGroupLayout(desc: unknown) {
+      return desc;
+    },
+    createPipelineLayout(desc: unknown) {
+      return desc;
+    },
+    createBindGroup(desc: unknown) {
+      return desc;
+    },
+    createComputePipeline(desc: { label?: string; compute: { entryPoint: string } }) {
+      const p = { label: desc.label ?? '', entryPoint: desc.compute.entryPoint };
+      pipelines.push(p);
+      return p;
+    },
+    createCommandEncoder() {
+      let curPipe = '';
+      return {
+        beginComputePass() {
+          return {
+            setBindGroup() {},
+            setPipeline(p: { label: string }) {
+              curPipe = p.label;
+            },
+            dispatchWorkgroups() {
+              dispatches.push(curPipe);
+            },
+            dispatchWorkgroupsIndirect() {
+              dispatches.push(curPipe);
+            },
+            end() {},
+          };
+        },
+        copyBufferToBuffer() {},
+        finish() {
+          return {};
+        },
+      };
+    },
+  };
+  return { device: device as unknown as GPUDevice, writes, pipelines, dispatches };
+}
+
+function buildGripperScene(opts: { condim?: number; torsionRadius?: number } = {}) {
+  const sb = new SceneBuilder();
+  sb.addGroundPlane();
+  const base = sb.addBody({ mass: 1.0, xform: [0, 0.5, 0, 0, 0, 0, 1] });
+  sb.addShapeBox(base, { hx: 0.05, hy: 0.05, hz: 0.05 });
+  const jaw = sb.addBody({ mass: 2.0, xform: [0.1, 0.5, 0, 0, 0, 0, 1] });
+  sb.addShapeBox(jaw, {
+    hx: 0.02,
+    hy: 0.05,
+    hz: 0.05,
+    condim: opts.condim ?? 3,
+  });
+  sb.addJointFixed(-1, base);
+  sb.addJointPrismatic(base, jaw, { axis: [1, 0, 0] });
+  const cube = sb.addBody({ mass: 0.05, xform: [0, 0.5, 0, 0, 0, 0, 1] });
+  sb.addShapeBox(cube, { hx: 0.04, hy: 0.04, hz: 0.04 });
+  sb.addJointFree(cube);
+  const built = sb.finalize();
+  if (opts.torsionRadius) {
+    built.json.shapes.find((s: { body: number }) => s.body === jaw)!.torsion_radius = opts.torsionRadius;
+  }
+  return built;
+}
+
+describe('Sim GPU pinch_blocks wiring and incompatibility guards', () => {
+  test('enables pinch_blocks on GPU, dispatches pinchDetect before solve, and resets pinch buffers', () => {
+    const { device, writes, dispatches } = createMockDevice({ sg32: true });
+    const sim = new Sim(device, buildGripperScene(), {
+      substeps: 1,
+      iterations: 8,
+      solver: { pinch_blocks: true },
+    });
+
+    expect(sim.pinchActive).toBe(true);
+    expect(sim.pinchStatus.active).toBe(true);
+    expect((sim as any).C.PINCH_BLOCKS).toBe(1);
+    expect((sim as any).pipes.pinchDetect).toBeDefined();
+    expect((sim as any).pipes.pinchSolve).toBeUndefined();
+
+    // step(1) dispatches pinchDetect after prepare and before solveMain.
+    sim.step(1);
+    const detectIdx = dispatches.indexOf('pinchDetect');
+    const solveMainIdx = dispatches.indexOf('solveMain');
+    expect(detectIdx).toBeGreaterThan(-1);
+    expect(solveMainIdx).toBeGreaterThan(detectIdx);
+
+    // reset() clears both pinchU and pinchF.
+    writes.length = 0;
+    sim.reset();
+    expect(writes.some((w) => w.label === 'pinchU')).toBe(true);
+    expect(writes.some((w) => w.label === 'pinchF')).toBe(true);
+  });
+
+  test('rejects prepareInterval > 1 when pinch_blocks is active', () => {
+    const { device } = createMockDevice();
+    expect(
+      () =>
+        new Sim(device, buildGripperScene(), {
+          substeps: 4,
+          prepareInterval: 2,
+          solver: { pinch_blocks: true },
+        }),
+    ).toThrow(/pinch_blocks needs prepareInterval = 1/);
+  });
+
+  test('rejects Sim.backward() when pinch_blocks is active', async () => {
+    const { device } = createMockDevice();
+    const sim = new Sim(device, buildGripperScene(), {
+      substeps: 1,
+      differentiable: true,
+      solver: { pinch_blocks: true },
+    });
+    await expect(sim.backward()).rejects.toThrow(/pinch_blocks not yet supported in GPU backward/);
+  });
+
+  test('enforces steel-metal incompatibility guards on Sim construction', () => {
+    const { device } = createMockDevice();
+    expect(
+      () =>
+        new Sim(device, buildGripperScene(), {
+          solver: { pinch_blocks: true, contact_compliance: true },
+        }),
+    ).toThrow(/contact_compliance/i);
+    expect(
+      () =>
+        new Sim(device, buildGripperScene(), {
+          solver: { pinch_blocks: true, friction_mode: 'coulomb_newton' },
+        }),
+    ).toThrow(/decoupled friction/i);
+    expect(
+      () =>
+        new Sim(device, buildGripperScene(), {
+          solver: { pinch_blocks: true, enable_torsional_rolling_friction: true, friction_anchor_beta: 0 },
+        }),
+    ).toThrow(/angular or torsional/i);
+    expect(
+      () =>
+        new Sim(device, buildGripperScene({ condim: 4 }), {
+          solver: { pinch_blocks: true },
+        }),
+    ).toThrow(/angular or torsional/i);
+    expect(
+      () =>
+        new Sim(device, buildGripperScene({ torsionRadius: 0.05 }), {
+          solver: { pinch_blocks: true },
+        }),
+    ).toThrow(/torsion/i);
+  });
+
+  test('reports structured downgrade when scene has no articulations', () => {
+    const { device } = createMockDevice();
+    const sb = new SceneBuilder();
+    sb.addGroundPlane();
+    const b = sb.addBody({ mass: 1.0, xform: [0, 0.5, 0, 0, 0, 0, 1] });
+    sb.addShapeBox(b, { hx: 0.1, hy: 0.1, hz: 0.1 });
+    sb.addJointFree(b);
+    const sim = new Sim(device, sb.finalize(), { solver: { pinch_blocks: true } });
+    expect(sim.pinchActive).toBe(false);
+    expect(sim.pinchStatus.downgrades).toHaveLength(1);
+    expect(sim.pinchStatus.downgrades[0]).toContain('pinchBlocks:');
   });
 });

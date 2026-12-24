@@ -805,4 +805,58 @@ describe('prepareWGSL & solveWGSL generation', () => {
     expect(postStage.code).toContain('atomicAdd(&sched[S_WH_EXT + write_gen], 1u)');
     expect(postStage.code).toContain('atomicAdd(&sched[S_AH_EXT + (1u - P.parity)], 1u)');
   });
+
+  it('wires in-sweep pinch_blocks APG solve in monolithic and split solve WGSL for SG32=0 and SG32=1', () => {
+    for (const sg32 of [0, 1]) {
+      for (const velIters of [0, 2]) {
+        const C = legacyC({
+          PINCH_BLOCKS: 1,
+          S_PINCH_OWNED: 27000,
+          SG: sg32,
+          SG32: sg32,
+          VELITERS: velIters,
+        });
+
+        const mono = solveWGSL(C);
+        const stages = solveSplitStages(C);
+        const mainStage = stages.find((st) => st.name === 'solveMain')!;
+        const postStage = stages.find((st) => st.name === 'solvePost')!;
+
+        expect(mainStage.uses).toContain('pinchU');
+        expect(mainStage.uses).toContain('pinchF');
+        expect(postStage.uses).not.toContain('pinchU');
+        expect(postStage.uses).not.toContain('pinchF');
+        assertCleanWGSL(postStage.code);
+
+        for (const code of [mono, mainStage.code]) {
+          assertCleanWGSL(code);
+          expect(code).toContain('@group(0) @binding(15) var<storage, read_write> pinchU: array<u32>;');
+          expect(code).toContain('@group(0) @binding(16) var<storage, read_write> pinchF: array<f32>;');
+          // Regular PGS sweeps skip S_PINCH_OWNED contacts while still applying warm-start (mode == 0u).
+          expect(code).toContain('if (mode != 0u && atomicLoad(&sched[S_PINCH_OWNED + i]) != 0u) { continue; }');
+          // Real APG solver is emitted (not the empty stub).
+          expect(code).toContain('fn pinch_apg_solve_wg(');
+          expect(code).toContain('fn solve_pinch_blocks(tid: u32, it: u32)');
+          expect(code).not.toContain('fn solve_pinch_blocks(tid: u32, it: u32) {}');
+          // In-sweep execution order: gravity -> sweep -> solve_pinch_blocks (-> vpass when VELITERS > 0).
+          const gravIdx = code.indexOf('P.gravity.xyz * P.dt');
+          const callIdx = code.indexOf('solve_pinch_blocks(tid, P.iterations);');
+          expect(gravIdx).toBeGreaterThan(-1);
+          expect(callIdx).toBeGreaterThan(gravIdx);
+          if (velIters > 0) {
+            const vpassIdx = code.indexOf('vpass = true;');
+            expect(vpassIdx).toBeGreaterThan(callIdx);
+          }
+          if (sg32 === 1) {
+            expect(code).toContain('enable subgroups;');
+            expect(code).toContain('subgroupShuffle');
+          } else {
+            expect(code).not.toContain('enable subgroups;');
+            expect(code).not.toContain('subgroupShuffle');
+            expect(code).toContain('pRedF');
+          }
+        }
+      }
+    }
+  });
 });

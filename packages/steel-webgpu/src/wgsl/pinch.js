@@ -761,7 +761,7 @@ fn pinch_load_twist(b: i32) -> array<vec3f, 2> {
 fn pinch_add_link_imp(b: i32, f: vec3f, t: vec3f) {
   if (b < 0 || body_kind(b) != 2u) { return; }
   let o = lo(u32(body_link(b))) + L_P;
-  stsv(o, sadd(ldsv(o), SV(t, f)));
+  stsv(o, sadd(ldsv(o), SV(-t, -f)));
 }
 
 // Featherstone articulated impulse propagation: L_P -> A_QD and L_V (clears L_P, L_TAU).
@@ -1199,4 +1199,578 @@ fn pinch_solve(@builtin(local_invocation_id) lid: vec3u) {
 }
 `
   );
+}
+
+// In-sweep pinch block APG solver hook embedded inside solveCoreWGSL (WG = 256).
+// Executes after free-body gravity and PGS position sweeps (before velocity pass and integration),
+// matching steel-metal's Colored/Solve.metal `solve_pinch_blocks`.
+export function pinchSolveHookWGSL(C0, { hasArt = true, artPar = false, hasPatch = false } = {}) {
+  const C = mergePinchConstants(C0);
+  const sg32 = Boolean(C.SG32);
+
+  return /* wgsl */ `
+var<workgroup> pU: array<f32, PINCH_NB>;
+var<workgroup> pL0: array<f32, PINCH_NB>;
+var<workgroup> pMu: array<f32, PINCH_NB>;
+var<workgroup> pCreg: array<f32, PINCH_NB>;
+var<workgroup> pPatch: array<vec2u, PINCH_NB>;
+var<workgroup> pX: array<f32, PINCH_NB>;
+var<workgroup> pY: array<f32, PINCH_NB>;
+var<workgroup> pGrad: array<f32, PINCH_NB>;
+// Bank-conflict-free Delassus SRAM:
+//  - n <= 32: transposed with padded stride 33 (pMat[b * 33 + a] = G[a, b])
+//  - n >  32: column-major stride n (pMat[b * n + a] = G[a, b])
+var<workgroup> pMat: array<f32, PINCH_SHG>;
+var<workgroup> pSolvedAny: u32;
+var<workgroup> pNgU: u32;
+var<workgroup> pNU: u32;
+var<workgroup> pLU: f32;
+var<workgroup> pApgStop: u32;
+var<workgroup> pApgBeta: f32;
+${
+  sg32
+    ? ''
+    : `
+var<workgroup> pDy: array<f32, PINCH_NB>;
+var<workgroup> pCand: array<f32, PINCH_NB>;
+var<workgroup> pXn: array<f32, PINCH_NB>;
+var<workgroup> pRedF: array<f32, 32>;
+var<workgroup> pRedU: array<u32, 32>;
+`
+}
+fn pinch_row_bodies(r: u32) -> vec2i {
+  let us = atomicLoad(&sched[S_RUNIT + r]);
+  let key = atomicLoad(&sched[S_UKEY + us]);
+  return vec2i(i32(key & 0xffffu) - 1, i32(key >> 16u) - 1);
+}
+
+fn pinch_row_dir(o: u32, d: u32) -> vec3f {
+  if (d == 0u) { return rows[o].xyz; }
+  if (d == 1u) { return rows[o + 1u].xyz; }
+  return rows[o + 2u].xyz;
+}
+
+fn pinch_row_ra(o: u32, d: u32) -> vec3f {
+  if (d > 0u && EXTRA == 1u) { return rows[o + PO].xyz; }
+  return rows[o + 3u].xyz;
+}
+
+fn pinch_row_rb(o: u32, d: u32) -> vec3f {
+  if (d > 0u && EXTRA == 1u) { return rows[o + PO + 1u].xyz; }
+  return rows[o + 4u].xyz;
+}
+
+fn pinch_mask_bit(bit: u32) -> vec2u {
+  if (bit < 32u) { return vec2u(1u << bit, 0u); }
+  return vec2u(0u, 1u << (bit - 32u));
+}
+
+fn pinch_mask_has(m: vec2u, bit: u32) -> bool {
+  if (bit < 32u) { return (m.x & (1u << bit)) != 0u; }
+  return (m.y & (1u << (bit - 32u))) != 0u;
+}
+
+fn pinch_is_finite(x: f32) -> bool {
+  return x == x && abs(x) < 3.4e38;
+}
+${
+  sg32
+    ? ''
+    : `
+fn p_sum_f32(v: f32, tid: u32) -> f32 {
+  if (tid < 32u) { pRedF[tid] = v; }
+  workgroupBarrier();
+  var s = 0.0;
+  if (tid < 32u) {
+    for (var i = 0u; i < 32u; i++) { s += pRedF[i]; }
+  }
+  workgroupBarrier();
+  return s;
+}
+
+fn p_max_f32(v: f32, tid: u32) -> f32 {
+  if (tid < 32u) { pRedF[tid] = v; }
+  workgroupBarrier();
+  var m = pRedF[0];
+  if (tid < 32u) {
+    for (var i = 1u; i < 32u; i++) { m = max(m, pRedF[i]); }
+  }
+  workgroupBarrier();
+  return m;
+}
+
+fn p_any(cond: bool, tid: u32) -> bool {
+  if (tid < 32u) { pRedU[tid] = select(0u, 1u, cond); }
+  workgroupBarrier();
+  var r = 0u;
+  for (var i = 0u; i < 32u; i++) { r |= pRedU[i]; }
+  workgroupBarrier();
+  return r != 0u;
+}
+`
+}
+fn pinch_apg_solve_wg(n: u32, pinchL: f32, tid: u32) {
+  let step = 1.0 / pinchL;
+  var theta = 1.0;
+
+  if (n <= 32u) {
+${
+  sg32
+    ? `    if (tid < 32u) {
+      let a = tid;
+      let is_active = a < n;
+      let u_a = select(0.0, pU[a], is_active);
+      let l0_a = select(0.0, pL0[a], is_active);
+      let mu_a = select(0.0, pMu[a], is_active);
+      let creg_a = select(0.0, pCreg[a], is_active);
+      let isNormal = is_active && mu_a >= 0.0;
+      let nSlot = select(-1, i32(-mu_a + 0.5) - 1, is_active && mu_a < 0.0);
+      let parentMu = select(0.0, pMu[u32(max(nSlot, 0))], nSlot >= 0);
+      let parentMask = select(0u, pPatch[u32(max(nSlot, 0))].x, nSlot >= 0);
+      let pooledPatch = subgroupAny(nSlot >= 0 && parentMask != 0u && parentMask != (1u << u32(max(nSlot, 0))));
+      let isT1 = nSlot >= 0 && i32(a) == nSlot + 1;
+      let isT2 = nSlot >= 0 && i32(a) == nSlot + 2;
+      var x_a = l0_a;
+      var y_a = l0_a;
+
+      for (var it = 0u; it < PINCH_INNER_MAX; it++) {
+        let dy_a = select(0.0, y_a - l0_a, is_active);
+        var grad_a = u_a + creg_a * y_a;
+        if (is_active) {
+          for (var b = 0u; b < n; b++) {
+            grad_a += pMat[b * 33u + a] * subgroupShuffle(dy_a, b);
+          }
+        } else {
+          for (var b = 0u; b < n; b++) {
+            _ = subgroupShuffle(dy_a, b);
+          }
+        }
+        let cand_a = y_a - step * grad_a;
+        var xn_a = select(0.0, max(cand_a, 0.0), isNormal);
+        var parentLoad = subgroupShuffle(xn_a, u32(max(nSlot, 0)));
+        if (pooledPatch) {
+          var sumLoad = 0.0;
+          for (var b = 0u; b < n; b++) {
+            let xb = subgroupShuffle(xn_a, b);
+            if ((parentMask & (1u << b)) != 0u) { sumLoad += xb; }
+          }
+          if (parentMask != 0u) { parentLoad = sumLoad; }
+        }
+        let partnerIdx = select(u32(max(i32(a) - 1, 0)), a + 1u, isT1);
+        let partnerCand = subgroupShuffle(cand_a, partnerIdx);
+        if (isT1 || isT2) {
+          if (parentMu > 0.0) {
+            let radius = max(parentMu * parentLoad, 0.0);
+            let t1 = select(partnerCand, cand_a, isT1);
+            let t2 = select(cand_a, partnerCand, isT1);
+            let mag = sqrt(t1 * t1 + t2 * t2);
+            if (mag > radius) {
+              let sc = select(0.0, radius / mag, mag > 0.0);
+              xn_a = cand_a * sc;
+            } else {
+              xn_a = cand_a;
+            }
+          } else {
+            xn_a = 0.0;
+          }
+        }
+        let rdot = subgroupAdd(select(0.0, grad_a * (xn_a - x_a), is_active));
+        var thetaNext = 0.5 * (-theta * theta + theta * sqrt(theta * theta + 4.0));
+        var beta = theta * (1.0 - theta) / (theta * theta + thetaNext);
+        if (rdot > 0.0) {
+          beta = 0.0;
+          thetaNext = 1.0;
+        }
+        let moved = subgroupMax(select(0.0, abs(xn_a - x_a), is_active));
+        if (is_active) {
+          y_a = xn_a + beta * (xn_a - x_a);
+          x_a = xn_a;
+        }
+        theta = thetaNext;
+        if (moved * pinchL < F_PINCH_TOL) { break; }
+      }
+      if (is_active) { pX[a] = x_a; }
+    }
+    workgroupBarrier();`
+    : `    let in_sg0 = tid < 32u;
+    let a = tid & 31u;
+    let is_active = in_sg0 && a < n;
+    let u_a = select(0.0, pU[a], is_active);
+    let l0_a = select(0.0, pL0[a], is_active);
+    let mu_a = select(0.0, pMu[a], is_active);
+    let creg_a = select(0.0, pCreg[a], is_active);
+    let isNormal = is_active && mu_a >= 0.0;
+    let nSlot = select(-1, i32(-mu_a + 0.5) - 1, is_active && mu_a < 0.0);
+    let parentMu = select(0.0, pMu[u32(max(nSlot, 0))], nSlot >= 0);
+    let parentMask = select(0u, pPatch[u32(max(nSlot, 0))].x, nSlot >= 0);
+    let pooledPatch = p_any(nSlot >= 0 && parentMask != 0u && parentMask != (1u << u32(max(nSlot, 0))), tid);
+    let isT1 = nSlot >= 0 && i32(a) == nSlot + 1;
+    let isT2 = nSlot >= 0 && i32(a) == nSlot + 2;
+    var x_a = l0_a;
+    var y_a = l0_a;
+
+    for (var it = 0u; it < PINCH_INNER_MAX; it++) {
+      if (in_sg0) { pDy[a] = select(0.0, y_a - l0_a, is_active); }
+      workgroupBarrier();
+      var grad_a = u_a + creg_a * y_a;
+      if (is_active) {
+        for (var b = 0u; b < n; b++) {
+          grad_a += pMat[b * 33u + a] * pDy[b];
+        }
+      }
+      let cand_a = y_a - step * grad_a;
+      var xn_a = select(0.0, max(cand_a, 0.0), isNormal);
+      if (in_sg0) {
+        pCand[a] = cand_a;
+        pXn[a] = xn_a;
+      }
+      workgroupBarrier();
+      if (isT1 || isT2) {
+        var parentLoad = pXn[u32(max(nSlot, 0))];
+        if (pooledPatch && parentMask != 0u) {
+          var sumLoad = 0.0;
+          for (var b = 0u; b < n; b++) {
+            if ((parentMask & (1u << b)) != 0u) { sumLoad += pXn[b]; }
+          }
+          parentLoad = sumLoad;
+        }
+        let partnerIdx = select(u32(max(i32(a) - 1, 0)), a + 1u, isT1);
+        let partnerCand = pCand[partnerIdx];
+        if (parentMu > 0.0) {
+          let radius = max(parentMu * parentLoad, 0.0);
+          let t1 = select(partnerCand, cand_a, isT1);
+          let t2 = select(cand_a, partnerCand, isT1);
+          let mag = sqrt(t1 * t1 + t2 * t2);
+          if (mag > radius) {
+            let sc = select(0.0, radius / mag, mag > 0.0);
+            xn_a = cand_a * sc;
+          } else {
+            xn_a = cand_a;
+          }
+        } else {
+          xn_a = 0.0;
+        }
+      }
+      let rdot = p_sum_f32(select(0.0, grad_a * (xn_a - x_a), is_active), tid);
+      var thetaNext = 0.5 * (-theta * theta + theta * sqrt(theta * theta + 4.0));
+      var beta = theta * (1.0 - theta) / (theta * theta + thetaNext);
+      if (rdot > 0.0) {
+        beta = 0.0;
+        thetaNext = 1.0;
+      }
+      let moved = p_max_f32(select(0.0, abs(xn_a - x_a), is_active), tid);
+      if (is_active) {
+        y_a = xn_a + beta * (xn_a - x_a);
+        x_a = xn_a;
+      }
+      theta = thetaNext;
+      if (tid == 0u) { pApgStop = select(0u, 1u, moved * pinchL < F_PINCH_TOL); }
+      workgroupBarrier();
+      if (workgroupUniformLoad(&pApgStop) != 0u) { break; }
+    }
+    if (is_active) { pX[a] = x_a; }
+    workgroupBarrier();`
+}
+  } else {
+    // n in (32..PINCH_NB]: column-major pMat[b * n + a] = G[a, b] (zero bank conflicts).
+    let in_sg0 = tid < 32u;
+    let lane = tid & 31u;
+    let active1 = in_sg0 && (lane + 32u) < n;
+    let u0 = select(0.0, pU[lane], in_sg0);
+    let l00 = select(0.0, pL0[lane], in_sg0);
+    let creg0 = select(0.0, pCreg[lane], in_sg0);
+    var x0 = select(0.0, pX[lane], in_sg0);
+    var y0 = select(0.0, pY[lane], in_sg0);
+    let u1 = select(0.0, pU[lane + 32u], active1);
+    let l01 = select(0.0, pL0[lane + 32u], active1);
+    let creg1 = select(0.0, pCreg[lane + 32u], active1);
+    var x1 = select(0.0, pX[lane + 32u], active1);
+    var y1 = select(0.0, pY[lane + 32u], active1);
+
+    for (var it = 0u; it < PINCH_INNER_MAX; it++) {
+${
+  sg32
+    ? `      if (in_sg0) {
+        let d0 = y0 - l00;
+        let d1 = select(0.0, y1 - l01, active1);
+        var acc0 = u0 + creg0 * y0;
+        var acc1 = select(0.0, u1 + creg1 * y1, active1);
+        for (var b = 0u; b < 32u; b++) {
+          let dy = subgroupShuffle(d0, b);
+          let colOff = b * n;
+          acc0 += pMat[colOff + lane] * dy;
+          if (active1) { acc1 += pMat[colOff + lane + 32u] * dy; }
+        }
+        for (var b = 32u; b < n; b++) {
+          let dy = subgroupShuffle(d1, b - 32u);
+          let colOff = b * n;
+          acc0 += pMat[colOff + lane] * dy;
+          if (active1) { acc1 += pMat[colOff + lane + 32u] * dy; }
+        }
+        pGrad[lane] = acc0;
+        if (active1) { pGrad[lane + 32u] = acc1; }
+      }`
+    : `      if (in_sg0) {
+        pDy[lane] = y0 - l00;
+        if (active1) { pDy[lane + 32u] = y1 - l01; }
+      }
+      workgroupBarrier();
+      if (in_sg0) {
+        var acc0 = u0 + creg0 * y0;
+        var acc1 = select(0.0, u1 + creg1 * y1, active1);
+        for (var b = 0u; b < n; b++) {
+          let dy = pDy[b];
+          let colOff = b * n;
+          acc0 += pMat[colOff + lane] * dy;
+          if (active1) { acc1 += pMat[colOff + lane + 32u] * dy; }
+        }
+        pGrad[lane] = acc0;
+        if (active1) { pGrad[lane + 32u] = acc1; }
+      }`
+}
+      workgroupBarrier();
+
+      var rdot = 0.0;
+      var moved = 0.0;
+      if (in_sg0) {
+        for (var a = lane; a < n; a += 32u) {
+          if (pMu[a] >= 0.0) {
+            let ya = select(y1, y0, a < 32u);
+            let xa = select(x1, x0, a < 32u);
+            let ga = pGrad[a];
+            let xn = max(ya - step * ga, 0.0);
+            rdot += ga * (xn - xa);
+            moved = max(moved, abs(xn - xa));
+            pGrad[a] = xn;
+          }
+        }
+      }
+      workgroupBarrier();
+
+      if (in_sg0) {
+        for (var a = lane; a < n; a += 32u) {
+          let mu = pMu[a];
+          if (mu >= 0.0 && a + 2u < n && pMu[a + 1u] < 0.0) {
+            var t1 = 0.0;
+            var t2 = 0.0;
+            if (mu > 0.0) {
+              let pm = pPatch[a];
+              let selfBit = pinch_mask_bit(a);
+              var load = pGrad[a];
+              if ((pm.x != 0u || pm.y != 0u) && (pm.x != selfBit.x || pm.y != selfBit.y)) {
+                load = 0.0;
+                for (var b = 0u; b < n; b++) {
+                  if (pinch_mask_has(pm, b)) { load += pGrad[b]; }
+                }
+              }
+              let radius = max(mu * load, 0.0);
+              t1 = pY[a + 1u] - step * pGrad[a + 1u];
+              t2 = pY[a + 2u] - step * pGrad[a + 2u];
+              let mag = sqrt(t1 * t1 + t2 * t2);
+              if (mag > radius) {
+                let sc = select(0.0, radius / mag, mag > 0.0);
+                t1 *= sc;
+                t2 *= sc;
+              }
+            }
+            rdot += pGrad[a + 1u] * (t1 - pX[a + 1u]) + pGrad[a + 2u] * (t2 - pX[a + 2u]);
+            moved = max(moved, max(abs(t1 - pX[a + 1u]), abs(t2 - pX[a + 2u])));
+            pGrad[a + 1u] = t1;
+            pGrad[a + 2u] = t2;
+          }
+        }
+${
+  sg32
+    ? `        rdot = subgroupAdd(rdot);
+        moved = subgroupMax(moved);
+        var thetaNext = 0.5 * (-theta * theta + theta * sqrt(theta * theta + 4.0));
+        var beta = theta * (1.0 - theta) / (theta * theta + thetaNext);
+        if (rdot > 0.0) {
+          beta = 0.0;
+          thetaNext = 1.0;
+        }
+        theta = thetaNext;
+        if (lane == 0u) {
+          pApgBeta = beta;
+          pApgStop = select(0u, 1u, moved * pinchL < F_PINCH_TOL);
+        }`
+    : ''
+}      }
+${
+  sg32
+    ? ''
+    : `      rdot = p_sum_f32(rdot, tid);
+      moved = p_max_f32(moved, tid);
+      if (tid == 0u) {
+        var thetaNext = 0.5 * (-theta * theta + theta * sqrt(theta * theta + 4.0));
+        var beta = theta * (1.0 - theta) / (theta * theta + thetaNext);
+        if (rdot > 0.0) {
+          beta = 0.0;
+          thetaNext = 1.0;
+        }
+        theta = thetaNext;
+        pApgBeta = beta;
+        pApgStop = select(0u, 1u, moved * pinchL < F_PINCH_TOL);
+      }`
+}
+      workgroupBarrier();
+      let beta_u = pApgBeta;
+      if (in_sg0) {
+        let xn0 = pGrad[lane];
+        y0 = xn0 + beta_u * (xn0 - x0);
+        x0 = xn0;
+        pY[lane] = y0;
+        pX[lane] = x0;
+        if (active1) {
+          let xn1 = pGrad[lane + 32u];
+          y1 = xn1 + beta_u * (xn1 - x1);
+          x1 = xn1;
+          pY[lane + 32u] = y1;
+          pX[lane + 32u] = x1;
+        }
+      }
+      workgroupBarrier();
+      if (workgroupUniformLoad(&pApgStop) != 0u) { break; }
+    }
+  }
+
+  // Non-finite safeguard: restore starting impulses if anything went non-finite.
+  if (tid == 0u) {
+    var bad = 0u;
+    for (var a = 0u; a < n; a++) {
+      if (!pinch_is_finite(pX[a])) { bad = 1u; break; }
+    }
+    if (bad != 0u) {
+      for (var a = 0u; a < n; a++) { pX[a] = pL0[a]; }
+    }
+  }
+  workgroupBarrier();
+}
+
+fn solve_pinch_blocks(tid: u32, it: u32) {
+  if (it == 0u) { return; }
+  if (tid == 0u) {
+    pNgU = pinchU[PINCH_U_META];
+    pSolvedAny = 0u;
+  }
+  let ng = workgroupUniformLoad(&pNgU);
+  if (ng == 0u) { return; }
+
+  for (var g = 0u; g < ng; g++) {
+    let base = pinchU[PINCH_U_GS + g];
+    if (tid == 0u) {
+      pNU = pinchU[PINCH_U_GS + g + 1u] - base;
+      pLU = pinchF[PINCH_F_L + g];
+    }
+    let n = workgroupUniformLoad(&pNU);
+    if (n == 0u || n > PINCH_NB) { continue; }
+    let pinchL = workgroupUniformLoad(&pLU);
+    let gOff = pinchU[PINCH_U_GOFF + g];
+
+    // Load G into bank-conflict-free SRAM layout across the workgroup.
+    if (n <= 32u) {
+      for (var e = tid; e < n * n; e += WG) {
+        let r = e / n;
+        let c = e - r * n;
+        pMat[c * 33u + r] = pinchF[PINCH_F_G + gOff + e];
+      }
+    } else {
+      for (var e = tid; e < n * n; e += WG) {
+        pMat[e] = pinchF[PINCH_F_G + gOff + e];
+      }
+    }
+
+    // Evaluate live free velocity RHS pU[a] from post-gravity/post-PGS twists tw[] and load warm impulses pL0[a].
+    for (var a = tid; a < n; a += WG) {
+      let r = pinchU[PINCH_U_ROWID + base + a];
+      let d = pinchU[PINCH_U_DIR + base + a];
+      let o = r * ROWS;
+      let bs = pinch_row_bodies(r);
+      let ta = load_tw(bs.x);
+      let tb = load_tw(bs.y);
+      let dir = pinch_row_dir(o, d);
+      let ra = pinch_row_ra(o, d);
+      let rb = pinch_row_rb(o, d);
+      let vrel = (tb[0] + cross(tb[1], rb)) - (ta[0] + cross(ta[1], ra));
+      var bias = select(0.0, rows[o + 1u].w, d == 0u);
+      if (EXTRA == 1u && d > 0u && rows[o + PO].w == 2.0) {
+        let e = rows[o + PO + 2u].xyz;
+        bias = F_ANCHOR_BETA * dot(dir, e) / P.dt;
+      }
+      let u = dot(dir, vrel) + bias;
+      let lam = rows[o + 6u];
+      let l0 = select(select(lam.z, lam.y, d == 1u), lam.x, d == 0u);
+
+      pU[a] = u;
+      pL0[a] = l0;
+      pX[a] = l0;
+      pY[a] = l0;
+      pMu[a] = pinchF[PINCH_F_MU + base + a];
+      pCreg[a] = pinchF[PINCH_F_CREG + base + a];
+      pPatch[a] = vec2u(pinchU[PINCH_U_PATCH_LO + base + a], pinchU[PINCH_U_PATCH_HI + base + a]);
+      pinchF[PINCH_F_RHS + base + a] = u;
+      pinchF[PINCH_F_LAM0 + base + a] = l0;
+    }
+    workgroupBarrier();
+
+    pinch_apg_solve_wg(n, pinchL, tid);
+
+    for (var a = tid; a < n; a += WG) {
+      pinchF[PINCH_F_LAM + base + a] = pX[a];
+    }
+
+    // Scatter solved impulses to rows, free-body twists tw[], and articulated link impulses imp[] on tid 0 (race-free).
+    if (tid == 0u) {
+      pSolvedAny = 1u;
+      for (var a = 0u; a < n; a++) {
+        let dl = pX[a] - pL0[a];
+        if (dl == 0.0) { continue; }
+        let r = pinchU[PINCH_U_ROWID + base + a];
+        let d = pinchU[PINCH_U_DIR + base + a];
+        let o = r * ROWS;
+        if (d == 0u) {
+          rows[o + 6u].x = pX[a];
+${hasPatch ? '          if (EXTRA == 1u && rows[o + PO].w != 1.0) { add_unit_load(atomicLoad(&sched[S_RUNIT + r]), dl); }\n' : ''}        } else if (d == 1u) {
+          rows[o + 6u].y = pX[a];
+        } else {
+          rows[o + 6u].z = pX[a];
+        }
+
+        let bs = pinch_row_bodies(r);
+        let ba = bs.x;
+        let bb = bs.y;
+        let rsp = o + 7u + d * 4u;
+        if (ba >= 0 && body_kind(ba) == 1u) {
+          tw[u32(ba) * 2u] += vec4f(rows[rsp].xyz * dl, 0.0);
+          tw[u32(ba) * 2u + 1u] += vec4f(rows[rsp + 1u].xyz * dl, 0.0);
+        }
+        if (bb >= 0 && body_kind(bb) == 1u) {
+          tw[u32(bb) * 2u] += vec4f(rows[rsp + 2u].xyz * dl, 0.0);
+          tw[u32(bb) * 2u + 1u] += vec4f(rows[rsp + 3u].xyz * dl, 0.0);
+        }
+        let dir = pinch_row_dir(o, d);
+        let ra = pinch_row_ra(o, d);
+        let rb = pinch_row_rb(o, d);
+        let f_imp = dir * dl;
+        add_imp(ba, -f_imp, -cross(ra, f_imp));
+        add_imp(bb, f_imp, cross(rb, f_imp));
+      }
+    }
+    workgroupBarrier();
+  }
+${
+  hasArt
+    ? `  // Propagate accumulated link impulses through articulations into aqd[], art[L_V], and tw[].
+  if (workgroupUniformLoad(&pSolvedAny) != 0u) {
+    ${
+      artPar
+        ? 'if (workgroupUniformLoad(&wLpOk) != 0u) { art_contact_impulses_wg(tid); } else if (tid < NA) { art_contact_impulses(tid); }'
+        : 'if (tid < NA) { art_contact_impulses(tid); }'
+    }
+    workgroupBarrier();
+  }
+`
+    : ''
+}}
+`;
 }
