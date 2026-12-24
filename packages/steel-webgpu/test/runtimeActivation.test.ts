@@ -186,7 +186,7 @@ function makeMockSim(
   sim._tapeHadInactive = false;
   sim.statF = statF;
   sim.massEpoch = 0;
-  sim.opts = { warmStart: opts.warmStart ?? 1, substeps: 1, regularization: 0 };
+  sim.opts = { warmStart: opts.warmStart ?? 1, substeps: 1 };
   sim.C = { SLEEP: 1, ...(opts.C ?? {}) };
   sim.layout = { SF: { SF_BODY }, A: { A_SLP: 0 } };
   sim.buffers = buffers;

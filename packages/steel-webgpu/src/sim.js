@@ -797,19 +797,7 @@ export class Sim {
     this.massEpoch = 0;
     this._lastMassSnapEpoch = -1;
     this._lastMassSnap = null;
-    if (this.opts.regularization !== undefined) {
-      throw new Error('SimOptions.regularization has been retired; use contactHertz and contactDampingRatio instead');
-    }
-    const rawOldReg = SV.contact_regularization;
     const rawHertz = this.opts.contactHertz ?? SV.contact_hertz;
-    if (rawOldReg !== undefined && rawOldReg !== null) {
-      if (rawHertz !== undefined && rawHertz !== null) {
-        throw new Error('contact_regularization cannot be combined with contact_hertz; contact_regularization has been retired');
-      }
-      if (rawOldReg !== 0) {
-        throw new Error(`contact_regularization=${rawOldReg} has been retired; migrate to contact_hertz and contact_damping_ratio`);
-      }
-    }
     const rawDamp = this.opts.contactDampingRatio ?? SV.contact_damping_ratio;
     const contactHertz = rawHertz ?? 0;
     const contactDampingRatio = rawDamp ?? 1.0;
