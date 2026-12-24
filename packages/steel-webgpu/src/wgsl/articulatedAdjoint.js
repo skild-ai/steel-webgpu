@@ -228,21 +228,37 @@ fn backward_tree_rows(@builtin(global_invocation_id) gid: vec3u) {
   var j: array<f32,NDA>; var y: array<f32,NDA>;
   var involved = false;
   if ((tapeU[ui+2u] >> 16u) != 0u) {
-    for (var side=0u; side<2u; side++) {
-      let b = i32(tapeU[ui+side])-1;
-      if (b < 0 || body_kind(b)!=2u || body_art(b)!=i32(a)) { continue; }
-      var li = body_link(b);
-      if (li < 0) { continue; }
-      involved = true;
-      let p = ld3(lo(u32(li))+L_COM) + tf3(fi+4u+4u*side);
-      let dir = select(-1.0,1.0,side==1u)*tf3(fi);
-      while (li>=0) {
-        let l = u32(li);
-        for (var c=0u; c<link_ndof(l); c++) {
-          let s = mshift(ldS(l,c),p-ld3(lo(l)+L_COM));
-          j[link_dof(l)+c-ai.z] += dot(dir,select(s.l,s.a,tapeF[fi+15u]>0.5));
+    let rType = tapeU[ui+2u] & 0xffffu;
+    if (rType == TAPE_ROW_DOF_LIM || rType == TAPE_ROW_DOF_VLIM || rType == TAPE_ROW_DOF_FRIC) {
+      let d = tapeU[ui+3u];
+      if (d >= ai.z && d < ai.z + ai.w) {
+        j[d - ai.z] = tapeF[fi + 0u];
+        involved = true;
+      }
+    } else if (rType == TAPE_ROW_MIMIC) {
+      let M0 = statF[SF_MIMIC + tapeU[ui+3u] * 2u];
+      if (u32(M0.x) == a) {
+        j[u32(M0.y)] = 1.0;
+        j[u32(M0.z)] -= M0.w;
+        involved = true;
+      }
+    } else {
+      for (var side=0u; side<2u; side++) {
+        let b = i32(tapeU[ui+side])-1;
+        if (b < 0 || body_kind(b)!=2u || body_art(b)!=i32(a)) { continue; }
+        var li = body_link(b);
+        if (li < 0) { continue; }
+        involved = true;
+        let p = ld3(lo(u32(li))+L_COM) + tf3(fi+4u+4u*side);
+        let dir = select(-1.0,1.0,side==1u)*tf3(fi);
+        while (li>=0) {
+          let l = u32(li);
+          for (var c=0u; c<link_ndof(l); c++) {
+            let s = mshift(ldS(l,c),p-ld3(lo(l)+L_COM));
+            j[link_dof(l)+c-ai.z] += dot(dir,select(s.l,s.a,tapeF[fi+15u]>0.5));
+          }
+          li = link_parent(l);
         }
-        li = link_parent(l);
       }
     }
   }
@@ -379,14 +395,15 @@ fn backward_tree_tangent(@builtin(global_invocation_id) gid: vec3u) {
       let fi = tape_row_foffset(step,row);
       let dir = select(-1.0,1.0,side==1u)*tf3(fi);
       let r = tf3(fi+4u+4u*side);
-      let dr = cross(rot,tf3(fi+16u+3u*side));
+      let arm = tf3(fi+16u+3u*side);
+      let dr = cross(rot,arm);
       let sb = adjointF[adj_row_offset(row)+1u];
       if (tapeF[fi+15u]>0.5) {
-        dq += dot(dir,tapeF[fi+11u]*u.dw.a + sb*u.dz.a);
+        dq += dot(dir,tapeF[fi+11u]*u.dw.a + sb*(u.dz.a + tapeF[fi+14u]*u.pose.a));
         continue;
       }
       dq += tapeF[fi+11u]*dot(dir,dmshift(u.w,u.dw,r,dr).l);
-      dq += sb*dot(dir,dmshift(u.z,u.dz,r,dr).l + tapeF[fi+14u]*mshift(u.pose,r).l);
+      dq += sb*dot(dir,dmshift(u.z,u.dz,r,dr).l + tapeF[fi+14u]*mshift(u.pose,arm).l);
     }
   }
   adjointF[ADJ_OFF_DQ+d] += dq;

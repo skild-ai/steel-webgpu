@@ -874,8 +874,10 @@ export class Sim {
     let ao = 0;
     const NQ = q0.length;
     const NDA = Math.max(1, ...arts.map((a) => a.dofCount));
-    // Dense rows carry four more values when frozen micro-steps rebuild their bias (prepare.js).
-    const DHDR = amort.prepareInterval > 1 ? 29 : 25, DPS = DHDR + 6 * NDA;
+    // Dense rows carry four more values when frozen micro-steps rebuild their bias (prepare.js),
+    // and nine more values when differentiable tape capture records self-contact/loop/mimic metadata.
+    const DDIFF = amort.prepareInterval > 1 ? 29 : 25;
+    const DHDR = diffOn ? DDIFF + 9 : DDIFF, DPS = DHDR + 6 * NDA;
     const wl = closPlan?.sizes.workLayout;
     const aEntries = [
       ['A_Q', NQ], ['A_QD', ND], ['A_QDH', ND], ['A_INT', ND], ['A_TGT', ND], ['A_TGTV', ND],
@@ -951,7 +953,7 @@ export class Sim {
     this.C = {
       TGT_HELD: S.targets_held ? 1 : 0, NEST: nest ? 1 : 0, MO, NB, NBP, NBP2: NBP * 2, NCOLW: ncolw, NCOL: ncolw * 32, NBATCH, RH, NS, NA, NAP: Math.max(NA, 1), NL, ND, NDP: Math.max(ND, 1),
       NLOOP: loops.length, NMIMIC: mimics.length, CTRL_KIND: ctrlKind, CTRL_A: ctrlA, CTRL_B: ctrlB,
-      NLP: Math.max(NL, 1), NDA, JDIM: 3 * NDA, MAXDENSE, DHDR, DPS, MAXP, MAXC, MAXU, UH, WH, ROWS, PO, FMO, FMODE: fmode, PATCH: anchorBeta > 0 ? 1 : 0, F_ANCHOR_BETA: anchorBeta,
+      NLP: Math.max(NL, 1), NDA, JDIM: 3 * NDA, MAXDENSE, DDIFF, DHDR, DPS, DIFF_TAPE: diffOn ? 1 : 0, MAXP, MAXC, MAXU, UH, WH, ROWS, PO, FMO, FMODE: fmode, PATCH: anchorBeta > 0 ? 1 : 0, F_ANCHOR_BETA: anchorBeta,
       EXTRA: anchorBeta > 0 || SV.contact_friction_shared_anchor ? 1 : 0, SHARED: SV.contact_shared_anchor ? 1 : 0, FSHARED: SV.contact_friction_shared_anchor ? 1 : 0,
       F_CFM: SV.cfm, F_OMEGA: SV.relaxation, F_SPEC: SV.contact_speculative_scale, F_GAP_GATE: SV.contact_gap_gate ?? 1e30,
       F_FGAP: SV.contact_friction_gap_max ?? 1e30, F_FSCALE: SV.contact_friction_scale, F_REST_SPEED: SV.restitution_velocity_threshold,
@@ -1324,6 +1326,7 @@ export class Sim {
         capBodies: mkPipe(capMod, capPL, 'tape_capture_bodies'),
         capDofs: mkPipe(capMod, capPL, 'tape_capture_dofs'),
         capRows: mkPipe(capMod, capPL, 'tape_capture_rows'),
+        capExtra: mkPipe(capMod, capPL, 'tape_capture_extra'),
         prepareTree: mkPipe(adjMod, adjPL, 'backward_prepare_tree'),
         rowsTree: mkPipe(adjMod, adjPL, 'backward_tree_rows'),
         tangentTree: mkPipe(adjMod, adjPL, 'backward_tree_tangent'),
@@ -1575,6 +1578,8 @@ export class Sim {
         pass.dispatchWorkgroups(Math.ceil(Math.max(this.NB, this.ND, 1) / 64));
         pass.setPipeline(dp.capRows.pipeline);
         pass.dispatchWorkgroups(Math.ceil(maxTapeContacts / 64));
+        pass.setPipeline(dp.capExtra.pipeline);
+        pass.dispatchWorkgroups(1);
         this.tapeSteps++;
       }
     }
@@ -1903,17 +1908,8 @@ export class Sim {
     if (this.tapeOverflowed) {
       throw new Error(`Sim.backward(): tape capacity exceeded (maxTapeSteps=${this.tapeLayout.constants.TAPE_MAX_STEPS}); rollout advanced past recorded tape`);
     }
-    if ((this.C?.NLOOP ?? 0) > 0 || (this.C?.NCLOS ?? 0) > 0) {
-      throw new Error('Sim.backward(): loop closures are not yet supported in GPU backward; refusing to return unconstrained gradients');
-    }
-    if ((this.C?.NMIMIC ?? 0) > 0) {
-      throw new Error('Sim.backward(): mimic joints are not yet supported in GPU backward; refusing to return unconstrained gradients');
-    }
-    if ((this.C?.HERTZ ?? 0) === 1) {
-      throw new Error('Sim.backward(): contact_hertz is not yet supported in GPU backward; refusing to return unconstrained gradients');
-    }
-    if ((this.C?.DRIVE_SCALED ?? 0) === 1) {
-      throw new Error('Sim.backward(): drive_mode="scaled" is not yet supported in GPU backward; refusing to return unconstrained gradients');
+    if ((this.C?.DIRECT_CLOSURE ?? 0) === 1 || (this.C?.NCLOS ?? 0) > 0) {
+      throw new Error('Sim.backward(): direct loop closures (NCLOS > 0) are not yet supported in GPU backward; refusing to return unconstrained gradients');
     }
     if (this._tapeHadInactive || (this.tapeSteps > 0 && this._bodyActive?.some((a) => !a))) {
       throw new Error('Sim.backward(): inactive bodies/articulations are not yet supported in GPU backward; refusing to return unconstrained gradients');
@@ -1921,7 +1917,6 @@ export class Sim {
     // The tape does not record these, so the result would be wrong rather than incomplete.
     const unsupported = [
       [this.scene.json.shapes?.some((s) => s.restitution > 0) && (this.C?.REST ?? 0) === 1, 'restitution'],
-      [this.solver.contact_compliance, 'contact_compliance'],
       [(this.C?.VELITERS ?? 0) > 0, 'velocity_iterations'],
       [(this.C?.HAS_CABLES ?? 0) === 1, 'cables'],
       [(this.C?.SLEEP ?? 0) === 1, 'enable_sleeping'],
@@ -2034,20 +2029,13 @@ export class Sim {
     if (artContactFlag > 0) {
       throw new Error('Sim.backward(): missing link map for contact on articulated bodies; refusing to return unconstrained gradients');
     }
-    const jointLimitFlag = outF[tl.ADJ_OFF_OVERFLOW + 3];
-    if (jointLimitFlag > 0) {
-      throw new Error('Sim.backward(): active joint limits are not yet supported in GPU backward; refusing to return unconstrained gradients');
-    }
     const velocityLimitFlag = outF[tl.ADJ_OFF_OVERFLOW + 4];
     if (velocityLimitFlag > 0) {
-      throw new Error('Sim.backward(): active velocity limits are not yet supported in GPU backward; refusing to return unconstrained gradients');
+      throw new Error('Sim.backward(): non-fused velocity limit pre-step rescaling (fuse_joint_velocity_limits=false) is not yet supported in GPU backward; refusing to return unconstrained gradients');
     }
     const jointFrictionFlag = outF[tl.ADJ_OFF_OVERFLOW + 5];
     if (jointFrictionFlag > 0) {
-      throw new Error('Sim.backward(): joint friction is not yet supported in GPU backward; refusing to return unconstrained gradients');
-    }
-    if (outF[tl.ADJ_OFF_OVERFLOW + 7] > 0) {
-      throw new Error('Sim.backward(): contact between links of one articulation is not yet supported in GPU backward; refusing to return unconstrained gradients');
+      throw new Error('Sim.backward(): slipping load-dependent joint friction (joint_friction_load_coefficient > 0) is not yet supported in GPU backward; refusing to return unconstrained gradients');
     }
     const patchFrictionFlag = outF[tl.ADJ_OFF_OVERFLOW + 6];
     if (patchFrictionFlag > 0) {

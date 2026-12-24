@@ -432,6 +432,7 @@ describe('Sim runtime activation API', () => {
       capDofs: { pipeline: {} },
       capBodies: { pipeline: {} },
       capRows: { pipeline: {} },
+      capExtra: { pipeline: {} },
     };
     sim.pipes = { solve: {} };
     sim.nextSubstep = () => ({});
