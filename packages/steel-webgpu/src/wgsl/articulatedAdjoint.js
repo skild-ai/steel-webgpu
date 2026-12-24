@@ -136,7 +136,7 @@ fn integrate_pullback(ai: vec4u, step: u32) {
     let t = link_type(l);
     let d = link_dof(l);
     let n = link_ndof(l);
-    let rot = t == JT_BALL || t == JT_FREE;
+    let rot = t == JT_BALL || t == JT_FREE || t == JT_DISTANCE;
     let scalar = select(n, n - 3u, rot);
     // Body outputs live at the updated configuration. Reconstruct the endpoint
     // joint frame from the taped child pose, including its joint attachment.
@@ -185,7 +185,7 @@ fn integrate_pullback(ai: vec4u, step: u32) {
     let t = link_type(l);
     let d = link_dof(l);
     let n = link_ndof(l);
-    let rot = t == JT_BALL || t == JT_FREE;
+    let rot = t == JT_BALL || t == JT_FREE || t == JT_DISTANCE;
     let scalar = select(n, n - 3u, rot);
     for (var j=0u; j<scalar; j++) {
       adjointF[ADJ_OFF_DQD+d+j] += tapeCtrl.dt * adjointF[ADJ_OFF_DQ+d+j];
@@ -228,21 +228,41 @@ fn backward_tree_rows(@builtin(global_invocation_id) gid: vec3u) {
   var j: array<f32,NDA>; var y: array<f32,NDA>;
   var involved = false;
   if ((tapeU[ui+2u] >> 16u) != 0u) {
-    for (var side=0u; side<2u; side++) {
-      let b = i32(tapeU[ui+side])-1;
-      if (b < 0 || body_kind(b)!=2u || body_art(b)!=i32(a)) { continue; }
-      var li = body_link(b);
-      if (li < 0) { continue; }
-      involved = true;
-      let p = ld3(lo(u32(li))+L_COM) + tf3(fi+4u+4u*side);
-      let dir = select(-1.0,1.0,side==1u)*tf3(fi);
-      while (li>=0) {
-        let l = u32(li);
-        for (var c=0u; c<link_ndof(l); c++) {
-          let s = mshift(ldS(l,c),p-ld3(lo(l)+L_COM));
-          j[link_dof(l)+c-ai.z] += dot(dir,select(s.l,s.a,tapeF[fi+15u]>0.5));
+    let rType = tapeU[ui+2u] & 0xffffu;
+    if (rType == TAPE_ROW_DOF_LIM || rType == TAPE_ROW_DOF_VLIM || rType == TAPE_ROW_DOF_FRIC) {
+      let d = tapeU[ui+3u];
+      if (d >= ai.z && d < ai.z + ai.w) {
+        j[d - ai.z] = tapeF[fi + 0u];
+        if (rType == TAPE_ROW_DOF_LIM && link_type(u32(dof_limit(d).w)) == JT_DISTANCE) {
+          j[d + 1u - ai.z] = tapeF[fi + 1u];
+          j[d + 2u - ai.z] = tapeF[fi + 2u];
         }
-        li = link_parent(l);
+        involved = true;
+      }
+    } else if (rType == TAPE_ROW_MIMIC) {
+      let M0 = statF[SF_MIMIC + tapeU[ui+3u] * 2u];
+      if (u32(M0.x) == a) {
+        j[u32(M0.y)] = 1.0;
+        j[u32(M0.z)] -= M0.w;
+        involved = true;
+      }
+    } else {
+      for (var side=0u; side<2u; side++) {
+        let b = i32(tapeU[ui+side])-1;
+        if (b < 0 || body_kind(b)!=2u || body_art(b)!=i32(a)) { continue; }
+        var li = body_link(b);
+        if (li < 0) { continue; }
+        involved = true;
+        let p = ld3(lo(u32(li))+L_COM) + tf3(fi+4u+4u*side);
+        let dir = select(-1.0,1.0,side==1u)*tf3(fi);
+        while (li>=0) {
+          let l = u32(li);
+          for (var c=0u; c<link_ndof(l); c++) {
+            let s = mshift(ldS(l,c),p-ld3(lo(l)+L_COM));
+            j[link_dof(l)+c-ai.z] += dot(dir,select(s.l,s.a,tapeF[fi+15u]>0.5));
+          }
+          li = link_parent(l);
+        }
       }
     }
   }
@@ -314,7 +334,7 @@ fn backward_tree_tangent(@builtin(global_invocation_id) gid: vec3u) {
     u.pose = sadd(dp,own);
     let rot = u.pose.a;
     let jt = link_type(l);
-    let nlin = select(u32(statF[SF_LINK+6u*l+5u].w),3u,jt==JT_FREE);
+    let nlin = select(u32(statF[SF_LINK+6u*l+5u].w),3u,jt==JT_FREE||jt==JT_DISTANCE);
     let rf = ld3(L+L_JR);
     var sq = sv0(); var dsq = sv0();
     var vo = vec3f(0.0); var dvo = vec3f(0.0);
@@ -349,7 +369,7 @@ fn backward_tree_tangent(@builtin(global_invocation_id) gid: vec3u) {
     u.dv = sadd(u.dv,dsq);
     var dc = sadd(crm(dvr,sq),crm(vp,dsq));
     var vc = sadd(crm(dp,sq),crm(vp,own));
-    if (jt == JT_D6 || jt == JT_FREE) {
+    if (jt == JT_D6 || jt == JT_FREE || jt == JT_DISTANCE) {
       let vlin = select(vec3f(0),own.l,l==dl && d<link_dof(l)+nlin);
       dc = sadd(dc,SV(djacc,cross(djacc,rf)+cross(jacc,cross(rot,rf))-cross(dsq.a,vo)-cross(sq.a,dvo)));
       vc = sadd(vc,SV(vjacc,cross(vjacc,rf)-cross(own.a,vo)-cross(sq.a,vlin)));
@@ -376,18 +396,63 @@ fn backward_tree_tangent(@builtin(global_invocation_id) gid: vec3u) {
       let ui = tape_row_uoffset(step,row);
       let side = select(0u,1u,tapeU[ui+1u]==b+1u);
       if (tapeU[ui+side]!=b+1u || (tapeU[ui+2u] >> 16u)==0u) { continue; }
+      if ((tapeU[ui+2u] & 0xffffu)==TAPE_ROW_LOOP_SLIDE) { continue; }
       let fi = tape_row_foffset(step,row);
       let dir = select(-1.0,1.0,side==1u)*tf3(fi);
       let r = tf3(fi+4u+4u*side);
-      let dr = cross(rot,tf3(fi+16u+3u*side));
+      let arm = tf3(fi+16u+3u*side);
+      let dr = cross(rot,arm);
       let sb = adjointF[adj_row_offset(row)+1u];
       if (tapeF[fi+15u]>0.5) {
-        dq += dot(dir,tapeF[fi+11u]*u.dw.a + sb*u.dz.a);
+        dq += dot(dir,tapeF[fi+11u]*u.dw.a + sb*(u.dz.a + tapeF[fi+14u]*u.pose.a));
         continue;
       }
       dq += tapeF[fi+11u]*dot(dir,dmshift(u.w,u.dw,r,dr).l);
-      dq += sb*dot(dir,dmshift(u.z,u.dz,r,dr).l + tapeF[fi+14u]*mshift(u.pose,r).l);
+      dq += sb*dot(dir,dmshift(u.z,u.dz,r,dr).l + tapeF[fi+14u]*mshift(u.pose,arm).l);
     }
+  }
+  // Rows whose direction turns with the configuration: loop axes carried by the
+  // parent link, and the radial limit of a distance joint.
+  for (var row=0u; row<nRows; row++) {
+    let ui = tape_row_uoffset(step,row);
+    let rType = tapeU[ui+2u] & 0xffffu;
+    if ((tapeU[ui+2u] >> 16u)==0u) { continue; }
+    let fi = tape_row_foffset(step,row);
+    let dir = tf3(fi);
+    let lam = tapeF[fi+11u];
+    let sb = adjointF[adj_row_offset(row)+1u];
+    if (rType==TAPE_ROW_DOF_LIM) {
+      let d0 = link_dof(dl);
+      if (link_type(dl)!=JT_DISTANCE || tapeU[ui+3u]!=d0 || d>=d0+3u || abs(tapeF[fi+4u])<=1e-7) { continue; }
+      var axis = vec3f(0.0); axis[d-d0] = 1.0;
+      let turn = (axis - dir*dir[d-d0]) / tapeF[fi+4u];
+      for (var c=0u; c<3u; c++) {
+        dq += turn[c]*(lam*adjointF[ADJ_OFF_SCRATCH+d0+c] + sb*end_rate(dl,c));
+      }
+      continue;
+    }
+    if (rType!=TAPE_ROW_LOOP_SLIDE && rType!=TAPE_ROW_LOOP_HINGE) { continue; }
+    let lb = u32(body_link(i32(tapeU[ui+1u])-1));
+    if (lb < ai.x || lb >= ai.x+ai.y) { continue; }
+    let B = jets[lb-ai.x];
+    var A: Jet;
+    if (tapeU[ui]!=0u) { A = jets[u32(body_link(i32(tapeU[ui])-1))-ai.x]; }
+    let ddir = cross(A.pose.a,dir);
+    if (rType==TAPE_ROW_LOOP_HINGE) {
+      dq += dot(ddir,lam*(B.w.a-A.w.a) + sb*(B.z.a-A.z.a));
+      continue;
+    }
+    let rA = tf3(fi+4u); let rB = tf3(fi+8u);
+    let dpA = mshift(A.pose,tf3(fi+16u)).l;
+    let dpB = mshift(B.pose,tf3(fi+19u)).l;
+    let dpm = 0.5*(dpA+dpB);
+    let drA = select(vec3f(0.0),dpm-A.pose.l,tapeU[ui]!=0u);
+    let drB = dpm-B.pose.l;
+    dq += lam*(dot(ddir,mshift(B.w,rB).l-mshift(A.w,rA).l)
+      + dot(dir,dmshift(B.w,B.dw,rB,drB).l-dmshift(A.w,A.dw,rA,drA).l));
+    dq += sb*(dot(ddir,mshift(B.z,rB).l-mshift(A.z,rA).l)
+      + dot(dir,dmshift(B.z,B.dz,rB,drB).l-dmshift(A.z,A.dz,rA,drA).l)
+      + tapeF[fi+14u]*(dot(ddir,2.0*(tf3(fi+19u)-rB)) + dot(dir,dpB-dpA)));
   }
   adjointF[ADJ_OFF_DQ+d] += dq;
   adjointF[ADJ_OFF_DQD+d] += dv;

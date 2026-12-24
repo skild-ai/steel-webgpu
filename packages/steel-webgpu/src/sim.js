@@ -2,7 +2,7 @@
 import {
   BUFFER_NAMES, shapesWGSL, broadWGSL, argsWGSL, narrowWGSL, narrowSdfWGSL, narrowSdfFlushWGSL, SDF_CHUNKS, SDF_SLOTS, sdfMaxPairs, csortWGSL, contactStoreWGSL, contactUpdateWGSL, prepareWGSL, prepareSplitStages, solveWGSL, solveSplitStages,
   CLOSURE_USES, closureBuildWGSL, closureSolveWGSL,
-  pinchDetectWGSL, pinchSolveWGSL,
+  pinchDetectWGSL,
   rodTreeForwardWGSL, rodTreeFactorWGSL, rodTreeIntegrateWGSL, rodTreeSolveHooksWGSL, rodTreeBackwardABAWGSL,
   tapeCaptureWGSL, backwardAdjointWGSL,
 } from './wgsl.js';
@@ -166,14 +166,28 @@ export class Sim {
     const q0 = [], tq0 = [], tqd0 = [];
     const qMap = new Map(), dofMap = new Map();  // Newton coordinate/dof -> port index
     const loops = [];
-    for (const [art, js] of artJoints) {
-      if (art < 0) { loops.push(...js); continue; }
-      if (js.length === 1 && (J.type[js[0]] === JT.FREE || J.type[js[0]] === JT.DISTANCE)) continue;
+    // Native cables / O(N) RodTree plan (origin/feat/native-cables).
+    const rodTree = S.cables?.length
+      ? compileRodTree(S.cables, S.bodies, S.joints, { rodAnchors: S.rod_anchors ?? [], rodClamps: S.rod_clamps ?? [] })
+      : null;
+    const rodBodies = new Set(rodTree?.sceneBody ?? []);
+    for (const [art, all] of artJoints) {
+      if (art < 0) { loops.push(...all); continue; }
+      // A fixed joint that roots a cable on another body belongs to the cable tree, which solves it as an anchor.
+      const js = all.filter((j) => !(J.type[j] === JT.FIXED && rodBodies.has(J.child[j]) && !rodBodies.has(J.parent[j])));
+      if (js.length === 0) continue;
+      if (js.length === 1 && J.type[js[0]] === JT.FREE) continue;
       if (js.some((j) => J.type[j] === JT.CABLE)) {
-        const unsupported = js.find((j) => J.type[j] !== JT.CABLE && J.type[j] !== JT.FREE);
+        const cableChildSet = new Set(js.filter((j) => J.type[j] === JT.CABLE).map((j) => J.child[j]));
+        const unsupported = js.find((j) => {
+          const t = J.type[j];
+          if (t === JT.CABLE || t === JT.FREE) return false;
+          if (t === JT.FIXED && (J.parent[j] < 0 || !cableChildSet.has(J.parent[j]))) return false;
+          return true;
+        });
         if (unsupported !== undefined) {
           throw new Error(
-            `Rod/cable articulation ${art} contains unsupported non-FREE joint type ${J.type[unsupported]} on body ${J.child[unsupported]}; mixed rod/arm or FIXED-root rod trees are not yet supported`
+            `Rod/cable articulation ${art} contains unsupported joint type ${J.type[unsupported]} on body ${J.child[unsupported]}; mixed rod/arm trees are not yet supported`
           );
         }
         continue;
@@ -182,14 +196,13 @@ export class Sim {
       const linkStart = links.length, dofStart = dofs.length;
       const localLink = new Map();
       for (const j of js) {
-        // Steel steps DISTANCE joints as FREE ones (their distance limits are not enforced there).
-        const t = J.type[j] === JT.DISTANCE ? JT.FREE : J.type[j];
+        const t = J.type[j];
         if (t === JT.CABLE) continue;
         const b = J.child[j];
         const l = links.length;
         localLink.set(b, l);
         const parentLink = J.parent[j] >= 0 ? localLink.get(J.parent[j]) : -1;
-        if (t !== JT.FIXED && t !== JT.REVOLUTE && t !== JT.PRISMATIC && t !== JT.BALL && t !== JT.FREE && t !== JT.D6) throw new Error(`joint type ${t} is not supported yet`);
+        if (t !== JT.FIXED && t !== JT.REVOLUTE && t !== JT.PRISMATIC && t !== JT.BALL && t !== JT.FREE && t !== JT.DISTANCE && t !== JT.D6) throw new Error(`joint type ${t} is not supported yet`);
         const ndof = J.qd_start[j + 1] - J.qd_start[j];
         const nq = J.q_start[j + 1] - J.q_start[j];
         const dof = dofs.length, qs = q0.length;
@@ -197,12 +210,17 @@ export class Sim {
           const qd = J.qd_start[j] + k;
           const scalar = t === JT.REVOLUTE || t === JT.PRISMATIC || t === JT.D6;
           // Steel's enable_joint_limits (off by default); bounds beyond 1e5 are Newton's unlimited.
-          const limited = limitsOn && scalar && J.lower[qd] > -1e5 && J.upper[qd] < 1e5;
+          // JT_DISTANCE enforces its radial distance bounds [lower, upper] on dof 0 whenever finite.
+          // A distance joint's negative bound means no limit; a zero minimum never binds.
+          const radial = t === JT.DISTANCE && k === 0;
+          const lower = radial && J.lower[qd] <= 0 ? -1e6 : J.lower[qd];
+          const upper = radial && J.upper[qd] < 0 ? 1e6 : J.upper[qd];
+          const limited = ((limitsOn && scalar) || radial) && (lower > -1e5 || upper < 1e5);
           const friction = SO.enable_joint_friction ? J.friction[qd] : 0;
           const tmode = J.target_mode?.[qd];
           const ke = tmode === 2 ? 0 : J.ke[qd];
           dofs.push({ armature: S.bodies.kinematic?.[J.child[j]] ? 1e9 : J.armature[qd], ke, kd: J.kd[qd], effort: J.effort[qd],
-            lower: J.lower[qd], upper: J.upper[qd], limited: limited ? 1 : 0, link: links.length,
+            lower, upper, limited: limited ? 1 : 0, link: links.length,
             damping: J.passive_damping?.[qd] ?? 0, friction, axis: J.axis[qd], scalar,
             springKe: scalar ? J.spring_stiffness?.[qd] ?? 0 : 0, springRef: J.spring_ref?.[qd] ?? 0,
             loadCoef: SO.enable_joint_friction && scalar ? J.friction_load_coefficient?.[qd] ?? 0 : 0,
@@ -316,7 +334,7 @@ export class Sim {
       ];
       const rqn = Math.hypot(rq[0], rq[1], rq[2], rq[3]) || 1;
       return {
-        type: t === JT.REVOLUTE ? 'revolute' : t === JT.FIXED ? 'fixed' : 'spherical',
+        type: t === JT.REVOLUTE ? 'revolute' : t === JT.FIXED ? 'fixed' : t === JT.PRISMATIC ? 'prismatic' : t === JT.DISTANCE ? 'distance' : 'spherical',
         parentLink: pl, childLink: cl,
         art: bodyArt[J.child[j]],
         parentBody: J.parent[j], childBody: J.child[j],
@@ -328,6 +346,9 @@ export class Sim {
         childAxis: quatRotate(qC, ax),
         axisA: quatRotate(qP, ax),
         axisB: quatRotate(qC, ax),
+        restLength: t === JT.DISTANCE ? J.lower[J.qd_start[j]] : 0,
+        relativeDamping: J.loop_damping?.[j] ?? 0,
+        relativeInertia: J.loop_inertia?.[j] ?? 0,
       };
     });
     const closPlan = directClosureRequested && loopDescs.length > 0
@@ -338,10 +359,6 @@ export class Sim {
       })
       : null;
     const directClosureOn = !!(closPlan && closPlan.constants.NCLOS_BLOCKS > 0);
-    // Native cables / O(N) RodTree plan (origin/feat/native-cables).
-    const rodTree = S.cables?.length
-      ? compileRodTree(S.cables, S.bodies, S.joints, { rodAnchors: S.rod_anchors ?? [], rodClamps: S.rod_clamps ?? [] })
-      : null;
     const hasCables = !!rodTree;
     const rodBodyOfSceneBody = new Int32Array(NB).fill(-1);
     if (rodTree) {
@@ -634,19 +651,36 @@ export class Sim {
     for (const m of mimics) statU[SU.SU_ACON + m.art] = 1;
     if (!directClosureOn) loops.forEach((j) => { statU[SU.SU_ACON + bodyArt[J.child[j]]] = 1; });
     statF.set(f32(S.targets), SF.SF_PATH * 4);
-    // Loop closures (ball, revolute, or fixed when direct closure is active) inside one articulation or to the world.
+    // Loop closures inside one articulation or to the world.
     loops.forEach((j, i) => {
       const t = J.type[j];
-      if (!directClosureOn && t !== JT.BALL && t !== JT.REVOLUTE) throw new Error(`loop joint type ${t} is not supported yet`);
-      if (directClosureOn && t !== JT.BALL && t !== JT.REVOLUTE && t !== JT.FIXED) throw new Error(`loop joint type ${t} is not supported yet`);
+      if (t === JT.DISTANCE) {
+        // The closure solvers have equality rows only, so a loop can be a rigid rod but not a rope or a range.
+        const lo = J.lower[J.qd_start[j]], hi = J.upper[J.qd_start[j]];
+        if (!directClosureOn) throw new Error('distance loop joints need direct_loop_closure');
+        if (!(lo > 0 && lo === hi)) throw new Error(`distance loop joints need equal positive minDistance and maxDistance (got ${lo} and ${hi})`);
+      } else if (t !== JT.BALL && t !== JT.REVOLUTE && t !== JT.FIXED && t !== JT.PRISMATIC) throw new Error(`loop joint type ${t} is not supported yet`);
       const world = J.parent[j] < 0;
       const pl = world ? -1 : bodyLink[J.parent[j]], cl = bodyLink[J.child[j]];
       if (cl < 0 || (!world && (pl < 0 || bodyArt[J.parent[j]] !== bodyArt[J.child[j]]))) throw new Error('loop joints must close inside one articulation or to the world');
       const xp = J.X_p[j], xc = J.X_c[j];
       const ax = J.axis[J.qd_start[j]] ?? [0, 0, 1];
-      const ap = quatRotate([xp[3], xp[4], xp[5], xp[6]], ax), ac = quatRotate([xc[3], xc[4], xc[5], xc[6]], ax);
-      statF.set([pl, cl, bodyArt[J.child[j]], t === JT.REVOLUTE ? 1 : 0, xp[0], xp[1], xp[2], 0, xc[0], xc[1], xc[2], 0,
-        ...ap, 0, ...ac, 0], (SF.SF_LOOP + i * 5) * 4);
+      const qP = [xp[3], xp[4], xp[5], xp[6]];
+      const qC = [xc[3], xc[4], xc[5], xc[6]];
+      const ap = quatRotate(qP, ax), ac = quatRotate(qC, ax);
+      const qCinv = [-qC[0], -qC[1], -qC[2], qC[3]];
+      const rq = [
+        qP[3] * qCinv[0] + qP[0] * qCinv[3] + qP[1] * qCinv[2] - qP[2] * qCinv[1],
+        qP[3] * qCinv[1] - qP[0] * qCinv[2] + qP[1] * qCinv[3] + qP[2] * qCinv[0],
+        qP[3] * qCinv[2] + qP[0] * qCinv[1] - qP[1] * qCinv[0] + qP[2] * qCinv[3],
+        qP[3] * qCinv[3] - qP[0] * qCinv[0] - qP[1] * qCinv[1] - qP[2] * qCinv[2],
+      ];
+      const rqn = Math.hypot(rq[0], rq[1], rq[2], rq[3]) || 1;
+      const inertia = J.loop_inertia?.[j] ?? 0, damping = J.loop_damping?.[j] ?? 0;
+      const loopKind = t === JT.REVOLUTE ? 1 : t === JT.FIXED ? 2 : t === JT.PRISMATIC ? 3 : inertia > 0 || damping > 0 ? 4 : 0;
+      const v4 = t === JT.FIXED || t === JT.PRISMATIC ? [rq[0] / rqn, rq[1] / rqn, rq[2] / rqn, rq[3] / rqn] : [...ac, 0];
+      statF.set([pl, cl, bodyArt[J.child[j]], loopKind, xp[0], xp[1], xp[2], inertia, xc[0], xc[1], xc[2], damping,
+        ...ap, 0, ...v4], (SF.SF_LOOP + i * 5) * 4);
     });
     // Mimic joints: one row per coordinate, follower and leader in one articulation.
     mimics.forEach((m, i) => statF.set([m.art, m.f, m.l, m.c1, m.fq, m.lq, m.c0, 0], (SF.SF_MIMIC + i * 2) * 4));
@@ -758,15 +792,13 @@ export class Sim {
     // Pinch block validation (dda8723: no silent downgrades).
     const pinchStatus = validatePinchBlockConfig({
       ...SV,
+      angular: angOn,
       torsion: torsOn,
       articulationCount: arts.length,
       hasNonFreeArticulation: arts.some((a) => links[a.linkStart]?.type !== JT.FREE),
       worldDofs: ND,
     });
-    if (SV.pinch_blocks || pinchStatus.active) {
-      throw new Error('solver.pinch_blocks is not yet supported on GPU (in-sweep pinch block solve after gravity is not wired)');
-    }
-    const pinchActive = false;
+    const pinchActive = pinchStatus.active;
     const pinchLayout = pinchBufferLayout(4, 16, MAXC);
     const convEps = SV.convergence_epsilon ?? 0;
     // Differentiable GPU tape & implicit adjoint (2afa45a / 282031a / 6d9f689).
@@ -833,7 +865,7 @@ export class Sim {
     const Sd = {};
     let so = 0;
     for (const [k, n] of [['S_HKEY', UH], ['S_HCNT', UH], ['S_SLOT2U', UH], ['S_CSLOT', MAXC], ['S_CLOCAL', MAXC],
-      ['S_USIZE_TMP', MAXU], ['S_UKEY', MAXU], ['S_USIZE', MAXU], ['S_USTART', MAXU + 1], ['S_CSTART', ncolw * 32 + 2], ['S_META', 10], ['S_CORDER', MAXC], ['S_RK0', MAXC], ['S_RK1', MAXC], ['S_RK2', MAXC], ['S_KEPT', MAXC], ['S_OSTART', MAXU], ['S_LEAD', MAXC], ['S_SLOT', MAXC * 26], ['S_ROWOF', MAXC], ['S_RUNIT', MAXC], ['S_PCOL', MAXC], ['S_PORD', MAXC], ['S_UTC', MAXU], ['S_UTP', MAXU], ['S_UF', NB + NA + rodNa], ['S_UFF', NB + NA + rodNa],
+      ['S_USIZE_TMP', MAXU], ['S_UKEY', MAXU], ['S_USIZE', MAXU], ['S_USTART', MAXU + 1], ['S_CSTART', ncolw * 32 + 2], ['S_META', 11], ['S_CORDER', MAXC], ['S_RK0', MAXC], ['S_RK1', MAXC], ['S_RK2', MAXC], ['S_KEPT', MAXC], ['S_OSTART', MAXU], ['S_LEAD', MAXC], ['S_SLOT', MAXC * 26], ['S_ROWOF', MAXC], ['S_RUNIT', MAXC], ['S_PCOL', MAXC], ['S_PORD', MAXC], ['S_UTC', MAXU], ['S_UTP', MAXU], ['S_UF', NB + NA + rodNa], ['S_UFF', NB + NA + rodNa],
       ['S_RCON', MAXC], ['S_WWIN', WH], ['S_UWOFF', UH], ['S_WALK', MAXC], ['S_WSLOT', MAXC + MAXDENSE],
       ['S_RHT', RH], ['S_SHCNT', NBP * NBATCH], ['S_SHLIST', NBP], ['S_SHACC', NBP * 12],
       ['S_LINKHIT', NBP],
@@ -862,14 +894,16 @@ export class Sim {
     let ao = 0;
     const NQ = q0.length;
     const NDA = Math.max(1, ...arts.map((a) => a.dofCount));
-    // Dense rows carry four more values when frozen micro-steps rebuild their bias (prepare.js).
-    const DHDR = amort.prepareInterval > 1 ? 29 : 25, DPS = DHDR + 6 * NDA;
+    // Dense rows carry four more values when frozen micro-steps rebuild their bias (prepare.js),
+    // and nine more values when differentiable tape capture records self-contact/loop/mimic metadata.
+    const DDIFF = amort.prepareInterval > 1 ? 29 : 25;
+    const DHDR = diffOn ? DDIFF + 9 : DDIFF, DPS = DHDR + 6 * NDA;
     const wl = closPlan?.sizes.workLayout;
     const aEntries = [
       ['A_Q', NQ], ['A_QD', ND], ['A_QDH', ND], ['A_INT', ND], ['A_TGT', ND], ['A_TGTV', ND],
       ['A_LIM', 2 * ND], ['A_DRV', ND], ['A_JFL', ND], ['A_JF', ND], ['A_BF', NB * 8], ['A_SLP', (NB + NA + rodNa) * 4],
       ['A_SLP_POSE', sleepMotion > 0 ? NB * 8 : 0],
-      ['A_FRIC', ND], ['A_HINV', ND], ['A_LINK', Math.max(NL, 1) * LB], ['A_SNAP', NB * 8 + ND], ['A_VMEAN', amort.prepareInterval > 1 ? NB * 8 + ND : 0], ['A_VLG', ND + NB * 6],
+      ['A_FRIC', ND], ['A_HINV', ND], ['A_LINK', Math.max(NL, 1) * LB], ['A_SNAP', NB * 8 + ND], ['A_VMEAN', amort.prepareInterval > 1 ? NB * 8 + ND : 0], ['A_VLG', ND + NB * 6], ['A_VSC', SO.enable_joint_velocity_limits ? ND : 0],
       ['A_AVL', NA], ['A_LG', ND], ['A_RL', ND], ['A_RLN', NA], ['A_ULOAD', anchorBeta > 0 ? MAXU : 0],
       ['A_TORS', sparseTors ? MAXTORS * 20 : 0],
       ['A_DENSE', MAXDENSE * DPS],
@@ -885,7 +919,7 @@ export class Sim {
         ['A_ROD_ACC', rodTree.bodyCount * 48], ['A_ROD_TWIST', rodTree.bodyCount * 6], ['A_ROD_DAHL', rodTree.jointCount * 8],
         ['A_ROD_SLP', rodTree.articulationCount * 2], ['A_ROD_IMP', rodTree.bodyCount * 6],
         ['A_ROD_EXTRA', rodTree.bodyCount * 12], ['A_ROD_MAXJ', rodTree.articulationCount],
-        ['A_ROD_TOUCH', rodTree.articulationCount], ['A_ROD_CLOS', Math.max(rodTree.closures.length, 1) * 16], ['A_ROD_CLOS_K', Math.max(rodTree.closures.length, 1) * 36],
+        ['A_ROD_TOUCH', rodTree.articulationCount], ['A_ROD_CLOS', Math.max(rodTree.closures.length, 1) * 16], ['A_ROD_CLOS_K', Math.max(rodTree.closures.length, 1) * 36], ['A_ROD_ANC_IMP', Math.max(rodTree.articulationCount, 1) * 48],
         ['A_ROD_RESP', rodTree.bodyCount * 36], ['A_ROD_RESP_EXACT', rodTree.bodyCount * 36],
         ['A_ROD_ACT', rodTree.bodyCount], ['A_ROD_WGT', rodTree.bodyCount],
         ['A_ROD_CHUNK', Math.max(rodTree.chunkCount ?? 0, 1) * 36],
@@ -907,7 +941,8 @@ export class Sim {
     const adapterInfo = this.device.adapterInfo ?? this.device._steelAdapterInfo;
     const sg32On = sgOn && adapterInfo?.subgroupMinSize === 32 && adapterInfo?.subgroupMaxSize === 32 && this.device.limits.maxComputeInvocationsPerWorkgroup >= 32 ? 1 : 0;
     const solveDirSram = (closPlan?.constants?.NCLOS_BLOCKS ?? 0) > 0 ? 13800 : 0;
-    const solveBaseSram = NBP * 2 * 32 + Math.max(ND, 1) * 4 + (ncolw * 32 + 2) * 12 + 1024 + (closPlan?.constants?.MAX_BLOCK_ROWS ?? 1) * 8 + 384 + solveDirSram;
+    const solvePinchSram = pinchActive ? pinchLayout.constants.PINCH_SHG * 4 + pinchLayout.constants.PINCH_NB * (sg32On ? 36 : 48) + (sg32On ? 32 : 288) : 0;
+    const solveBaseSram = NBP * 2 * 32 + Math.max(ND, 1) * 4 + (ncolw * 32 + 2) * 12 + 1024 + (closPlan?.constants?.MAX_BLOCK_ROWS ?? 1) * 8 + 384 + solveDirSram + solvePinchSram;
     const rodChunkCount = rodTree?.chunkCount ?? 0;
     let rodMaxArtChunks = 0;
     let rodAllChunked = rodTree && rodChunkCount > 0 ? 1 : 0;
@@ -938,7 +973,7 @@ export class Sim {
     this.C = {
       TGT_HELD: S.targets_held ? 1 : 0, NEST: nest ? 1 : 0, MO, NB, NBP, NBP2: NBP * 2, NCOLW: ncolw, NCOL: ncolw * 32, NBATCH, RH, NS, NA, NAP: Math.max(NA, 1), NL, ND, NDP: Math.max(ND, 1),
       NLOOP: loops.length, NMIMIC: mimics.length, CTRL_KIND: ctrlKind, CTRL_A: ctrlA, CTRL_B: ctrlB,
-      NLP: Math.max(NL, 1), NDA, JDIM: 3 * NDA, MAXDENSE, DHDR, DPS, MAXP, MAXC, MAXU, UH, WH, ROWS, PO, FMO, FMODE: fmode, PATCH: anchorBeta > 0 ? 1 : 0, F_ANCHOR_BETA: anchorBeta,
+      NLP: Math.max(NL, 1), NDA, JDIM: 3 * NDA, MAXDENSE, DDIFF, DHDR, DPS, DIFF_TAPE: diffOn ? 1 : 0, MAXP, MAXC, MAXU, UH, WH, ROWS, PO, FMO, FMODE: fmode, PATCH: anchorBeta > 0 ? 1 : 0, F_ANCHOR_BETA: anchorBeta,
       EXTRA: anchorBeta > 0 || SV.contact_friction_shared_anchor ? 1 : 0, SHARED: SV.contact_shared_anchor ? 1 : 0, FSHARED: SV.contact_friction_shared_anchor ? 1 : 0,
       F_CFM: SV.cfm, F_OMEGA: SV.relaxation, F_SPEC: SV.contact_speculative_scale, F_GAP_GATE: SV.contact_gap_gate ?? 1e30,
       F_FGAP: SV.contact_friction_gap_max ?? 1e30, F_FSCALE: SV.contact_friction_scale, F_REST_SPEED: SV.restitution_velocity_threshold,
@@ -973,7 +1008,13 @@ export class Sim {
       ...(tapeLayout ? tapeLayout.constants : {}),
       ...(rodTree ? {
         ROD_NA: rodTree.articulationCount, ROD_NJ: rodTree.jointCount, ROD_NB: rodTree.bodyCount,
-        ROD_REACTION: rodTree.closures.some((c) => c.anchorSceneBody >= 0 && [1, 2].includes(this.bodyKind[c.anchorSceneBody])) ? 1 : 0,
+        ROD_REACTION:
+          rodTree.closures.some((c) => c.anchorSceneBody >= 0 && [1, 2].includes(this.bodyKind[c.anchorSceneBody])) ||
+          Array.from({ length: rodTree.articulationCount }, (_, a) => rodTree.rodStatU[rodTree.layout.RU_ANCHOR + a * 2] - 1).some(
+            (sb) => sb >= 0 && [1, 2].includes(this.bodyKind[sb]),
+          )
+            ? 1
+            : 0,
         ROD_ND: rodTree.dofCount, ROD_NC: rodTree.coordCount, ROD_NCLOS: rodTree.closures.length,
         ROD_NCHUNK: rodChunkCount, ROD_CHUNK_ON: rodChunkOn, ROD_CHUNK_LEVELS: rodChunkLevels, ROD_CHUNK_2LVL: rodChunk2Lvl, ROD_ALL_CHUNKED: rodChunkOn ? rodAllChunked : 0, ROD_PROP_INT: rodPropInt, ROD_SPLIT_SAME: rodSplitSame,
         ROD_ALL_SPATIAL: rodAllSpatial,
@@ -987,7 +1028,7 @@ export class Sim {
       } : {}),
       DRIVE_ROWS: driveMode === 'rows' ? 1 : 0, DRIVE_SCALED: driveMode === 'scaled' ? 1 : 0,
       VEL_DRIVE_ACTIVE: SV.velocity_drive_mode === 'active' ? 1 : 0,
-      FUSE_VLIM: SV.fuse_joint_velocity_limits === false ? 0 : 1, VLIM_ON: SO.enable_joint_velocity_limits ? 1 : 0, FSTART: fpi < 0 ? 0 : iters - Math.min(fpi, iters), VELITERS: SV.velocity_iterations, AH: 4096, ANG: angOn ? 1 : 0, ANG_ART: angArt ? 1 : 0, F_FR_MUT: frMut, F_FR_MUR: frMur, JFL: dofs.some((d) => d.loadCoef > 0) ? 1 : 0, TORS: torsOn ? 1 : 0, TO, EO, PYRAMID: SV.torsional_rolling_friction_cone === 'pyramidal' ? 1 : 0, CO, COMPL: compliance ? 1 : 0, F_CREEP: SV.torsional_rolling_friction_creep_speed ?? 0, F_BP_CELL: SV.body_pair_cell_size, LONGEST_FIRST: SV.propagation_color_order === 'longest_first' ? 1 : 0, SG: sgOn, SG32: sg32On, F_VLIM_FRAC: SV.velocity_limit_activation_fraction, F_JL_GAP: Math.min(SV.joint_limit_activation_gap ?? 0.05, 1e30), F_JL_SPEED: SV.joint_limit_activation_gap == null ? 2 : 0, VLIM_FREE: S.bodies.max_linear_velocity || S.bodies.max_angular_velocity ? 1 : 0, JT_REVOLUTE: JT.REVOLUTE, JT_PRISMATIC: JT.PRISMATIC, JT_BALL: JT.BALL, JT_FREE: JT.FREE, JT_D6: JT.D6, JT_CABLE: JT.CABLE,
+      FUSE_VLIM: SV.fuse_joint_velocity_limits === false ? 0 : 1, VLIM_ON: SO.enable_joint_velocity_limits ? 1 : 0, FSTART: fpi < 0 ? 0 : iters - Math.min(fpi, iters), VELITERS: SV.velocity_iterations, AH: 4096, ANG: angOn ? 1 : 0, ANG_ART: angArt ? 1 : 0, F_FR_MUT: frMut, F_FR_MUR: frMur, JFL: dofs.some((d) => d.loadCoef > 0) ? 1 : 0, TORS: torsOn ? 1 : 0, TO, EO, PYRAMID: SV.torsional_rolling_friction_cone === 'pyramidal' ? 1 : 0, CO, COMPL: compliance ? 1 : 0, F_CREEP: SV.torsional_rolling_friction_creep_speed ?? 0, F_BP_CELL: SV.body_pair_cell_size, LONGEST_FIRST: SV.propagation_color_order === 'longest_first' ? 1 : 0, SG: sgOn, SG32: sg32On, F_VLIM_FRAC: SV.velocity_limit_activation_fraction, F_JL_GAP: Math.min(SV.joint_limit_activation_gap ?? 0.05, 1e30), F_JL_SPEED: SV.joint_limit_activation_gap == null ? 2 : 0, VLIM_FREE: S.bodies.max_linear_velocity || S.bodies.max_angular_velocity ? 1 : 0, JT_REVOLUTE: JT.REVOLUTE, JT_PRISMATIC: JT.PRISMATIC, JT_BALL: JT.BALL, JT_FIXED: JT.FIXED, JT_FREE: JT.FREE, JT_DISTANCE: JT.DISTANCE, JT_D6: JT.D6, JT_CABLE: JT.CABLE,
       FRICTION_COMBINE: COMBINE.indexOf(SO.friction_combine ?? 'average'), RESTITUTION_COMBINE: COMBINE.indexOf(SO.restitution_combine ?? 'average'),
       JM: links.some((l) => l.ndof > 3) ? 6 : 3,  // widest joint; sizes per-thread path buffers
       MAXPATH: Math.max(1, ...links.reduce((d, l) => (d.push(l.parent >= 0 ? d[l.parent] + 1 : 1), d), [])),  // deepest root path
@@ -998,6 +1039,7 @@ export class Sim {
     this.statF = statF;
     this.closPlan = closPlan;
     this.pinchActive = pinchActive;
+    this.pinchStatus = pinchStatus;
     this.rodTree = rodTree;
 
     const dev = this.device;
@@ -1026,6 +1068,11 @@ export class Sim {
       const w = [t[3], t[4], t[5]];
       const v = [t[0] - (w[1] * rc[2] - w[2] * rc[1]), t[1] - (w[2] * rc[0] - w[0] * rc[2]), t[2] - (w[0] * rc[1] - w[1] * rc[0])];
       artInit.set([...v, ...w], A.A_QD + l.dof);
+    }
+    // A distance joint's coordinates are the pose of its child frame in the joint frame, and joints.qd is their rate.
+    for (const l of links) {
+      if (l.type !== JT.DISTANCE || !J.qd) continue;
+      artInit.set(J.qd.slice(J.qd_start[l.joint], J.qd_start[l.joint] + 6), A.A_QD + l.dof);
     }
     this.initial = { bodyPose: bodyPose.slice(), bodyVel, art: artInit.slice() };
     this.buffers = {
@@ -1078,7 +1125,6 @@ export class Sim {
     if (pinchActive) {
       const PINCH_USES = ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'art', 'pinchU', 'pinchF'];
       kernels.pinchDetect = [pinchDetectWGSL, PINCH_USES, 'pinch_detect'];
-      kernels.pinchSolve = [pinchSolveWGSL, PINCH_USES, 'pinch_solve'];
     }
     if (hasCables) {
       const ROD_USES = ['statF', 'statU', 'poses', 'vel', 'art'];
@@ -1311,9 +1357,11 @@ export class Sim {
         capBodies: mkPipe(capMod, capPL, 'tape_capture_bodies'),
         capDofs: mkPipe(capMod, capPL, 'tape_capture_dofs'),
         capRows: mkPipe(capMod, capPL, 'tape_capture_rows'),
+        capExtra: mkPipe(capMod, capPL, 'tape_capture_extra'),
         prepareTree: mkPipe(adjMod, adjPL, 'backward_prepare_tree'),
         rowsTree: mkPipe(adjMod, adjPL, 'backward_tree_rows'),
         tangentTree: mkPipe(adjMod, adjPL, 'backward_tree_tangent'),
+        rescaleTree: mkPipe(adjMod, adjPL, 'backward_rescale_velocity'),
         dynamicsBody: mkPipe(adjMod, adjPL, 'backward_dynamics_body'),
         integrateBody: mkPipe(adjMod, adjPL, 'backward_integrate_body'),
         classify: mkPipe(adjMod, adjPL, 'backward_classify_rows'),
@@ -1349,6 +1397,10 @@ export class Sim {
     q.writeBuffer(this.buffers.sched, 0, new Uint32Array(this.buffers.sched.size / 4));
     q.writeBuffer(this.buffers.counters, 0, new Uint32Array(16));
     q.writeBuffer(this.buffers.stats, 0, new Uint32Array(16));
+    if (this.pinchActive) {
+      q.writeBuffer(this.buffers.pinchU, 0, new Uint32Array(this.buffers.pinchU.size / 4));
+      q.writeBuffer(this.buffers.pinchF, 0, new Float32Array(this.buffers.pinchF.size / 4));
+    }
     this.phase = 0; this.time = 0; this.frame = 0; this.substepCount = 0;
     this.prepBlockCount = 0; this.lastMass = null;
     this.tapeSteps = 0;
@@ -1540,7 +1592,6 @@ export class Sim {
         if (this.pipes.closureBuild) this.dispatch(pass, 'closureBuild', pg);
         if (this.pipes.closureSolve) this.dispatch(pass, 'closureSolve', pg);
         if (this.pipes.pinchDetect) this.dispatch(pass, 'pinchDetect', pg);
-        if (this.pipes.pinchSolve) this.dispatch(pass, 'pinchSolve', pg);
       }
       if (this.pipes.solve.stages && !prepLast) {
         this.dispatchStagesExcept(pass, 'solve', pg, 'solvePost');
@@ -1559,6 +1610,8 @@ export class Sim {
         pass.dispatchWorkgroups(Math.ceil(Math.max(this.NB, this.ND, 1) / 64));
         pass.setPipeline(dp.capRows.pipeline);
         pass.dispatchWorkgroups(Math.ceil(maxTapeContacts / 64));
+        pass.setPipeline(dp.capExtra.pipeline);
+        pass.dispatchWorkgroups(1);
         this.tapeSteps++;
       }
     }
@@ -1887,17 +1940,8 @@ export class Sim {
     if (this.tapeOverflowed) {
       throw new Error(`Sim.backward(): tape capacity exceeded (maxTapeSteps=${this.tapeLayout.constants.TAPE_MAX_STEPS}); rollout advanced past recorded tape`);
     }
-    if ((this.C?.NLOOP ?? 0) > 0 || (this.C?.NCLOS ?? 0) > 0) {
-      throw new Error('Sim.backward(): loop closures are not yet supported in GPU backward; refusing to return unconstrained gradients');
-    }
-    if ((this.C?.NMIMIC ?? 0) > 0) {
-      throw new Error('Sim.backward(): mimic joints are not yet supported in GPU backward; refusing to return unconstrained gradients');
-    }
-    if ((this.C?.HERTZ ?? 0) === 1) {
-      throw new Error('Sim.backward(): contact_hertz is not yet supported in GPU backward; refusing to return unconstrained gradients');
-    }
-    if ((this.C?.DRIVE_SCALED ?? 0) === 1) {
-      throw new Error('Sim.backward(): drive_mode="scaled" is not yet supported in GPU backward; refusing to return unconstrained gradients');
+    if ((this.C?.DIRECT_CLOSURE ?? 0) === 1 || (this.C?.NCLOS ?? 0) > 0) {
+      throw new Error('Sim.backward(): direct loop closures (NCLOS > 0) are not yet supported in GPU backward; refusing to return unconstrained gradients');
     }
     if (this._tapeHadInactive || (this.tapeSteps > 0 && this._bodyActive?.some((a) => !a))) {
       throw new Error('Sim.backward(): inactive bodies/articulations are not yet supported in GPU backward; refusing to return unconstrained gradients');
@@ -1905,13 +1949,13 @@ export class Sim {
     // The tape does not record these, so the result would be wrong rather than incomplete.
     const unsupported = [
       [this.scene.json.shapes?.some((s) => s.restitution > 0) && (this.C?.REST ?? 0) === 1, 'restitution'],
-      [this.solver.contact_compliance, 'contact_compliance'],
       [(this.C?.VELITERS ?? 0) > 0, 'velocity_iterations'],
       [(this.C?.HAS_CABLES ?? 0) === 1, 'cables'],
       [(this.C?.SLEEP ?? 0) === 1, 'enable_sleeping'],
       [(this.C?.FMODE ?? 0) > 0, 'friction_mode other than "fixed_normal"'],
       [(this.C?.TORS ?? 0) === 1, 'torsion_radius'],
       [(this.C?.PYRAMID ?? 0) === 1 && (this.C?.ANG_ART ?? 0) === 1, 'pyramidal torsional and rolling friction'],
+      [(this.C?.PINCH_BLOCKS ?? 0) === 1, 'pinch_blocks'],
     ].filter(([on]) => on);
     if (unsupported.length) {
       throw new Error(`Sim.backward(): ${unsupported.map(([, name]) => name).join(', ')} not yet supported in GPU backward; refusing to return wrong gradients`);
@@ -1992,6 +2036,10 @@ export class Sim {
         pass.dispatchWorkgroups(Math.ceil(this.NA / 32));
         pass.setPipeline(dp.tangentTree.pipeline);
         pass.dispatchWorkgroups(Math.ceil(this.ND / 32));
+        if (this.C.VLIM_ON === 1) {
+          pass.setPipeline(dp.rescaleTree.pipeline);
+          pass.dispatchWorkgroups(Math.ceil(this.NA / 32));
+        }
       }
       pass.setPipeline(dp.dynamicsBody.pipeline);
       pass.dispatchWorkgroups(Math.ceil(Math.max(1, this.NB) / 64));
@@ -2017,20 +2065,9 @@ export class Sim {
     if (artContactFlag > 0) {
       throw new Error('Sim.backward(): missing link map for contact on articulated bodies; refusing to return unconstrained gradients');
     }
-    const jointLimitFlag = outF[tl.ADJ_OFF_OVERFLOW + 3];
-    if (jointLimitFlag > 0) {
-      throw new Error('Sim.backward(): active joint limits are not yet supported in GPU backward; refusing to return unconstrained gradients');
-    }
-    const velocityLimitFlag = outF[tl.ADJ_OFF_OVERFLOW + 4];
-    if (velocityLimitFlag > 0) {
-      throw new Error('Sim.backward(): active velocity limits are not yet supported in GPU backward; refusing to return unconstrained gradients');
-    }
     const jointFrictionFlag = outF[tl.ADJ_OFF_OVERFLOW + 5];
     if (jointFrictionFlag > 0) {
-      throw new Error('Sim.backward(): joint friction is not yet supported in GPU backward; refusing to return unconstrained gradients');
-    }
-    if (outF[tl.ADJ_OFF_OVERFLOW + 7] > 0) {
-      throw new Error('Sim.backward(): contact between links of one articulation is not yet supported in GPU backward; refusing to return unconstrained gradients');
+      throw new Error('Sim.backward(): slipping load-dependent joint friction (joint_friction_load_coefficient > 0) is not yet supported in GPU backward; refusing to return unconstrained gradients');
     }
     const patchFrictionFlag = outF[tl.ADJ_OFF_OVERFLOW + 6];
     if (patchFrictionFlag > 0) {

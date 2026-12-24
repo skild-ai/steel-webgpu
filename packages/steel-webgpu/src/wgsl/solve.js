@@ -1,5 +1,9 @@
 import { ART_MIN, ART_ACCESS, ART_SOLVE } from '../artwgsl.js';
+import { pinchBufferLayout } from '../pinch.js';
 import { HEADER, BODY } from './common.js';
+import { pinchSolveHookWGSL } from './pinch.js';
+
+const DEFAULT_PINCH_CONSTS = pinchBufferLayout().constants;
 
 function defaultsWGSL(C, defs) {
   let s = '';
@@ -75,6 +79,8 @@ const SOLVE_DEFAULTS = {
   S_WH_LIST: 0,
   S_AH_EXT: 0,
   S_AH_LIST: 0,
+  JT_FIXED: 3,
+  JT_DISTANCE: 5,
 };
 
 function solveFlags(C) {
@@ -155,16 +161,19 @@ function solveCoreWGSL(C, hooks = {}, splitPost = false) {
     hasImp,
     hasPrepAmort,
   } = f;
-  const defs = defaultsWGSL(C, SOLVE_DEFAULTS);
+  const defs = defaultsWGSL(C, pinchBlocks ? { ...SOLVE_DEFAULTS, ...DEFAULT_PINCH_CONSTS } : SOLVE_DEFAULTS);
   const baseSramBytes = (C.NBP2 ?? 2) * 32 + (C.NDP ?? 1) * 4 + ((C.NCOL ?? 64) + 2) * 12 + 1024 + (C.MAX_BLOCK_ROWS ?? 1) * 8 + 384;
   const rodClampSramBytes = (C.ROD_NCLOS ?? 0) > 0 ? Math.max(C.ROD_NCLOS ?? 1, 1) * 84 : 0;
   const rodChunkSramBytes = ((C.ROD_CHUNK_ON ?? 0) === 1 ? (C.ROD_NCHUNK ?? 0) * 48 + Math.max(C.ROD_NA ?? 1, 1) * 28 + 192 : 0) + rodClampSramBytes;
-  const dirSramCache = (C.NCLOS_BLOCKS ?? 0) > 0 && baseSramBytes + rodChunkSramBytes + 9400 <= 32768;
+  const pinchSramBytes = pinchBlocks
+    ? (C.PINCH_SHG ?? DEFAULT_PINCH_CONSTS.PINCH_SHG) * 4 + (C.PINCH_NB ?? DEFAULT_PINCH_CONSTS.PINCH_NB) * (C.SG32 ? 36 : 48) + (C.SG32 ? 32 : 288)
+    : 0;
+  const dirSramCache = (C.NCLOS_BLOCKS ?? 0) > 0 && baseSramBytes + rodChunkSramBytes + pinchSramBytes + 9400 <= 32768;
   const dirNeedFallback = !dirSramCache || (C.MAX_BLOCK_ROWS ?? 65) > 64;
-  const dirSpCache = dirSramCache && baseSramBytes + rodChunkSramBytes + 9400 + 4400 <= 32768;
+  const dirSpCache = dirSramCache && baseSramBytes + rodChunkSramBytes + pinchSramBytes + 9400 + 4400 <= 32768;
   const nlp = C.NLP ?? 1;
   const artParBytes = nlp * 176 + 64;
-  const usedBeforeArtPar = baseSramBytes + rodChunkSramBytes + (dirSramCache ? 9400 : 0) + (dirSpCache ? 4400 : 0);
+  const usedBeforeArtPar = baseSramBytes + rodChunkSramBytes + pinchSramBytes + (dirSramCache ? 9400 : 0) + (dirSpCache ? 4400 : 0);
   const artPar =
     (C.NA ?? 0) > 0 &&
     (C.NA ?? 0) <= 4 &&
@@ -466,16 +475,15 @@ ${
       : 'fn solve_direct_closures(tid: u32, it: u32) {}\n';
   const hookDecls = [
     directClosure ? (hooks.directClosureWGSL ?? defaultDirectClosureWGSL) : '',
-    pinchBlocks ? (hooks.pinchBlocksWGSL ?? 'fn solve_pinch_blocks(tid: u32, it: u32) {}\n') : '',
+    pinchBlocks ? (hooks.pinchBlocksWGSL ?? pinchSolveHookWGSL(C, { hasArt, artPar, hasPatch })) : '',
     hasCables ? (hooks.cablesWGSL ?? 'fn solve_cables(tid: u32, it: u32) {}\n') : '',
   ].join('');
   const uses = splitPost
-    ? convOn
-      ? ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'art', 'stats']
-      : ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'art']
+    ? ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'art']
     : ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'warm', 'art', 'stats'];
+  if (pinchBlocks) uses.push('pinchU', 'pinchF');
   return (
-    (C.SG ? 'enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n' : '') +
+    (C.SG || (pinchBlocks && C.SG32) ? 'enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n' : '') +
     HEADER(C, uses) +
     defs +
     BODY +
@@ -1257,7 +1265,7 @@ fn solve_unit(us: u32, row: u32, a: i32, b: i32, s0: u32, s1: u32, mode: u32, it
   var ta = load_tw(a); var tb = load_tw(b);
   let start_a = ta; let start_b = tb;
 ${hasAngArt ? '  let art_u = (a >= 0 && body_kind(a) >= 2u) || (b >= 0 && body_kind(b) >= 2u);\n' : ''}  for (var i = row; i < row + 1u; i++) {
-${pinchBlocks ? '    if (atomicLoad(&sched[S_PINCH_OWNED + i]) != 0u) { continue; }\n' : ''}    let o = i * ROWS;
+${pinchBlocks ? '    if (mode != 0u && atomicLoad(&sched[S_PINCH_OWNED + i]) != 0u) { continue; }\n' : ''}    let o = i * ROWS;
     let r0 = rows[o]; let r1 = rows[o + 1u]; let r2 = rows[o + 2u];
     let ra = rows[o + 3u].xyz; let rb = rows[o + 4u].xyz;
     let n = r0.xyz; let t1 = r1.xyz; let t2 = r2.xyz;
@@ -1759,7 +1767,7 @@ fn art_integrate_fk_wg(tid: u32) {
       var q = vec4f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u], art[A_Q + qs + 3u]);
       q = normalize(q + 0.5 * P.dt * qmul(vec4f(w, 0.0), q));
       art[A_Q + qs] = q.x; art[A_Q + qs + 1u] = q.y; art[A_Q + qs + 2u] = q.z; art[A_Q + qs + 3u] = q.w;
-    } else if (t == JT_FREE) {
+    } else if (t == JT_FREE || t == JT_DISTANCE) {
       for (var c = 0u; c < 3u; c++) { art[A_Q + qs + c] += aqd[d + c] * P.dt; }
       let w = vec3f(aqd[d + 3u], aqd[d + 4u], aqd[d + 5u]);
       var q = vec4f(art[A_Q + qs + 3u], art[A_Q + qs + 4u], art[A_Q + qs + 5u], art[A_Q + qs + 6u]);
@@ -1819,7 +1827,7 @@ fn art_integrate_fk_wg(tid: u32) {
           mq = qmul(qaxis(ang[2], art[A_Q + iq + 2u]), qmul(q1, q0));
         }
       }
-      if (t == JT_FREE) {
+      if (t == JT_FREE || t == JT_DISTANCE) {
         mp = vec3f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u]);
         mq = normalize(vec4f(art[A_Q + qs + 3u], art[A_Q + qs + 4u], art[A_Q + qs + 5u], art[A_Q + qs + 6u]));
       }
@@ -1854,7 +1862,7 @@ fn art_integrate_fk_wg(tid: u32) {
           stsv(L + L_S + (nlin + c) * 6u, SV(ew, cross(ew, rf)));
         }
       }
-      if (t == JT_FREE) {
+      if (t == JT_FREE || t == JT_DISTANCE) {
         for (var c = 0u; c < 3u; c++) {
           var e = vec3f(0.0); e[c] = 1.0;
           let ew = qrot(jq, e);
@@ -1906,7 +1914,8 @@ fn art_dense(a: u32, mode: u32, lane: u32, it: u32, ph: u32) -> bool {
         for (var k = k0; k < ai.w; k += ks) { part += art[jo + r * NDA + k] * aqd[ai.z + k]; }
         let jv = lane_sum(part);
         let rhs = select(select(select(art[o + 23u], art[o + 22u], r == 1u), art[o + 4u], r == 0u), 0.0, vpass);
-        let dl = -F_OMEGA * (jv + rhs) * art[o + 5u + r];
+        // art[o + 1u]: compliance of a damped ball loop's angular rows, zero for rigid rows.
+        let dl = -F_OMEGA * (jv + rhs + art[o + 1u] * nlam[r]) * art[o + 5u + r];
         nlam[r] += dl;
         for (var k = k0; k < ai.w; k += ks) {
           let dq = art[yo + r * NDA + k] * dl;
@@ -2055,14 +2064,40 @@ ${hasVpass ? '        if (vpass) { pd = P.dt * art[A_SNAP + NB * 8u + d]; }\n' :
     } else if (st == 2u || st == 3u) {
       if (do_lim) {
         let side = st - 2u;
-        let q = art[A_Q + link_qs(l) + r]${hasPrepAmort ? ' + dof_moved(d)' : ''};
-        let sg = select(-1.0, 1.0, side == 0u);
-        let gap = select(lim.y - q, q - lim.x, side == 0u);
-        let lam = art[A_LIM + 2u * d + side];
-        var rhs = gap / P.dt;
-        if (gap < 0.0) { rhs = select(max(P.beta * gap / P.dt, -P.max_depen), 0.0, vpass); }
-        let nl = max(lam - F_OMEGA * (sg * aqd[d] + rhs) / hinv, 0.0);
-        if (nl != lam) { art[A_LIM + 2u * d + side] = nl; dl = sg * (nl - lam); }
+        if (link_type(l) == JT_DISTANCE) {
+          let qs = link_qs(l);
+          let p0 = vec3f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u]);
+          ${hasPrepAmort ? 'let p = p0 + vec3f(dof_moved(d), dof_moved(d + 1u), dof_moved(d + 2u));' : 'let p = p0;'}
+          let dist = length(p);
+          let dir = select(vec3f(1.0, 0.0, 0.0), p / dist, dist > 1e-7);
+          let has_bound = select((lim.y < 1e5), (lim.x > -1e5), side == 0u);
+          if (has_bound) {
+            let sg = select(-1.0, 1.0, side == 0u);
+            let gap = select(lim.y - dist, dist - lim.x, side == 0u);
+            let lam = art[A_LIM + 2u * d + side];
+            var rhs = gap / P.dt;
+            if (gap < 0.0) { rhs = select(max(P.beta * gap / P.dt, -P.max_depen), 0.0, vpass); }
+            let vn = dir.x * aqd[d] + dir.y * aqd[d + 1u] + dir.z * aqd[d + 2u];
+            let nl = max(lam - F_OMEGA * (sg * vn + rhs) / hinv, 0.0);
+            if (nl != lam) {
+              art[A_LIM + 2u * d + side] = nl;
+              let dlam = sg * (nl - lam);
+              art[lo(l) + L_TAU + 0u] = dir.x * dlam;
+              art[lo(l) + L_TAU + 1u] = dir.y * dlam;
+              art[lo(l) + L_TAU + 2u] = dir.z * dlam;
+              art_apply(a);
+            }
+          }
+        } else {
+          let q = art[A_Q + link_qs(l) + r]${hasPrepAmort ? ' + dof_moved(d)' : ''};
+          let sg = select(-1.0, 1.0, side == 0u);
+          let gap = select(lim.y - q, q - lim.x, side == 0u);
+          let lam = art[A_LIM + 2u * d + side];
+          var rhs = gap / P.dt;
+          if (gap < 0.0) { rhs = select(max(P.beta * gap / P.dt, -P.max_depen), 0.0, vpass); }
+          let nl = max(lam - F_OMEGA * (sg * aqd[d] + rhs) / hinv, 0.0);
+          if (nl != lam) { art[A_LIM + 2u * d + side] = nl; dl = sg * (nl - lam); }
+        }
       }
     } else if (do_vlim) {
       let over = aqd[d] - clamp(aqd[d], -pv.z, pv.z);
@@ -2628,6 +2663,8 @@ ${
       let nb = u32(art[o + 21u]);
       if (nb > 0u) {
         // Bilateral rows: the error moves by dt * J v, so its bias moves by beta * J v.
+        // Compliant (damped) rows hold no position error.
+        if (art[o + 1u] > 0.0) { continue; }
         for (var r = 0u; r < nb; r++) {
           var jv = 0.0;
           for (var k = 0u; k < ai.w; k++) { jv += art[o + DHDR + r * NDA + k] * ${hasVpass ? 'art[A_SNAP + NB * 8u + ai.z + k]' : 'aqd[ai.z + k]'}; }
@@ -2869,7 +2906,7 @@ ${
 }  }
 `
               : ''
-          }${convOn ? '  if (tid == 0u) { atomicStore(&stats[9], pos_sweeps); }\n' : ''}}
+          }${convOn ? '  if (tid == 0u) { atomicStore(&sched[S_META + 10u], pos_sweeps); }  // solvePost reports it\n' : ''}}
 `
         : `  // Store impulses for the next substep's warm start. Rows sharing a key keep the largest normal impulse
   // (a value, not a row position), so the table repeats run to run.
@@ -2999,7 +3036,7 @@ ${
           q = normalize(q + 0.5 * P.dt * qmul(vec4f(w, 0.0), q));
           art[A_Q + qs] = q.x; art[A_Q + qs + 1u] = q.y; art[A_Q + qs + 2u] = q.z; art[A_Q + qs + 3u] = q.w;
         }
-        if (t == JT_FREE) {
+        if (t == JT_FREE || t == JT_DISTANCE) {
           for (var c = 0u; c < 3u; c++) { art[A_Q + qs + c] += aqd[d + c] * P.dt; }
           let w = vec3f(aqd[d + 3u], aqd[d + 4u], aqd[d + 5u]);
           var q = vec4f(art[A_Q + qs + 3u], art[A_Q + qs + 4u], art[A_Q + qs + 5u], art[A_Q + qs + 6u]);
@@ -3103,7 +3140,7 @@ ${convOn ? '    atomicStore(&stats[9], pos_sweeps);\n' : ''}    // Later prepare
 }
 
 function solvePostWGSL(C) {
-  const { hasArt, hasDense, hasPatch, hasVpass, hasCables, hasPrepAmort } = solveFlags(C);
+  const { hasArt, hasDense, hasPatch, hasVpass, hasCables, hasPrepAmort, convOn } = solveFlags(C);
   const defs = defaultsWGSL(C, SOLVE_DEFAULTS);
   const uses = ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'warm', 'art', 'stats'];
   return (
@@ -3277,7 +3314,7 @@ ${
           q = normalize(q + 0.5 * dt_int * qmul(vec4f(w, 0.0), q));
           art[A_Q + qs] = q.x; art[A_Q + qs + 1u] = q.y; art[A_Q + qs + 2u] = q.z; art[A_Q + qs + 3u] = q.w;
         }
-        if (t == JT_FREE) {
+        if (t == JT_FREE || t == JT_DISTANCE) {
           for (var c = 0u; c < 3u; c++) { art[A_Q + qs + c] += art[qd_base + d + c] * dt_int; }
           let w = vec3f(art[qd_base + d + 3u], art[qd_base + d + 4u], art[qd_base + d + 5u]);
           var q = vec4f(art[A_Q + qs + 3u], art[A_Q + qs + 4u], art[A_Q + qs + 5u], art[A_Q + qs + 6u]);
@@ -3373,7 +3410,7 @@ ${
     atomicStore(&stats[6], ncol);
     atomicStore(&stats[8], atomicLoad(&sched[S_META + 5u]));
     atomicMax(&stats[7], atomicLoad(&sched[S_META + 3u]));
-    // Later prepare blocks of the same collision interval reuse these pairs and contacts.
+${convOn ? '    atomicStore(&stats[9], atomicLoad(&sched[S_META + 10u]));\n' : ''}    // Later prepare blocks of the same collision interval reuse these pairs and contacts.
     if (P.amort.x == 0u || (P.amort.x & 32u) != 0u) {
       atomicStore(&counters[0], 0u);
       atomicStore(&counters[1], 0u);
@@ -3389,10 +3426,10 @@ export function solveWGSL(C, hooks = {}) {
 }
 
 export function solveSplitStages(C, hooks = {}) {
-  const { convOn } = solveFlags(C);
-  const mainUses = convOn
-    ? ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'art', 'stats']
-    : ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'art'];
+  const { pinchBlocks } = solveFlags(C);
+  // With the two pinch buffers this is exactly the ten storage buffers a device offers.
+  const mainUses = ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'art'];
+  if (pinchBlocks) mainUses.push('pinchU', 'pinchF');
   const postUses = ['statF', 'statU', 'poses', 'vel', 'counters', 'sched', 'rows', 'warm', 'art', 'stats'];
   return [
     { name: 'solveMain', code: solveCoreWGSL(C, hooks, true), uses: mainUses, groups: 1 },

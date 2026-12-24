@@ -163,7 +163,7 @@ fn art_fk(a: u32) {
         mq = qmul(qaxis(ang[2], art[A_Q + iq + 2u]), qmul(q1, q0));
       }
     }
-    if (t == JT_FREE) {
+    if (t == JT_FREE || t == JT_DISTANCE) {
       mp = vec3f(art[A_Q + qs], art[A_Q + qs + 1u], art[A_Q + qs + 2u]);
       mq = normalize(vec4f(art[A_Q + qs + 3u], art[A_Q + qs + 4u], art[A_Q + qs + 5u], art[A_Q + qs + 6u]));
     }
@@ -197,7 +197,7 @@ fn art_fk(a: u32) {
         stsv(L + L_S + (nlin + c) * 6u, SV(ew, cross(ew, rf)));
       }
     }
-    if (t == JT_FREE) {
+    if (t == JT_FREE || t == JT_DISTANCE) {
       // qd = (translation rate, angular velocity) of the joint frame, in the parent joint frame.
       for (var c = 0u; c < 3u; c++) {
         var e = vec3f(0.0); e[c] = 1.0;
@@ -286,10 +286,10 @@ fn art_factor(a: u32) {
       cb = sadd(cb, SV(ca, cross(ca, ld3(L + L_JR))));
     }
     let jt = link_type(l);
-    if (jt == JT_FREE || jt == JT_D6) {
+    if (jt == JT_FREE || jt == JT_DISTANCE || jt == JT_D6) {
       // Translation qd is the joint origin's classical velocity; with rotation dofs after it, the
       // spatial acceleration differs by omega_j x v_o.
-      let nlin = select(u32(statF[SF_LINK + l * 6u + 5u].w), 3u, jt == JT_FREE);
+      let nlin = select(u32(statF[SF_LINK + l * 6u + 5u].w), 3u, jt == JT_FREE || jt == JT_DISTANCE);
       var vo = vec3f(0.0); var wj = vec3f(0.0);
       for (var c = 0u; c < link_ndof(l); c++) {
         let sc = ldS(l, c); let q = art[A_QD + link_dof(l) + c];
@@ -701,6 +701,47 @@ fn dof_hinv(l: u32, r: u32) -> f32 {
   let np = link_path(l, &path);
   var ub: array<f32, PD>;
   return path_test(l, sv0(), i32(l), r, 1.0, &ub, &path, np).dqd_t;
+}
+
+// Radial inverse inertia dir^T H_{0:3,0:3}^-1 dir for a JT_DISTANCE link's 3 linear dofs.
+fn dof_dist_hinv(l: u32, dir: vec3f) -> f32 {
+  var path: array<u32, MAXPATH>;
+  let np = link_path(l, &path);
+  var ub: array<f32, PD>;
+  var p = sv0();
+  for (var i = 0u; i < np; i++) {
+    let pl = path[i]; let n = link_ndof(pl);
+    var u: array<f32, 6>;
+    for (var c = 0u; c < n; c++) {
+      var tau = 0.0;
+      if (pl == l && c < 3u) { tau = dir[c]; }
+      u[c] = tau - sdot(ldS(pl, c), p);
+      ub[i * JM + c] = u[c];
+    }
+    var pe = p;
+    for (var rr = 0u; rr < n; rr++) {
+      var du = 0.0;
+      for (var c = 0u; c < n; c++) { du += art[lo(pl) + L_DI + rr * JM + c] * u[c]; }
+      pe = sadd(pe, sscale(ldU(pl, rr), du));
+    }
+    p = fshift(pe, link_r(pl));
+  }
+  var dv = sv0();
+  var res = 0.0;
+  for (var ii = 0u; ii < np; ii++) {
+    let i = np - 1u - ii;
+    let pl = path[i]; let n = link_ndof(pl);
+    var d = mshift(dv, link_r(pl));
+    var dq: array<f32, 6>;
+    for (var rr = 0u; rr < n; rr++) {
+      dq[rr] = 0.0;
+      for (var c = 0u; c < n; c++) { dq[rr] += art[lo(pl) + L_DI + rr * JM + c] * (ub[i * JM + c] - sdot(ldU(pl, c), d)); }
+    }
+    if (pl == l) { res = dir.x * dq[0] + dir.y * dq[1] + dir.z * dq[2]; }
+    for (var rr = 0u; rr < n; rr++) { d = sadd(d, sscale(ldS(pl, rr), dq[rr])); }
+    dv = d;
+  }
+  return res;
 }
 `;
 
