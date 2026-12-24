@@ -16,7 +16,7 @@ bun run build
 http://localhost:5199/?demo=bolt_sweep.
 
 The browser tests need a GPU with WebGPU subgroups, so they do not run in CI. Start the viewer, then run
-`bun run e2e` in `apps/viewer`.
+`bun run e2e` in `apps/viewer`. `bun run e2e:islands` compares the `solveIslands` option with the default solver.
 
 ## Pull requests
 

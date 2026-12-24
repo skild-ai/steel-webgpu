@@ -53,6 +53,14 @@ export interface SimOptions {
    * reuse the rows with updated gaps, and poses advance once per block.
    */
   prepareInterval?: number;
+  /**
+   * Solve separate contact islands on several GPU cores at once (default false). Islands are packed into a fixed number
+   * of bins with a solve workgroup each; `nesterov_momentum` then restarts per bin. It pays off when
+   * several large islands are awake; the extra scheduling makes one-island scenes slower. Ignored with `differentiable`,
+   * `convergence_epsilon`, pinch grasps, the `longest_first` color order, or more bodies and articulations than
+   * the device allows invocations in one workgroup (256 to 1024).
+   */
+  solveIslands?: boolean;
 }
 
 /** A body being pulled toward a world point by the mouse spring. */

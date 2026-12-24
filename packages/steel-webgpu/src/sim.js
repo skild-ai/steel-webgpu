@@ -29,6 +29,9 @@ const LB = 268;
 const L_V = 147;  // link record: spatial velocity (artwgsl.js)
 const MAX_SUBSTEPS = 32;
 const PIPELINES = new WeakMap();  // device -> compiled kernels by source
+// Workgroups of the solve with solveIslands: about the GPU cores of a phone or laptop.
+const SOLVE_BINS = 8;
+
 // Kernels of one substep, in dispatch order.
 export const KERNELS = ['shapes', 'broad', 'args', 'narrow', 'csort', 'prepare', 'solve'];
 
@@ -846,6 +849,15 @@ export class Sim {
       ['S_PACT_CNT', 1], ['S_PACT_LIST', anchorBeta > 0 ? MAXU : 1]]) {
       Sd[k] = so; so += n;
     }
+    // solveIslands: contact islands solved side by side, one solve workgroup per bin of islands. Paths whose state spans
+    // the whole scene (pinch blocks, the convergence exit, the gradient tape, longest_first) keep the single workgroup.
+    const nodes = NB + NA + rodNa;
+    const bins = this.opts.solveIslands && nodes > 1 && nodes <= Math.min(1024, this.device.limits.maxComputeInvocationsPerWorkgroup, NB * ncolw) && !pinchActive && !(convEps > 0) && !this.opts.differentiable
+      && SV.propagation_color_order !== 'longest_first' ? SOLVE_BINS : 1;
+    if (bins > 1) {
+      const table = bins * (ncolw * 32 + 2);
+      for (const [k, n] of [['S_BNODE', nodes], ['S_BUNIT', MAXU], ['S_BMETA', bins * 2], ['S_BCSTART', table], ['S_BCUR', table]]) { Sd[k] = so; so += n; }
+    }
     const amort = resolveAmortizationSchedule(this.opts, SV, {
       differentiable: !!this.opts.differentiable,
       hasCompliance: compliance,
@@ -996,6 +1008,11 @@ export class Sim {
       MAXLP: Math.max(1, ...arts.map((a) => a.linkCount)),
       ...SF, ...SU, ...RF, ...RU, ...P, ...Sd, ...A,
     };
+    if (bins > 1) {
+      this.C.BINS = bins;
+      // The level-parallel articulation path (solve.js, artPar) updates every articulation in one workgroup.
+      this.C.BIN_PIN_ARTS = NA > 0 && NA <= 4 && NL >= 8 && this.C.MAXLP >= 8 && this.C.MAXPATH <= 8 ? 1 : 0;
+    }
     this.layout = { SF, SU, RF, RU, P, Sd, A };
     this.statF = statF;
     this.closPlan = closPlan;

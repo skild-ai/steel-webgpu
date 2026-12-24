@@ -1982,6 +1982,152 @@ fn build_patch_cooperative(tid: u32, sp: u32) {
   }`;
 }
 
+// Contact islands for the solve (Sim option solveIslands): nodes (free bodies, articulations, cables) joined by the
+// scheduled units, packed into BINS bins of similar cost. solveMain runs one workgroup per bin, so S_PORD is laid out by
+// bin, then color, with a color table per bin. Static links and kinematic bodies never move in the solve and join nothing.
+// `pinned` nodes share bin 0: cables, solved by one workgroup, and the articulations of the level-parallel path.
+function buildBinsWGSL(C) {
+  const closures = (C.DIRECT_CLOSURE ?? 0) === 1 && (C.NCLOS ?? 0) > 0;
+  return /* wgsl */ `
+const NN: u32 = NB + NA + ROD_NA;
+fn island_node(b: i32) -> i32 {
+  if (b < 0) { return -1; }
+  let k = body_kind(b);
+  if (k == 1u) { return select(b, -1, (body_flags(b) & 1u) != 0u); }
+  if (k == 2u) { return i32(NB) + body_art(b); }
+  if (k == 4u) { return i32(NB + NA) + body_art(b); }
+  return -1;
+}
+fn island_root(n: u32) -> u32 {
+  var r = n;
+  for (var k = 0u; k < NN && wscan[r] != r; k++) { r = wscan[r]; }
+  return r;
+}
+fn island_join(a: i32, b: i32) {
+  if (a < 0 || b < 0) { return; }
+  let ra = island_root(u32(a)); let rb = island_root(u32(b)); let r = min(ra, rb);
+  wscan[ra] = r; wscan[rb] = r; wscan[u32(a)] = r; wscan[u32(b)] = r;
+}
+fn unit_nodes(us: u32) -> vec2i {
+  let key = atomicLoad(&sched[S_UKEY + us]);
+  return vec2i(island_node(i32(key & 0xffffu) - 1), island_node(i32(key >> 16u) - 1));
+}
+fn build_bins(tid: u32, nu: u32, total: u32) {
+  for (var n = tid; n < NN; n += WG) { wscan[n] = n; wmask[n] = 0u; }
+  // The serial part below reads workgroup memory only: a unit's nodes (+ 1) in wkey, its colors << 16 | rows in wcol.
+  for (var us = tid; us < nu; us += WG) {
+    let n = unit_nodes(us);
+    wkey[us] = u32(n.x + 1) | (u32(n.y + 1) << 16u);
+    wcol[us] = (atomicLoad(&sched[S_UTC + us]) << 16u) | min(atomicLoad(&sched[S_USIZE + us]), 0xffffu);
+  }
+  for (var i = tid; i < BINS * (NCOL + 2u); i += WG) { atomicStore(&sched[S_BCUR + i], 0u); }
+  storageBarrier(); workgroupBarrier();
+  if (tid == 0u) {
+    for (var us = 0u; us < nu; us++) { island_join(i32(wkey[us] & 0xffffu) - 1, i32(wkey[us] >> 16u) - 1); }
+    var pin = -1;
+${
+  C.HAS_CABLES
+    ? `    pin = i32(NB + NA);
+    for (var a = 0u; a < ROD_NA; a++) { island_join(pin, i32(NB + NA + a)); }
+`
+    : ''
+}${
+    C.ROD_REACTION
+      ? `    for (var c = 0u; c < ROD_NCLOS; c++) { island_join(pin, island_node(i32(statU[RU_CLOS + c * 4u + 3u]) - 1)); }
+`
+      : ''
+  }${
+    C.BIN_PIN_ARTS
+      ? `    if (pin < 0) { pin = i32(NB); }
+    for (var a = 0u; a < NA; a++) { island_join(pin, i32(NB + a)); }
+`
+      : ''
+  }${
+    closures
+      ? `    for (var c = 0u; c < NCLOS; c++) {
+      let m = statF[SF_CLOS + c * 6u];
+      if (m.z >= 0.0 && m.w >= 0.0) { island_join(i32(NB) + i32(m.z), i32(NB) + i32(m.w)); }
+    }
+`
+      : ''
+  }    // Cost of an island: its colors, each a barrier and a row's latency, and its rows. wmask: colors << 16 | rows, then the bin.
+    for (var us = 0u; us < nu; us++) {
+      let n = max(wkey[us] & 0xffffu, wkey[us] >> 16u);
+      if (n == 0u) { continue; }
+      let r = island_root(n - 1u); let v = wmask[r]; let w = wcol[us];
+      wmask[r] = (max(v >> 16u, w >> 16u) << 16u) | min((v & 0xffffu) + (w & 0xffffu), 0xffffu);
+    }
+    var load: array<u32, BINS>;
+    var used: array<u32, BINS>;
+    var most = 0u;
+    used[0] = ${C.HAS_CABLES ? '2u' : '1u'};
+    for (var n = 0u; n < NN; n++) {
+      if (wscan[n] != n) { continue; }
+      var cost = (wmask[n] >> 16u) * 16u + (wmask[n] & 0xffffu);
+      if (n >= NB) { cost += 8u; }  // an articulation without contacts still has joint rows
+      if (pin >= 0 && n == island_root(u32(pin))) { load[0] = cost; wmask[n] = 0u; continue; }
+      wmask[n] = (cost << 4u) | 15u;
+      most = max(most, cost);
+    }
+    // The overflow color is one serial list, so it keeps everything in one bin.
+    let whole = atomicLoad(&sched[S_CSTART + NCOL]) < atomicLoad(&sched[S_CSTART + NCOL + 1u]);
+    // The costly half first, each to the least loaded bin.
+    for (var pass_ = 0u; pass_ < 2u; pass_++) {
+      for (var n = 0u; n < NN; n++) {
+        if (wscan[n] != n || (wmask[n] & 15u) != 15u) { continue; }
+        let cost = wmask[n] >> 4u;
+        if (pass_ == 0u && cost * 2u < most) { continue; }
+        var best = 0u;
+        if (cost > 0u && !whole) { for (var b = 1u; b < BINS; b++) { if (load[b] < load[best]) { best = b; } } }
+        load[best] += cost; used[best] = max(used[best], 1u);
+        wmask[n] = best;
+      }
+    }
+    for (var b = 0u; b < BINS; b++) { atomicStore(&sched[S_BMETA + b * 2u], 0u); atomicStore(&sched[S_BMETA + b * 2u + 1u], used[b]); }
+  }
+  workgroupBarrier();
+  for (var n = tid; n < NN; n += WG) { atomicStore(&sched[S_BNODE + n], wmask[island_root(n)]); }
+  storageBarrier(); workgroupBarrier();
+  for (var us = tid; us < nu; us += WG) {
+    let n = unit_nodes(us); let m = max(n.x, n.y);
+    atomicStore(&sched[S_BUNIT + us], select(0u, atomicLoad(&sched[S_BNODE + u32(max(m, 0))]), m >= 0));
+  }
+  storageBarrier(); workgroupBarrier();
+  for (var row = tid; row < total; row += WG) {
+    let b = atomicLoad(&sched[S_BUNIT + atomicLoad(&sched[S_RUNIT + row])]);
+    atomicAdd(&sched[S_BCUR + b * (NCOL + 2u) + atomicLoad(&sched[S_PCOL + row])], 1u);
+    atomicAdd(&sched[S_BCUR + b * (NCOL + 2u) + NCOL + 1u], 1u);
+  }
+  storageBarrier(); workgroupBarrier();
+  if (tid < BINS) {
+    var acc = 0u; var ncol = 0u;
+    for (var b = 0u; b < tid; b++) { acc += atomicLoad(&sched[S_BCUR + b * (NCOL + 2u) + NCOL + 1u]); }
+    let o = tid * (NCOL + 2u);
+    // The solve reads the starts up to the last color in use, then the overflow color's (NCOL, NCOL + 1).
+    let used_c = atomicLoad(&sched[S_META + 1u]);
+    for (var c = 0u; c <= min(used_c, NCOL); c++) {
+      let n = atomicLoad(&sched[S_BCUR + o + c]);
+      atomicStore(&sched[S_BCSTART + o + c], acc);
+      atomicStore(&sched[S_BCUR + o + c], acc);
+      acc += n;
+      if (n > 0u) { ncol = c + 1u; }
+    }
+    if (used_c < NCOL) { atomicStore(&sched[S_BCSTART + o + NCOL], acc); }
+    atomicStore(&sched[S_BCSTART + o + NCOL + 1u], acc);
+    atomicStore(&sched[S_BMETA + tid * 2u], ncol);
+  }
+  storageBarrier(); workgroupBarrier();
+  if (atomicLoad(&sched[S_CSTART + NCOL]) == atomicLoad(&sched[S_CSTART + NCOL + 1u])) {
+    for (var row = tid; row < total; row += WG) {
+      let b = atomicLoad(&sched[S_BUNIT + atomicLoad(&sched[S_RUNIT + row])]);
+      let slot = atomicAdd(&sched[S_BCUR + b * (NCOL + 2u) + atomicLoad(&sched[S_PCOL + row])], 1u);
+      if (slot < MAXC) { atomicStore(&sched[S_PORD + slot], row); }
+    }
+  }
+}
+`;
+}
+
 function prepareSchedHelpersWGSL(f, C) {
   const { hasSleep } = f;
   return /* wgsl */ `
@@ -2560,6 +2706,7 @@ ${
     BODY +
     (hasSleep ? ART_MIN : '') +
     prepareSchedHelpersWGSL(f, C) +
+    ((C.BINS ?? 1) > 1 ? buildBinsWGSL(C) : '') +
     (hasSleep ? 'var<workgroup> wsleep_changed: u32;\n' : '') +
     /* wgsl */ `
 @compute @workgroup_size(PWG)
@@ -2929,7 +3076,7 @@ ${markClampAnchors(C, 'sched[S_LINKHIT + anchor - 1u]')}  storageBarrier(); work
   }
   storageBarrier(); workgroupBarrier();
   sort_overflow_color(tid, nc, total);
-}
+${(C.BINS ?? 1) > 1 ? '  build_bins(tid, nu, total);\n' : ''}}
 `;
   stages.push({ name: 'prepareSched', code: schedCode, uses: schedUses, groups: 1 });
 
