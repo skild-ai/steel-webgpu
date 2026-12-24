@@ -1389,12 +1389,7 @@ describe('tapeBufferLayout & WGSL backward kernels', () => {
     await expect(Sim.prototype.backward.call(simDirectClos, { dJointQd: [1, 0, 0, 0] })).rejects.toThrow(/direct loop closures/i);
 
     // Dense loop closures (NLOOP > 0), mimic joints, contact_hertz, drive_mode="scaled", and contact_compliance are now supported!
-    const supportedCfgs: Array<Record<string, number>> = [
-      { NLOOP: 1, NCLOS: 0, DIRECT_CLOSURE: 0 },
-      { NMIMIC: 1 },
-      { HERTZ: 1 },
-      { DRIVE_SCALED: 1 },
-    ];
+    const supportedCfgs: Array<Record<string, number>> = [{ NLOOP: 1, NCLOS: 0, DIRECT_CLOSURE: 0 }, { NMIMIC: 1 }, { HERTZ: 1 }, { DRIVE_SCALED: 1 }];
     for (const cfg of supportedCfgs) {
       const simSupported = makeMockSim(false, 0, 0, 0, 0, { NLOOP: 0, NCLOS: 0, NMIMIC: 0, ...cfg });
       const resSup = await Sim.prototype.backward.call(simSupported, { dJointQd: [1, 0, 0, 0] });
