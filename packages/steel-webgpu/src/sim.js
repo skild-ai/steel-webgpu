@@ -333,8 +333,7 @@ export class Sim {
     });
     const closPlan = directClosureRequested && loopDescs.length > 0
       ? buildClosurePlan(loopDescs, arts, {
-        rankFloor: this.opts.solver?.closure_direct_pivot_floor ?? this.opts.solver?.closure_rank_floor
-          ?? S.solver?.closure_direct_pivot_floor ?? S.solver?.closure_rank_floor,
+        rankFloor: this.opts.solver?.closure_direct_pivot_floor ?? S.solver?.closure_direct_pivot_floor,
         cfm: this.opts.solver?.cfm ?? S.solver?.cfm ?? 1e-6,
         warmStart: !!(this.opts.solver?.closure_warmstart ?? S.solver?.closure_warmstart),
       })

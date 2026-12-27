@@ -110,12 +110,21 @@ def build(demo):
     info["solver"] = {
         "substeps": defaults.substeps,
         "iterations": defaults.iterations,
-        "contact_response": defaults.contact_response,
         "enable_joint_friction": task == "crane",
         "enable_joint_velocity_limits": True,
         # Validated: same outcome, faster once the scene comes to rest.
         "enable_sleeping": task in ("crane", "plates"),
     }
+    if hasattr(defaults, "solve_mode") or hasattr(defaults, "articulated_contact_response"):
+        if getattr(defaults, "solve_mode", None) is not None:
+            info["solver"]["solve_mode"] = defaults.solve_mode
+        if getattr(defaults, "articulated_contact_response", None) is not None:
+            info["solver"]["articulated_contact_response"] = defaults.articulated_contact_response
+    elif getattr(defaults, "contact_response", None) == "propagation_colored":
+        info["solver"]["solve_mode"] = "colored"
+        info["solver"]["articulated_contact_response"] = "propagation"
+    elif getattr(defaults, "contact_response", None) is not None:
+        info["solver"]["articulated_contact_response"] = defaults.contact_response
     # Newton's examples turn friction anchors off; without their pull-back the crane task's
     # building creeps apart before the strike, so it keeps Steel's default.
     if task != "crane":
