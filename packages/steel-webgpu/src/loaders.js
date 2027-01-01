@@ -565,6 +565,7 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
   // Geoms of a body (body -1 for worldbody); visual-class or non-colliding geoms render only. With parts, each geom
   // with mass or density in compiler inertiagrouprange, colliding or not, adds its mass properties there, as in MuJoCo.
   const groups = nums(compiler.inertiagrouprange, [0, 5]), meshMass = new Map();
+  const masks = []; // per colliding geom: shape index, contype, conaffinity
   const addGeoms = async (el, body, frame, cls, parts = null) => {
     for (const g of kids(el, 'geom')) {
       const a = attrs(g, cls);
@@ -611,7 +612,7 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
         }
         continue;
       }
-      const fr = nums(a.friction, []);
+      const fr = nums(a.friction, []), shape = builder.shapes.length;
       const opts = { xform: xf, ...material, ...(fr.length ? { mu: fr[0] } : {}), ...(fr.length > 1 ? { muTorsional: fr[1] } : {}), ...(fr.length > 2 ? { muRolling: fr[2] } : {}) };
       // When inertiafromgeom="false", keep collision shapes without contributing mass or inertia.
       if (inertiaFromGeom === 'false') { delete opts.mass; opts.density = 0; }
@@ -624,6 +625,7 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
       else if (type === 'plane') builder.addShape(body, 1, [0, 0, 0], opts);
       else if (type === 'mesh') builder.addShapeConvexHull(body, { vertices: (await getMesh(a.mesh)).vertices, ...opts });
       else console.warn(`MJCF geom type ${type} skipped`);
+      if (builder.shapes.length > shape) masks.push([shape, +(a.contype ?? 1), +(a.conaffinity ?? 1)]);
     }
     // Geoms in a <frame> belong to the enclosing body, in the frame's pose and childclass; frames nest.
     for (const f of kids(el, 'frame')) await addGeoms(f, body, tmul(frame, pose(attrs(f, cls))), f.getAttribute('childclass') ?? cls, parts);
@@ -774,6 +776,12 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
     actuators.push(desc);
     if (typeof builder.addActuator === 'function') builder.addActuator(desc);
   }
+  // Two geoms collide when the contype of one shares a bit with the conaffinity of the other, as in MuJoCo.
+  masks.forEach(([i, type, affinity], n) => {
+    for (const [k, otherType, otherAffinity] of masks.slice(n + 1)) {
+      if (!(type & otherAffinity) && !(otherType & affinity)) builder.addCollisionFilter(i, k);
+    }
+  });
   // <contact><exclude body1 body2>: no collisions between the two bodies' shapes.
   for (const ex of kids(doc, 'contact').flatMap((c) => kids(c, 'exclude'))) {
     const b1 = bodies.get(ex.getAttribute('body1')), b2 = bodies.get(ex.getAttribute('body2'));
