@@ -61,6 +61,12 @@ export interface SimOptions {
    * the device allows invocations in one workgroup (256 to 1024).
    */
   solveIslands?: boolean;
+  /**
+   * Step this many independent copies of the scene in one dispatch (default 1). They share shapes, masses and solver
+   * settings, and each has its own state, targets and forces: pass a world index to the setters and `state()`. Throws
+   * with `differentiable`, cables, pinch blocks, direct loop closures and SDF meshes.
+   */
+  worlds?: number;
 }
 
 /** A body being pulled toward a world point by the mouse spring. */
@@ -111,6 +117,8 @@ export declare class Sim {
   /** Simulated seconds since the last reset. */
   readonly time: number;
   readonly frame: number;
+  /** Independent copies of the scene. */
+  readonly worlds: number;
   /** Number of bodies. */
   readonly NB: number;
   /** Per body: 0 static, 1 loose (draggable), 2 articulated or kinematic. */
@@ -131,14 +139,18 @@ export declare class Sim {
   /** Encodes and submits `frames` frames; `timestamps` records physics GPU time for `stats()`. */
   step(frames?: number, timestamps?: boolean): void;
   run(frames: number, onFrame?: (sim: Sim, frame: number) => unknown): Promise<void>;
-  setJointTarget(newtonDof: number, pos: number, vel?: number): void;
-  setJointTargets(pos: ArrayLike<number>, vel?: ArrayLike<number> | null, first?: number): void;
-  setJointForce(newtonDof: number, value: number): void;
+  /** Restart one world from the scene's initial state, or from joint coordinates and velocities in Newton's layout. */
+  resetWorld(world: number, state?: { jointQ?: ArrayLike<number>; jointQd?: ArrayLike<number> }): void;
+  setJointTarget(newtonDof: number, pos: number, vel?: number, world?: number): void;
+  setJointTargets(pos: ArrayLike<number>, vel?: ArrayLike<number> | null, first?: number, world?: number): void;
+  /** Position targets of every joint dof in every world, world after world. Velocity targets become zero. */
+  setAllJointTargets(pos: ArrayLike<number>): void;
+  setJointForce(newtonDof: number, value: number, world?: number): void;
   /** Additional joint friction limit in N or N·m. Held until changed or reset. Zero releases the brake. */
-  setJointBrake(newtonDof: number, effort: number): void;
-  setBodyWrench(body: number, force: ArrayLike<number>, torque: ArrayLike<number>): void;
-  setBodyPose(body: number, com: ArrayLike<number>, quat: ArrayLike<number>): void;
-  setBodyTwist(body: number, twist: ArrayLike<number>): void;
+  setJointBrake(newtonDof: number, effort: number, world?: number): void;
+  setBodyWrench(body: number, force: ArrayLike<number>, torque: ArrayLike<number>, world?: number): void;
+  setBodyPose(body: number, com: ArrayLike<number>, quat: ArrayLike<number>, world?: number): void;
+  setBodyTwist(body: number, twist: ArrayLike<number>, world?: number): void;
   /** Activate or deactivate a single free body at runtime without rebuilding pipelines or resizing buffers. Throws on articulated links or cable segments. */
   setBodyActive(body: number, active: boolean): void;
   /** Activate or deactivate a single packed articulation (`0 <= artIdx < NA`, excluding standalone free bodies; use `setBodyActive` for standalone free bodies) at runtime. */
@@ -170,8 +182,10 @@ export declare class Sim {
     dTargetQ: Float32Array;
     dTargetQd: Float32Array;
   }>;
-  state(): Promise<SimState>;
-  read(name: string, bytes: number, offset?: number): Promise<ArrayBuffer>;
+  state(world?: number): Promise<SimState>;
+  /** Joint coordinates and velocities of every world, world after world. Needs every joint in an articulation. */
+  jointStates(): Promise<{ jointQ: Float32Array; jointQd: Float32Array }>;
+  read(name: string, bytes: number, offset?: number, worlds?: number): Promise<ArrayBuffer>;
   poses(): Promise<Float32Array>;
   /** Pose readback through a small staging-buffer pool; resolves with a copy. */
   readPosesPooled(): Promise<Float32Array>;

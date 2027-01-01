@@ -143,6 +143,8 @@ export interface BodyOptions {
 
 export type D6Axis = Vec3 | ({ axis: Vec3 } & DofOptions);
 
+/** The transform a joint's coordinates give between its parent and child frames. The first `linear` axes slide. */
+export declare function jointTransform(type: number, axes: number[][], linear: number, q: ArrayLike<number>): number[];
 /** Builds a scene in code, the way Newton's ModelBuilder does; `finalize()` returns a scene for `Sim`. */
 export declare class SceneBuilder {
   constructor(options?: { gravity?: Vec3; fps?: number; boundMass?: number; boundInertia?: number });

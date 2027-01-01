@@ -88,8 +88,22 @@ fn rank_merge(@builtin(global_invocation_id) gid: vec3u) {
   );
 }
 
-// Indirect dispatch size for the narrowphase.
-export function argsWGSL(C) {
+// Indirect dispatch size for the narrowphase: the pair count of the world with the most pairs.
+export function argsWGSL(C, worlds = 1) {
+  if (worlds > 1) {
+    return (
+      HEADER(C, ['counters', 'indirect']) +
+      /* wgsl */ `
+@compute @workgroup_size(1)
+fn main() {
+  var most = 0u;
+  for (var w = 0u; w < ${worlds}u; w++) { most = max(most, min(atomicLoad(&counters[w * 16u]), MAXP)); }
+  indirect[0] = most;
+  indirect[1] = 1u; indirect[2] = ${worlds}u;
+}
+`
+    );
+  }
   return (
     HEADER(C, ['counters', 'indirect']) +
     /* wgsl */ `

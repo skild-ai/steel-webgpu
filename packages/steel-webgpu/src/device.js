@@ -19,6 +19,7 @@ export async function initDevice() {
       maxComputeInvocationsPerWorkgroup: Math.min(1024, L.maxComputeInvocationsPerWorkgroup),
       maxComputeWorkgroupSizeX: Math.min(1024, L.maxComputeWorkgroupSizeX),
       maxStorageBufferBindingSize: L.maxStorageBufferBindingSize,
+      maxBufferSize: L.maxBufferSize,
     },
   });
   device.lost.then((i) => { if (i.reason !== 'destroyed') console.error('device lost', i.message); });

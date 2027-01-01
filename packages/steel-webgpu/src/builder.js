@@ -43,8 +43,8 @@ function qaxis(axis, angle) {
   const n = norm(axis), s = Math.sin(angle / 2) / n;
   return [axis[0] * s, axis[1] * s, axis[2] * s, Math.cos(angle / 2)];
 }
-const tmul = (a, b) => [...add(a.slice(0, 3), qrot(a.slice(3), b.slice(0, 3))), ...qmul(a.slice(3), b.slice(3))];
-function tinv(t) {
+export const tmul = (a, b) => [...add(a.slice(0, 3), qrot(a.slice(3), b.slice(0, 3))), ...qmul(a.slice(3), b.slice(3))];
+export function tinv(t) {
   const qi = qconj(t.slice(3));
   return [...scale(qrot(qi, t.slice(0, 3)), -1), ...qi];
 }
@@ -432,6 +432,24 @@ function massProps(type, s, hull, mesh) {
   return { m, c: add(c, o), I };
 }
 
+// The transform a joint's coordinates `q` give between its parent and child frames. The first `linear` axes slide.
+export function jointTransform(type, axes, linear, q) {
+  if (type === JT.REVOLUTE) return [0, 0, 0, ...qaxis(axes[0], q[0])];
+  if (type === JT.PRISMATIC) return [...scale(axes[0], q[0] / norm(axes[0])), 0, 0, 0, 1];
+  if (type === JT.BALL) return [0, 0, 0, ...q];
+  if (type === JT.DISTANCE || type === JT.FREE) return [...q];
+  if (type !== JT.D6) return IDENTITY;
+  // Newton: translations along the linear axes, then rotations q2 q1 q0 about axes carried
+  // through the rotations before them.
+  let p = [0, 0, 0], r = [0, 0, 0, 1];
+  for (let a = 0; a < linear; a++) p = add(p, scale(axes[a], q[a]));
+  for (let a = linear; a < axes.length; a++) {
+    const ax = qrot(r, scale(axes[a], 1 / norm(axes[a])));
+    r = qmul(qaxis(ax, q[a]), r);
+  }
+  return [...p, ...r];
+}
+
 // --- builder ---------------------------------------------------------------------------------
 export class SceneBuilder {
   constructor({ gravity = [0, 0, -9.81], fps = 60, boundMass = 0, boundInertia = 0 } = {}) {
@@ -781,23 +799,7 @@ export class SceneBuilder {
       if (art[idx] < 0) return;
       const j = jointAt(k);
       if (j.type === JT.FREE) return;
-      const qs = J.q_start[idx];
-      let T = IDENTITY;
-      if (j.type === JT.REVOLUTE) T = [0, 0, 0, ...qaxis(j.axes[0], J.q[qs])];
-      else if (j.type === JT.PRISMATIC) T = [...scale(j.axes[0], J.q[qs] / norm(j.axes[0])), 0, 0, 0, 1];
-      else if (j.type === JT.BALL) T = [0, 0, 0, ...J.q.slice(qs, qs + 4)];
-      else if (j.type === JT.DISTANCE) T = [...J.q.slice(qs, qs + 7)];
-      else if (j.type === JT.D6) {
-        // Newton: translations along the linear axes, then rotations q2 q1 q0 about axes carried
-        // through the rotations before them.
-        let p = [0, 0, 0], r = [0, 0, 0, 1];
-        for (let a = 0; a < j.linear; a++) p = add(p, scale(j.axes[a], J.q[qs + a]));
-        for (let a = j.linear; a < j.axes.length; a++) {
-          const ax = qrot(r, scale(j.axes[a], 1 / norm(j.axes[a])));
-          r = qmul(qaxis(ax, J.q[qs + a]), r);
-        }
-        T = [...p, ...r];
-      }
+      const T = jointTransform(j.type, j.axes, j.linear, J.q.slice(J.q_start[idx], J.q_start[idx + 1]));
       const Xwp = j.parent >= 0 ? pose[j.parent] : IDENTITY;
       pose[j.child] = tmul(tmul(tmul(Xwp, j.Xp), T), tinv(j.Xc));
     });

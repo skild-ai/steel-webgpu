@@ -6,7 +6,8 @@ import {
   rodTreeForwardWGSL, rodTreeFactorWGSL, rodTreeIntegrateWGSL, rodTreeSolveHooksWGSL, rodTreeBackwardABAWGSL,
   tapeCaptureWGSL, backwardAdjointWGSL,
 } from './wgsl.js';
-import { computePrincipalInertia } from './builder.js';
+import { computePrincipalInertia, jointTransform, tinv, tmul } from './builder.js';
+import { elementBytes, worldsWGSL } from './wgsl/worlds.js';
 import { cookBrickSparseMeshSDF, loadPreCookedMeshSDF, sampleBrickSparseSDF, buildHullVertexAdjacency } from './sdf.js';
 import { buildClosurePlan, solveClosureBlockCPU, shouldVetoClosureSleep } from './closure.js';
 import { validatePinchBlockConfig, pinchBufferLayout, detectPinchBlocksCPU, solvePinchBlockAPGCPU } from './pinch.js';
@@ -29,6 +30,8 @@ const LB = 268;
 const L_V = 147;  // link record: spatial velocity (artwgsl.js)
 const MAX_SUBSTEPS = 32;
 const PIPELINES = new WeakMap();  // device -> compiled kernels by source
+// Buffers that describe the scene, the same for every world.
+const SHARED_BUFFERS = new Set(['statF', 'statU']);
 // Workgroups of the solve with solveIslands: about the GPU cores of a phone or laptop.
 const SOLVE_BINS = 8;
 
@@ -125,6 +128,8 @@ export class Sim {
     // An option passed as undefined keeps the scene's value.
     const given = Object.fromEntries(Object.entries(opts).filter(([, v]) => v !== undefined));
     this.opts = { substeps: scene.json.substeps, iterations: scene.json.iterations, ...given };
+    this.worlds = this.opts.worlds ?? 1;
+    if (!Number.isInteger(this.worlds) || this.worlds < 1) throw new Error(`worlds must be a whole number, at least 1 (got ${this.worlds})`);
     if (this.opts.substeps > MAX_SUBSTEPS) throw new Error(`at most ${MAX_SUBSTEPS} substeps`);
     this.build();
   }
@@ -982,8 +987,14 @@ export class Sim {
     const rodChunk2Lvl = 0;
     const rodPropInt = Math.max(1, Math.floor(SV.propagation_interval ?? 1));
     const rodSplitSame = SV.propagation_split_same_articulation_rows !== false ? 1 : 0;
+    if (this.worlds > 1) {
+      const blocked = Object.entries({
+        differentiable: diffOn, cables: hasCables, 'pinch blocks': pinchActive, 'direct loop closures': directClosureOn, 'SDF meshes': NSDF > 0,
+      }).filter(([, on]) => on).map(([name]) => name);
+      if (blocked.length) throw new Error(`worlds > 1 does not support ${blocked.join(', ')}`);
+    }
     this.C = {
-      TGT_HELD: S.targets_held ? 1 : 0, NEST: nest ? 1 : 0, MO, NB, NBP, NBP2: NBP * 2, NCOLW: ncolw, NCOL: ncolw * 32, NBATCH, RH, NS, NA, NAP: Math.max(NA, 1), NL, ND, NDP: Math.max(ND, 1),
+      ...(this.worlds > 1 && { WORLDS: this.worlds }), TGT_HELD: S.targets_held ? 1 : 0, NEST: nest ? 1 : 0, MO, NB, NBP, NBP2: NBP * 2, NCOLW: ncolw, NCOL: ncolw * 32, NBATCH, RH, NS, NA, NAP: Math.max(NA, 1), NL, ND, NDP: Math.max(ND, 1),
       NLOOP: loops.length, NMIMIC: mimics.length, CTRL_KIND: ctrlKind, CTRL_A: ctrlA, CTRL_B: ctrlB,
       NLP: Math.max(NL, 1), NDA, JDIM: 3 * NDA, MAXDENSE, DDIFF, DHDR, DPS, DIFF_TAPE: diffOn ? 1 : 0, MAXP, MAXC, MAXU, UH, WH, ROWS, PO, FMO, FMODE: fmode, PATCH: anchorBeta > 0 ? 1 : 0, F_ANCHOR_BETA: anchorBeta,
       EXTRA: anchorBeta > 0 || SV.contact_friction_shared_anchor ? 1 : 0, SHARED: SV.contact_shared_anchor ? 1 : 0, FSHARED: SV.contact_friction_shared_anchor ? 1 : 0,
@@ -1064,8 +1075,13 @@ export class Sim {
     this.rodTree = rodTree;
 
     const dev = this.device;
-    const mk = (name, size, data) => {
-      const b = dev.createBuffer({ label: name, size: Math.max(16, Math.ceil(size / 16) * 16), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
+    // Every world has its own range of each writable buffer; the scene's constants are shared.
+    const worlds = this.worlds;
+    this.worldBytes = {};
+    const mk = (name, bytes, data) => {
+      const own = Math.max(16, Math.ceil(bytes / 16) * 16);
+      this.worldBytes[name] = own;
+      const b = dev.createBuffer({ label: name, size: SHARED_BUFFERS.has(name) ? own : own * worlds, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
       if (data) dev.queue.writeBuffer(b, 0, data);
       return b;
     };
@@ -1119,6 +1135,8 @@ export class Sim {
     this.reset();
 
     // Pipelines.
+    const forWorlds = (code, uses, bufferOf = (u) => u) => worlds === 1 ? code
+      : worldsWGSL(code, Object.fromEntries(uses.filter((u) => !SHARED_BUFFERS.has(u)).map((u) => [u, this.worldBytes[bufferOf(u)] / elementBytes(u)])));
     const kernels = {
       shapes: [shapesWGSL, sweepVel ? ['statF', 'statU', 'poses', 'vel'] : ['statF', 'statU', 'poses']],
       broad: [broadWGSL, sweepVel ? ['statF', 'statU', 'poses', 'vel', 'counters', 'pairs'] : ['statF', 'statU', 'poses', 'counters', 'pairs']],
@@ -1159,7 +1177,7 @@ export class Sim {
     this.pipes = {};
     const pending = [];
     for (const [name, [gen, uses, entryPoint = 'main']] of Object.entries(kernels)) {
-      const code = gen(this.C);
+      const code = name === 'args' ? gen(this.C, worlds) : forWorlds(gen(this.C), uses, (u) => (name === 'narrow' && u === 'contacts' ? 'craw' : u));
       const key = `${name}:${entryPoint}\n${code}`;
       let entry = cache.get(key);
       if (!entry) {
@@ -1257,7 +1275,8 @@ export class Sim {
     }
     // Parallel-compiled multi-module compute stages (prepare split + solve split).
     for (const [name, stageSpecs] of Object.entries(multiStageKernels)) {
-      const stages = stageSpecs.map((spec) => {
+      const stages = stageSpecs.map((source) => {
+        const spec = { ...source, code: forWorlds(source.code, source.uses) };
         const ep = spec.entryPoint ?? 'main';
         const key = `${spec.name}:${ep}\n${spec.code}`;
         let entry = cache.get(key);
@@ -1409,15 +1428,24 @@ export class Sim {
     }
   }
 
+  // Byte offset of a world's range of a buffer.
+  _at(name, world = 0) {
+    if (world === 0) return 0;
+    if (!(Number.isInteger(world) && world > 0 && world < this.worlds)) throw new RangeError(`world ${world} out of range [0, ${this.worlds})`);
+    return world * this.worldBytes[name];
+  }
+
   reset() {
     const q = this.device.queue;
-    q.writeBuffer(this.buffers.poses, 0, this.initial.bodyPose);
-    q.writeBuffer(this.buffers.vel, 0, this.initial.bodyVel);
-    q.writeBuffer(this.buffers.art, 0, this.initial.art);
+    for (let w = 0; w < this.worlds; w++) {
+      q.writeBuffer(this.buffers.poses, this._at('poses', w), this.initial.bodyPose);
+      q.writeBuffer(this.buffers.vel, this._at('vel', w), this.initial.bodyVel);
+      q.writeBuffer(this.buffers.art, this._at('art', w), this.initial.art);
+    }
     q.writeBuffer(this.buffers.warm, 0, new Uint32Array(this.buffers.warm.size / 4));
     q.writeBuffer(this.buffers.sched, 0, new Uint32Array(this.buffers.sched.size / 4));
-    q.writeBuffer(this.buffers.counters, 0, new Uint32Array(16));
-    q.writeBuffer(this.buffers.stats, 0, new Uint32Array(16));
+    q.writeBuffer(this.buffers.counters, 0, new Uint32Array(this.buffers.counters.size / 4));
+    q.writeBuffer(this.buffers.stats, 0, new Uint32Array(this.buffers.stats.size / 4));
     if (this.pinchActive) {
       q.writeBuffer(this.buffers.pinchU, 0, new Uint32Array(this.buffers.pinchU.size / 4));
       q.writeBuffer(this.buffers.pinchF, 0, new Float32Array(this.buffers.pinchF.size / 4));
@@ -1476,7 +1504,7 @@ export class Sim {
       for (const st of p.stages) {
         if (st.group) pass.setBindGroup(0, st.group);
         pass.setPipeline(st.pipeline);
-        pass.dispatchWorkgroups(st.groups);
+        pass.dispatchWorkgroups(st.groups, 1, this.worlds);
       }
       return;
     }
@@ -1484,16 +1512,17 @@ export class Sim {
     pass.setBindGroup(0, p.group);
     pass.setBindGroup(1, paramGroup);
     const C = this.C;
-    if (name === 'shapes') pass.dispatchWorkgroups(Math.ceil(C.NS / 64));
-    else if (name === 'broad') pass.dispatchWorkgroups(Math.ceil(C.NS / 16), Math.ceil(C.NS / 16));
+    if (name === 'shapes') pass.dispatchWorkgroups(Math.ceil(C.NS / 64), 1, this.worlds);
+    else if (name === 'broad') pass.dispatchWorkgroups(Math.ceil(C.NS / 16), Math.ceil(C.NS / 16), this.worlds);
     else if (name === 'narrow') pass.dispatchWorkgroupsIndirect(this.buffers.indirect, 0);
     else if (name === 'narrowSdf') pass.dispatchWorkgroups(SDF_CHUNKS);
     else if (name === 'narrowSdfFlush') pass.dispatchWorkgroups(1);
-    else if (name === 'contactStore' || name === 'contactUpdate') pass.dispatchWorkgroups(Math.ceil(C.MAXC / 64));
+    else if (name === 'contactStore' || name === 'contactUpdate') pass.dispatchWorkgroups(Math.ceil(C.MAXC / 64), 1, this.worlds);
     else if (name === 'closureBuild' || name === 'closureSolve') pass.dispatchWorkgroups(C.NCLOS_BLOCKS);
     else if (name === 'rodTreeForward' || name === 'rodTreeIntegrate') pass.dispatchWorkgroups(Math.ceil(C.ROD_NA / 64));
     else if (name === 'rodTreeFactor') pass.dispatchWorkgroups(Math.ceil(C.ROD_NA / 10));
-    else pass.dispatchWorkgroups(1);
+    else if (name === 'args') pass.dispatchWorkgroups(1);
+    else pass.dispatchWorkgroups(1, 1, this.worlds);
   }
 
   // Dispatch every stage of a multi-stage kernel (prepare / solve) except `skip`.
@@ -1506,7 +1535,7 @@ export class Sim {
       if (st.name === skip) continue;
       if (st.group) pass.setBindGroup(0, st.group);
       pass.setPipeline(st.pipeline);
-      pass.dispatchWorkgroups(st.groups);
+      pass.dispatchWorkgroups(st.groups, 1, this.worlds);
     }
   }
 
@@ -1664,29 +1693,93 @@ export class Sim {
 
   // Position and velocity target of a Newton joint dof (Control.joint_target_pos / joint_target_vel),
   // held until changed. Replaces the scene's recorded target trajectory from then on.
-  setJointTarget(newtonDof, pos, vel = 0) {
+  setJointTarget(newtonDof, pos, vel = 0, world = 0) {
     const d = this.dofMap.get(newtonDof);
     if (d === undefined) throw new Error(`dof ${newtonDof} is not simulated as an articulation dof`);
-    const A = this.layout.A;
+    const A = this.layout.A, at = this._at('art', world);
     this.userTargets = true;
-    this.device.queue.writeBuffer(this.buffers.art, (A.A_TGT + d) * 4, new Float32Array([pos]));
-    this.device.queue.writeBuffer(this.buffers.art, (A.A_TGTV + d) * 4, new Float32Array([vel]));
+    this.device.queue.writeBuffer(this.buffers.art, at + (A.A_TGT + d) * 4, new Float32Array([pos]));
+    this.device.queue.writeBuffer(this.buffers.art, at + (A.A_TGTV + d) * 4, new Float32Array([vel]));
   }
 
   // Targets for consecutive Newton dofs from `first` (a policy's action vector).
-  setJointTargets(pos, vel = null, first = 0) {
-    for (let k = 0; k < pos.length; k++) this.setJointTarget(first + k, pos[k], vel ? vel[k] : 0);
+  setJointTargets(pos, vel = null, first = 0, world = 0) {
+    for (let k = 0; k < pos.length; k++) this.setJointTarget(first + k, pos[k], vel ? vel[k] : 0, world);
+  }
+
+  // Position targets of every joint dof in every world, world after world, with zero velocity targets.
+  setAllJointTargets(pos) {
+    const n = this.scene.json.joints.qd_start.at(-1), A = this.layout.A;
+    if (pos.length !== n * this.worlds) throw new RangeError(`setAllJointTargets expects ${this.worlds} x ${n} targets, got ${pos.length}`);
+    this.userTargets = true;
+    // A_TGTV follows A_TGT, so one write covers both.
+    const row = new Float32Array(A.A_TGTV - A.A_TGT + this.ND);
+    for (let w = 0; w < this.worlds; w++) {
+      for (const [nd, d] of this.dofMap) row[d] = pos[w * n + nd];
+      this.device.queue.writeBuffer(this.buffers.art, this._at('art', w) + A.A_TGT * 4, row);
+    }
+  }
+
+  // Restart one world, from the scene's initial state or from Newton joint coordinates and velocities.
+  resetWorld(world, { jointQ, jointQd } = {}) {
+    const S = this.scene.json, J = S.joints, A = this.layout.A, q = this.device.queue;
+    const pose = this.initial.bodyPose.slice(), vel = this.initial.bodyVel.slice(), art = this.initial.art.slice();
+    if (jointQ) {
+      for (const [nq, k] of this.qMap) art[A.A_Q + k] = jointQ[nq];
+      // Place the bodies too: contact detection runs before the articulation update.
+      const at = S.bodies.q.map((x) => [...x]);
+      for (let j = 0; j < J.type.length; j++) {
+        if (J.type[j] !== JT.FREE && !this.links.some((l) => l.joint === j)) continue;
+        const local = jointTransform(J.type[j], J.axis.slice(J.qd_start[j], J.qd_start[j + 1]), J.dof_dim[j][0], Array.from(jointQ.slice(J.q_start[j], J.q_start[j + 1])));
+        const parent = J.parent[j] >= 0 ? at[J.parent[j]] : [0, 0, 0, 0, 0, 0, 1];
+        at[J.child[j]] = tmul(tmul(tmul(parent, J.X_p[j]), local), tinv(J.X_c[j]));
+      }
+      at.forEach((x, b) => {
+        const rot = x.slice(3), c = quatRotate(rot, S.bodies.com[b]);
+        pose.set([x[0] + c[0], x[1] + c[1], x[2] + c[2], 0, ...rot], b * 8);
+      });
+    }
+    if (jointQd) {
+      for (const [nd, d] of this.dofMap) art[A.A_QD + d] = jointQd[nd];
+      J.type.forEach((t, j) => {
+        const o = J.qd_start[j];
+        if (t === JT.FREE && !this.dofMap.has(o)) vel.set([jointQd[o], jointQd[o + 1], jointQd[o + 2], 0, jointQd[o + 3], jointQd[o + 4], jointQd[o + 5], 0], J.child[j] * 8);
+      });
+    }
+    const enc = this.device.createCommandEncoder();
+    for (const name of ['warm', 'sched', 'counters']) enc.clearBuffer(this.buffers[name], this._at(name, world), this.worldBytes[name]);
+    q.submit([enc.finish()]);
+    // Detect contacts again before reusing any.
+    q.writeBuffer(this.buffers.sched, this._at('sched', world) + (this.layout.Sd.S_META + 8) * 4, new Uint32Array([1]));
+    q.writeBuffer(this.buffers.poses, this._at('poses', world), pose);
+    q.writeBuffer(this.buffers.vel, this._at('vel', world), vel);
+    q.writeBuffer(this.buffers.art, this._at('art', world), art);
+    this.lastMass = null;
+  }
+
+  // Joint coordinates and velocities of every world, world after world, from one readback.
+  async jointStates() {
+    const J = this.scene.json.joints, A = this.layout.A, nq = J.q_start.at(-1), nd = J.qd_start.at(-1), size = (A.A_QD - A.A_Q + this.ND) * 4;
+    if (this.qMap.size !== nq) throw new Error('jointStates needs every joint in an articulation; read free bodies with state(world)');
+    const data = new Float32Array(await this.read('art', size, A.A_Q * 4, this.worlds));
+    const jointQ = new Float32Array(this.worlds * nq), jointQd = new Float32Array(this.worlds * nd);
+    for (let w = 0; w < this.worlds; w++) {
+      const o = (w * size) / 4;
+      for (const [k, i] of this.qMap) jointQ[w * nq + k] = data[o + i];
+      for (const [k, i] of this.dofMap) jointQd[w * nd + k] = data[o + A.A_QD - A.A_Q + i];
+    }
+    return { jointQ, jointQd };
   }
 
   // Newton State: bodyQ (body origin position, quaternion x y z w; 7 per body), bodyQd (COM linear
   // and angular velocity, world frame; 6 per body), jointQ and jointQd in Newton's joint layout.
-  async state() {
+  async state(world = 0) {
     const S = this.scene.json, J = S.joints, NB = this.NB, A = this.layout.A;
     const [pose, vel, art, link] = await Promise.all([
-      this.read('poses', NB * 32),
-      this.read('vel', NB * 32),
-      this.read('art', (this.ND + A.A_QD - A.A_Q) * 4, A.A_Q * 4),
-      this.read('art', Math.max(this.NL, 1) * LB * 4, A.A_LINK * 4),
+      this.read('poses', NB * 32, this._at('poses', world)),
+      this.read('vel', NB * 32, this._at('vel', world)),
+      this.read('art', (this.ND + A.A_QD - A.A_Q) * 4, this._at('art', world) + A.A_Q * 4),
+      this.read('art', Math.max(this.NL, 1) * LB * 4, this._at('art', world) + A.A_LINK * 4),
     ]).then((r) => r.map((b) => new Float32Array(b)));
     // Articulated links keep their COM twist in the link record (angular, then linear).
     for (let l = 0; l < this.NL; l++) {
@@ -1714,15 +1807,15 @@ export class Sim {
   }
 
   // Generalized force on a Newton joint dof (Control.joint_f), held until changed.
-  setJointForce(newtonDof, value) {
+  setJointForce(newtonDof, value, world = 0) {
     const d = this.dofMap.get(newtonDof);
     if (d === undefined) throw new Error(`dof ${newtonDof} is not simulated as an articulation dof`);
-    this.device.queue.writeBuffer(this.buffers.art, (this.layout.A.A_JF + d) * 4, new Float32Array([value]));
+    this.device.queue.writeBuffer(this.buffers.art, this._at('art', world) + (this.layout.A.A_JF + d) * 4, new Float32Array([value]));
   }
 
   // Additional dry friction on a scalar joint, in N·m or N. The solver
   // chooses the sign and the impulse needed to stop, up to effort * dt.
-  setJointBrake(newtonDof, effort) {
+  setJointBrake(newtonDof, effort, world = 0) {
     const base = this.layout.A.A_BRAKE;
     if (base === undefined) throw new Error('setJointBrake needs jointBrakes enabled on an articulated simulation');
     const d = this.dofMap.get(newtonDof);
@@ -1730,24 +1823,24 @@ export class Sim {
       throw new Error(`dof ${newtonDof} is not a scalar articulation dof`);
     }
     if (!(effort >= 0) || !Number.isFinite(Math.fround(effort))) throw new RangeError('Brake effort must be finite and nonnegative');
-    this.device.queue.writeBuffer(this.buffers.art, (base + d) * 4, new Float32Array([effort]));
+    this.device.queue.writeBuffer(this.buffers.art, this._at('art', world) + (base + d) * 4, new Float32Array([effort]));
   }
 
   // Applied wrench at a body's COM, world frame (State.body_f), held until changed.
-  setBodyWrench(body, force, torque) {
-    this.device.queue.writeBuffer(this.buffers.art, (this.layout.A.A_BF + body * 8) * 4, new Float32Array([...force, 0, ...torque, 0]));
+  setBodyWrench(body, force, torque, world = 0) {
+    this.device.queue.writeBuffer(this.buffers.art, this._at('art', world) + (this.layout.A.A_BF + body * 8) * 4, new Float32Array([...force, 0, ...torque, 0]));
   }
 
   // Place a free (e.g. kinematic) body: COM position and orientation quaternion (x, y, z, w), world frame.
-  setBodyPose(body, com, quat) {
-    this.device.queue.writeBuffer(this.buffers.poses, (this.layout.P.P_BODY + body * 2) * 16, new Float32Array([...com, 0, ...quat]));
+  setBodyPose(body, com, quat, world = 0) {
+    this.device.queue.writeBuffer(this.buffers.poses, this._at('poses', world) + (this.layout.P.P_BODY + body * 2) * 16, new Float32Array([...com, 0, ...quat]));
   }
 
   // Prescribe a free (e.g. kinematic) body's twist: COM linear velocity and angular velocity, world frame.
-  setBodyTwist(body, twist) {
-    this.device.queue.writeBuffer(this.buffers.vel, body * 32, new Float32Array([twist[0], twist[1], twist[2], 0, twist[3], twist[4], twist[5], 0]));
+  setBodyTwist(body, twist, world = 0) {
+    this.device.queue.writeBuffer(this.buffers.vel, this._at('vel', world) + body * 32, new Float32Array([twist[0], twist[1], twist[2], 0, twist[3], twist[4], twist[5], 0]));
     // A sleeping body ignores its velocity, so restart its rest timer.
-    if (this.bodyKind[body] === 1) this.device.queue.writeBuffer(this.buffers.art, (this.layout.A.A_SLP + body * 4) * 4, new Float32Array(2));
+    if (this.bodyKind[body] === 1) this.device.queue.writeBuffer(this.buffers.art, this._at('art', world) + (this.layout.A.A_SLP + body * 4) * 4, new Float32Array(2));
   }
 
   _clearWarmStart() {
@@ -1761,6 +1854,13 @@ export class Sim {
       }
     }
     this.device.queue.writeBuffer(this.buffers.warm, 0, new Uint32Array(this.buffers.warm.size / 4));
+  }
+
+  // Restart a node's rest timer in every world.
+  _wake(node) {
+    for (let w = 0; w < (this.worlds ?? 1); w++) {
+      this.device.queue.writeBuffer(this.buffers.art, this._at('art', w) + (this.layout.A.A_SLP + node * 4) * 4, new Float32Array([0, 0]));
+    }
   }
 
   _applyBodyActivity(updates) {
@@ -1788,11 +1888,9 @@ export class Sim {
     this.massEpoch++;
     // Force contact reschedule on the next prepare when collisionInterval > 1 (#34).
     if (this.buffers?.sched && this.layout?.Sd?.S_META !== undefined) {
-      this.device.queue.writeBuffer(this.buffers.sched, (this.layout.Sd.S_META + 8) * 4, new Uint32Array([1]));
+      for (let w = 0; w < (this.worlds ?? 1); w++) this.device.queue.writeBuffer(this.buffers.sched, this._at('sched', w) + (this.layout.Sd.S_META + 8) * 4, new Uint32Array([1]));
     }
-    for (const node of sleepNodes) {
-      this.device.queue.writeBuffer(this.buffers.art, (this.layout.A.A_SLP + node * 4) * 4, new Float32Array([0, 0]));
-    }
+    for (const node of sleepNodes) this._wake(node);
     // Clear warm-start table at most once per call so reactivated bodies do not inherit stale anchors/impulses.
     this._clearWarmStart();
   }
@@ -1947,7 +2045,7 @@ export class Sim {
       const kind = this.bodyKind[body];
       const node = kind === 1 ? body : kind === 2 || kind === 3 ? this.NB + Math.round(this.statF[o + 2]) : -1;
       if (node >= 0) {
-        this.device.queue.writeBuffer(this.buffers.art, (this.layout.A.A_SLP + node * 4) * 4, new Float32Array([0, 0]));
+        this._wake(node);
       }
     }
     return props;
@@ -2127,14 +2225,15 @@ export class Sim {
   }
 
   // Staging buffers are pooled by size: stats and state are read several times a second.
-  async read(name, bytes, offset = 0) {
-    const dev = this.device;
+  // With `worlds`, the same range of the first `worlds` worlds, one after another.
+  async read(name, bytes, offset = 0, worlds = 1) {
+    const dev = this.device, total = bytes * worlds;
     this.readPool ??= new Map();
-    const pool = this.readPool.get(bytes) ?? [];
-    this.readPool.set(bytes, pool);
-    const st = pool.pop() ?? dev.createBuffer({ size: bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    const pool = this.readPool.get(total) ?? [];
+    this.readPool.set(total, pool);
+    const st = pool.pop() ?? dev.createBuffer({ size: total, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
     const enc = dev.createCommandEncoder();
-    enc.copyBufferToBuffer(name === 'query' ? this.queryBuf : this.buffers[name], offset, st, 0, bytes);
+    for (let w = 0; w < worlds; w++) enc.copyBufferToBuffer(name === 'query' ? this.queryBuf : this.buffers[name], offset + w * (this.worldBytes?.[name] ?? 0), st, w * bytes, bytes);
     dev.queue.submit([enc.finish()]);
     await st.mapAsync(GPUMapMode.READ);
     const out = st.getMappedRange().slice(0);
@@ -2162,7 +2261,9 @@ export class Sim {
   }
 
   async stats() {
-    const s = new Uint32Array(await this.read('stats', 64));
+    const all = new Uint32Array(await this.read('stats', 64, 0, this.worlds));
+    // Per counter, the world with the most.
+    const s = Array.from({ length: 16 }, (_, k) => { let most = 0; for (let w = 0; w < this.worlds; w++) most = Math.max(most, all[w * 16 + k]); return most; });
     const C = this.C;
     const out = { maxContacts: s[1], maxColors: s[2], maxUnits: s[3], maxPairs: s[4], contacts: s[5], colors: s[6], maxDense: s[7], asleep: s[8] };
     // Buffers that filled up at some point; their excess pairs, contacts, units or dense rows were dropped.

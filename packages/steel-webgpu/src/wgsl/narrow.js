@@ -1192,9 +1192,16 @@ fn mpr_generic(sa: u32, sb: u32, ha: u32, hb: u32, pa: vec3f, qa: vec4f, rBA: ve
     : ''
 }
 ${sdfWGSL(C)}
-@compute @workgroup_size(${C.HAS_SDF ? 64 : 32})
+${C.WORLDS > 1 ? 'var<workgroup> wlive: u32;\n' : ''}@compute @workgroup_size(${C.HAS_SDF ? 64 : 32})
 fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) lane: u32) {
-  narrow_pair(wid.x, lane);
+${
+  C.WORLDS > 1
+    ? `  // The dispatch covers the world with the most pairs.
+  if (lane == 0u) { wlive = select(0u, 1u, wid.x < min(atomicLoad(&counters[0]), MAXP)); }
+  if (workgroupUniformLoad(&wlive) == 0u) { return; }
+`
+    : ''
+}  narrow_pair(wid.x, lane);
 ${
   hasHulls
     ? `  if (job.on) {

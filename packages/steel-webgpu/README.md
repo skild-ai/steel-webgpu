@@ -68,6 +68,23 @@ once per frame by default, so pass `collisionInterval: 'frame'` to match it.
 
 `@skild-ai/steel-webgpu/device` holds the viewer helpers (`metric`, `binCount` and the query-flag readers).
 
+### Many copies of one scene
+
+Pass `{ worlds: n }` to `Sim.create` to step `n` independent copies of the scene in one dispatch, for example to train a
+policy. The copies share shapes, masses and solver settings; each has its own state, targets and forces.
+
+```ts
+const sim = await Sim.create(device, scene, { worlds: 128 });
+sim.setJointTarget(3, 0.5, 0, 17); // dof 3 of world 17
+sim.step();
+const { jointQ, jointQd } = await sim.jointStates(); // every world, one readback
+sim.resetWorld(17); // back to the scene's start, or to { jointQ, jointQd }
+```
+
+`state(world)`, `setAllJointTargets`, `setJointForce`, `setBodyWrench`, `setBodyPose` and `setBodyTwist` work per world.
+`poses()`, the three.js view and picking follow world 0. Body activation and mass changes apply to every world. Memory
+grows with `n`. `Sim.create` throws with `differentiable`, cables, pinch blocks, direct loop closures and SDF meshes.
+
 ### Sleeping
 
 `enable_sleeping` in the scene's solver settings rests islands that stay still. By default an articulation with a
