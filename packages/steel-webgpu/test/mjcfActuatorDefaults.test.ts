@@ -52,3 +52,49 @@ describe('MJCF actuator defaults are shared by all actuator elements', () => {
     expect(asGeneral.kd).toBeCloseTo(asPosition.kd, 12);
   });
 });
+
+// Loads the same arm in radians and returns what the actuator controls. Expected values are MuJoCo 4.2's actuator_gear,
+// actuator_ctrlrange and actuator_ctrllimited for the same XML, with a position's range then shifted by the joint ref.
+async function control(defaults: string, actuator: string, { joint = '', autolimits = true } = {}) {
+  const builder = new SceneBuilder();
+  const robot = await loadMJCF(
+    builder,
+    `<mujoco><compiler angle="radian" autolimits="${autolimits}"/><default>${defaults}</default><worldbody>
+      <body name="arm"><joint name="j" axis="0 1 0" ${joint}/><inertial pos="0.3 0 0" mass="2" diaginertia="0.01 0.02 0.03"/></body>
+    </worldbody><actuator>${actuator}</actuator></mujoco>`,
+    { baseUrl: 'https://example.test/model.xml' },
+  );
+  const { gear, controlRange } = robot.actuators![0];
+  const { joints } = builder.finalize().json as unknown as { joints: { kd: number[] } };
+  return { gear, controlRange, kd: joints.kd[builder.jointDof(robot.dofs!.get('j')![0])] };
+}
+
+describe('MJCF gear and ctrlrange are read through the default class', () => {
+  const ranged = 'gear="3" ctrlrange="-6 6"';
+
+  test('a velocity takes gear and ctrlrange from its class, as Stretch 3 writes its wheels', async () => {
+    const wheel = `<default class="wheel"><velocity ${ranged} kv="100"/></default>`;
+    expect(await control(wheel, '<velocity class="wheel" joint="j"/>')).toEqual({ gear: 3, controlRange: [-6, 6], kd: 900 });
+    expect(await control(wheel, '<velocity class="wheel" joint="j" gear="2" ctrlrange="-1 4"/>')).toEqual({ gear: 2, controlRange: [-1, 4], kd: 400 });
+  });
+
+  test('they carry over from any actuator element and from parent classes', async () => {
+    for (const from of ['general', 'position', 'velocity', 'motor'])
+      for (const to of ['general', 'position', 'velocity', 'motor'])
+        expect(await control(`<${from} ${ranged}/>`, `<${to} joint="j"/>`), `${from} to ${to}`).toMatchObject({ gear: 3, controlRange: [-6, 6] });
+    const nested = `<default class="a"><motor ${ranged}/><default class="b"><position kp="5"/></default></default>`;
+    expect(await control(nested, '<position class="b" joint="j"/>')).toMatchObject({ gear: 3, controlRange: [-6, 6] });
+  });
+
+  test('ctrllimited and autolimits decide whether a class range applies', async () => {
+    expect((await control('<motor ctrllimited="false" ctrlrange="-6 6"/>', '<motor joint="j"/>')).controlRange).toBeNull();
+    expect((await control('<motor ctrllimited="false"/>', '<motor joint="j" ctrlrange="-6 6"/>')).controlRange).toBeNull();
+    expect((await control('<motor ctrlrange="-6 6"/>', '<motor joint="j" ctrllimited="false"/>')).controlRange).toBeNull();
+    expect((await control('<motor ctrllimited="true" ctrlrange="-6 6"/>', '<motor joint="j"/>', { autolimits: false })).controlRange).toEqual([-6, 6]);
+  });
+
+  test('a position shifts a class ctrlrange by gear times the joint ref', async () => {
+    const r = await control(`<position ${ranged}/>`, '<position joint="j"/>', { joint: 'ref="0.5"' });
+    expect(r.controlRange).toEqual([-7.5, 4.5]);
+  });
+});

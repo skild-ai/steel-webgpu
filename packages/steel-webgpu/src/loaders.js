@@ -486,28 +486,28 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
   // An actuator element starts from its class's actuator. A shortcut (position, velocity, motor) reads its parameters
   // from the nearest class, its own first, whose actuator was written with the same shortcut or a fixed-gain general,
   // else from its documented defaults, as in MuJoCo's xml_shortcut.cc. A positive biasprm[2] is a dampratio.
-  // forcerange and forcelimited belong to every element alike, so they carry over whichever element wrote them.
+  // The ranges and gear belong to every element alike, so they carry over whichever element wrote them.
   function writeActuator(slot, tag, a, cls) {
-    const force = { forcerange: a.forcerange ?? slot.forcerange, forcelimited: a.forcelimited ?? slot.forcelimited };
+    const shared = Object.fromEntries(['forcerange', 'forcelimited', 'ctrlrange', 'ctrllimited', 'gear'].map((k) => [k, a[k] ?? slot[k]]));
     if (tag === 'general') {
-      return { ...force, type: 'general', gaintype: a.gaintype ?? slot.gaintype, biastype: a.biastype ?? slot.biastype,
+      return { ...shared, type: 'general', gaintype: a.gaintype ?? slot.gaintype, biastype: a.biastype ?? slot.biastype,
         gainprm: a.gainprm !== undefined ? nums(a.gainprm) : slot.gainprm, biasprm: a.biasprm !== undefined ? nums(a.biasprm) : slot.biasprm };
     }
-    if (tag === 'motor') return { ...MAIN_ACTUATOR, ...force, type: 'motor' };
+    if (tag === 'motor') return { ...MAIN_ACTUATOR, ...shared, type: 'motor' };
     const reads = (x) => x.type === tag || (x.type === 'general' && x.gaintype === 'fixed');
     let src = reads(slot) ? slot : null;
     for (let c = classParent.get(cls); !src && c; c = classParent.get(c)) if (reads(actSlots.get(c))) src = actSlots.get(c);
     const g0 = src ? (src.gainprm[0] ?? 0) : 1, b2 = src ? (src.biasprm[2] ?? 0) : 0;
     if (tag === 'velocity') {
       const kv = a.kv !== undefined ? +a.kv : g0;
-      return { ...force, type: 'velocity', gaintype: 'fixed', biastype: 'affine', gainprm: [kv], biasprm: [0, 0, -kv] };
+      return { ...shared, type: 'velocity', gaintype: 'fixed', biastype: 'affine', gainprm: [kv], biasprm: [0, 0, -kv] };
     }
     let kp = g0, kv = b2 < 0 ? -b2 : 0, dampratio = b2 > 0 ? b2 : 0, both = false;
     if (a.kp !== undefined) kp = +a.kp;
     if (a.kv !== undefined || a.dampratio !== undefined) {
       kv = +(a.kv ?? 0); dampratio = +(a.dampratio ?? 0); both = kv > 0 && dampratio > 0;
     }
-    return { ...force, type: 'position', gaintype: 'fixed', biastype: 'affine', gainprm: [kp], biasprm: [0, -kp, kv > 0 ? -kv : dampratio], both };
+    return { ...shared, type: 'position', gaintype: 'fixed', biastype: 'affine', gainprm: [kp], biasprm: [0, -kp, kv > 0 ? -kv : dampratio], both };
   }
   for (const d of kids(doc, 'default')) readDefaults(d, classes.get('main'), null);
   const attrs = (el, cls) => {
@@ -730,17 +730,17 @@ export async function loadMJCF(builder, text, { baseUrl, xform = IDENTITY, loadM
     const a = Object.fromEntries([...act.attributes].map((x) => [x.name, x.value]));
     const target = dofOf.get(a.joint);
     if (!target) continue;
-    const gear = nums(a.gear, [1])[0];
-    const gainScale = gear * gear;
     const cls = a.class ?? 'main';
     const s = writeActuator(actSlots.get(cls) ?? MAIN_ACTUATOR, act.tagName, a, cls);
+    const gear = nums(s.gear, [1])[0];
+    const gainScale = gear * gear;
     const fr = nums(s.forcerange, null);
     const forceLimited = s.forcelimited === 'true' || (s.forcelimited !== 'false' && autoLimits && fr !== null);
     const bound = forceLimited && fr ? Math.max(Math.abs(fr[0]), Math.abs(fr[1])) : null;
     // The joint's own actuatorfrcrange also holds, so the tighter of the two limits the drive.
     const jointBound = bound !== null && gear !== 0 ? Math.min(Math.abs(gear) * bound, jointEfforts.get(a.joint) ?? Infinity) : undefined;
-    const cr = nums(a.ctrlrange, null);
-    const ctrlLimited = a.ctrllimited === 'true' || (a.ctrllimited !== 'false' && autoLimits && cr !== null);
+    const cr = nums(s.ctrlrange, null);
+    const ctrlLimited = s.ctrllimited === 'true' || (s.ctrllimited !== 'false' && autoLimits && cr !== null);
     let controlRange = ctrlLimited && cr ? [cr[0], cr[1]] : null;
     if (act.tagName === 'position') {
       const ref = jointRefs.get(a.joint) ?? 0;
